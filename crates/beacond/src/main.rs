@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
+use beacond::LocalSupervisorClient;
 #[cfg(unix)]
 use beacond::{LocalServerConfig, LocalSupervisorServer};
 use beacond::{StartupConfig, Supervisor};
@@ -10,6 +12,10 @@ Usage:
   beacond bootstrap [--store PATH] [--workspace NAME]
   beacond serve --store PATH --socket PATH --auth-token PATH --lock PATH [--workspace NAME]
 
+Linux Project lookup (requires a running, unlocked local Beacon Workspace):
+  beacond projects list
+  beacond projects show PROJECT_UUID
+
 Bootstrap defaults:
   --store .beacon-alpha/beacon.sqlite3
   --workspace Personal
@@ -17,6 +23,10 @@ Bootstrap defaults:
 
 enum Command {
     Bootstrap(StartupConfig),
+    #[cfg(target_os = "linux")]
+    Projects {
+        project_id: Option<uuid::Uuid>,
+    },
     #[cfg(unix)]
     Serve(LocalServerConfig),
 }
@@ -50,6 +60,26 @@ fn execute(command: Command) -> Result<Option<String>, String> {
                 .map(Some)
                 .map_err(|error| error.to_string())
         }
+        #[cfg(target_os = "linux")]
+        Command::Projects { project_id } => {
+            let runtime = dirs::data_local_dir()
+                .ok_or("cannot resolve the local Beacon data directory")?
+                .join("dev.beacon.phase0/runtime");
+            let client = LocalSupervisorClient::connect(
+                runtime.join("beacond.sock"),
+                runtime.join("client.token"),
+            )
+            .map_err(|error| format!("cannot access the local Beacon supervisor: {error}"))?;
+            let output = match project_id {
+                Some(id) => {
+                    serde_json::to_string_pretty(&client.project(id).map_err(|e| e.to_string())?)
+                }
+                None => {
+                    serde_json::to_string_pretty(&client.projects().map_err(|e| e.to_string())?)
+                }
+            };
+            output.map(Some).map_err(|error| error.to_string())
+        }
         #[cfg(unix)]
         Command::Serve(config) => LocalSupervisorServer::bind(config)
             .and_then(LocalSupervisorServer::serve)
@@ -60,6 +90,21 @@ fn execute(command: Command) -> Result<Option<String>, String> {
 
 fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
     match arguments.next().as_deref() {
+        #[cfg(target_os = "linux")]
+        Some("projects") => {
+            let project_id = match arguments.next().as_deref() {
+                Some("list") => None,
+                Some("show") => {
+                    let id = required_value(&mut arguments, "projects show")?;
+                    Some(uuid::Uuid::parse_str(&id).map_err(|_| "expected a Project UUID")?)
+                }
+                _ => return Err("projects requires list or show PROJECT_UUID".to_owned()),
+            };
+            if arguments.next().is_some() {
+                return Err("unexpected argument to projects".to_owned());
+            }
+            Ok(Command::Projects { project_id })
+        }
         Some("bootstrap") => parse_bootstrap(arguments).map(Command::Bootstrap),
         #[cfg(unix)]
         Some("serve") => parse_serve(arguments).map(Command::Serve),

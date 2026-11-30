@@ -85,6 +85,21 @@ npm run tauri dev
 The development command builds and stages the supervisor sidecar. First launch opens local
 account setup; signing in does not activate agent work.
 
+With Beacon running and the Owner signed in on Linux, the packaged `beacond` sidecar
+can read Projects from the same local Workspace. List Projects, then pass an `id` from
+that JSON array to view the Project and its current Charter:
+
+```sh
+beacond projects list
+beacond projects show PROJECT_UUID
+```
+
+If you have the AppImage, run `./Beacon_*.AppImage --appimage-extract` in an empty
+directory containing the image, then use `./squashfs-root/usr/bin/beacond` in place
+of `beacond` above. From a checkout, use `cargo run -p beacond -- projects list` or
+`cargo run -p beacond -- projects show PROJECT_UUID`. Run as the desktop user with
+the same data directory (`XDG_DATA_HOME`, normally `~/.local/share`).
+
 To inspect the supervisor's bootstrap report separately, from the repository root:
 
 ```sh

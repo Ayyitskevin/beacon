@@ -982,6 +982,75 @@ fn authenticated_client_discards_the_starter_organization_over_the_real_socket()
     thread.join().unwrap().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn project_cli_reads_the_unlocked_workspace_and_obeys_its_lock() {
+    let runtime = TestRuntime::new("project-cli");
+    let lookup = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_beacond"))
+            .env("XDG_DATA_HOME", &runtime.root)
+            .arg("projects")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let refusal = |output: std::process::Output, reason: &str| {
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr).unwrap().contains(reason));
+    };
+    let json_output = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    let app_dir = runtime.root.join("dev.beacon.phase0");
+    refusal(
+        lookup(&["list"]),
+        "cannot access the local Beacon supervisor",
+    );
+    assert!(!app_dir.exists());
+    fs::create_dir(&app_dir).unwrap();
+    std::os::unix::fs::symlink(&runtime.root, app_dir.join("runtime")).unwrap();
+    let server = runtime.server();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let server_thread = thread::spawn(move || server.serve_until(server_running));
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    refusal(lookup(&["list"]), "NotAuthenticated");
+    client
+        .begin_password_setup(
+            SecretString::new("a long local passphrase".to_owned()),
+            SecretString::new("a long local passphrase".to_owned()),
+        )
+        .unwrap();
+    client.complete_operator_setup(true).unwrap();
+    assert_eq!(json_output(lookup(&["list"])), json!([]));
+    let created = client
+        .create_project(project_draft("Lookup", AutonomyProfile::Observe))
+        .unwrap();
+    let id = created.id.to_string();
+    assert_eq!(
+        json_output(lookup(&["list"])),
+        json!(client.projects().unwrap())
+    );
+    assert_eq!(json_output(lookup(&["show", &id])), json!(created));
+    refusal(
+        lookup(&["show", &Uuid::new_v4().to_string()]),
+        "ProjectNotFound",
+    );
+    client.lock().unwrap();
+    refusal(lookup(&["list"]), "NotAuthenticated");
+    refusal(lookup(&["show", &id]), "NotAuthenticated");
+    running.store(false, Ordering::Release);
+    server_thread.join().unwrap().unwrap();
+}
+
 #[test]
 fn authenticated_client_creates_and_reads_projects_over_the_real_socket() {
     let runtime = TestRuntime::new("projects");
