@@ -100,6 +100,11 @@ of `beacond` above. From a checkout, use `cargo run -p beacond -- projects list`
 `cargo run -p beacond -- projects show PROJECT_UUID`. Run as the desktop user with
 the same data directory (`XDG_DATA_HOME`, normally `~/.local/share`).
 
+If lookup cannot reach the supervisor, open Beacon on the Workspace host and retry from
+that same user account and data directory. If the Workspace is locked, sign in through
+Beacon first. For a headless host, arrange access to the Beacon desktop for initial setup or
+sign-in. Both lookup commands use the existing session.
+
 To inspect the supervisor's bootstrap report separately, from the repository root:
 
 ```sh

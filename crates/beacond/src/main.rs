@@ -2,24 +2,25 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
-use beacond::LocalSupervisorClient;
+use beacond::{LocalErrorCode, LocalSupervisorClient, LocalTransportError};
 #[cfg(unix)]
 use beacond::{LocalServerConfig, LocalSupervisorServer};
 use beacond::{StartupConfig, Supervisor};
 
-const USAGE: &str = "\
-Usage:
-  beacond bootstrap [--store PATH] [--workspace NAME]
-  beacond serve --store PATH --socket PATH --auth-token PATH --lock PATH [--workspace NAME]
-
-Linux Project lookup (requires a running, unlocked local Beacon Workspace):
+const USAGE: &[&str] = &[
+    "Usage:\n  beacond bootstrap [--store PATH] [--workspace NAME]\n",
+    #[cfg(unix)]
+    "  beacond serve --store PATH --socket PATH --auth-token PATH --lock PATH [--workspace NAME]\n",
+    #[cfg(target_os = "linux")]
+    "\nLinux Project lookup (requires a running, unlocked local Beacon Workspace):
   beacond projects list
   beacond projects show PROJECT_UUID
-
-Bootstrap defaults:
+",
+    "\nBootstrap defaults:
   --store .beacon-alpha/beacon.sqlite3
   --workspace Personal
-";
+",
+];
 
 enum Command {
     Bootstrap(StartupConfig),
@@ -34,7 +35,7 @@ enum Command {
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if matches!(arguments.as_slice(), [help] if help == "-h" || help == "--help") {
-        print!("{USAGE}");
+        print!("{}", USAGE.concat());
         return ExitCode::SUCCESS;
     }
 
@@ -46,7 +47,7 @@ fn main() -> ExitCode {
         Ok(None) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("beacond: {error}");
-            eprintln!("{USAGE}");
+            eprintln!("{}", USAGE.concat());
             ExitCode::from(2)
         }
     }
@@ -69,13 +70,13 @@ fn execute(command: Command) -> Result<Option<String>, String> {
                 runtime.join("beacond.sock"),
                 runtime.join("client.token"),
             )
-            .map_err(|error| format!("cannot access the local Beacon supervisor: {error}"))?;
+            .map_err(project_credential_error)?;
             let output = match project_id {
-                Some(id) => {
-                    serde_json::to_string_pretty(&client.project(id).map_err(|e| e.to_string())?)
-                }
+                Some(id) => serde_json::to_string_pretty(
+                    &client.project(id).map_err(project_request_error)?,
+                ),
                 None => {
-                    serde_json::to_string_pretty(&client.projects().map_err(|e| e.to_string())?)
+                    serde_json::to_string_pretty(&client.projects().map_err(project_request_error)?)
                 }
             };
             output.map(Some).map_err(|error| error.to_string())
@@ -85,6 +86,46 @@ fn execute(command: Command) -> Result<Option<String>, String> {
             .and_then(LocalSupervisorServer::serve)
             .map(|()| None)
             .map_err(|error| error.to_string()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+const DESKTOP_USER_HINT: &str = "Run the lookup as the desktop user with the same XDG_DATA_HOME.";
+
+#[cfg(target_os = "linux")]
+fn project_credential_error(error: LocalTransportError) -> String {
+    let reason = match error {
+        LocalTransportError::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+            "the runtime directory or client.token is missing. Open the Beacon desktop and sign in"
+                .to_owned()
+        }
+        LocalTransportError::Io(cause) => format!("cannot read client.token ({})", cause.kind()),
+        other => other.to_string(),
+    };
+    format!("cannot access the local Beacon supervisor: {reason}. {DESKTOP_USER_HINT}")
+}
+
+#[cfg(target_os = "linux")]
+fn project_request_error(error: LocalTransportError) -> String {
+    match &error {
+        // Each request rereads the credential before opening the socket.
+        LocalTransportError::Io(cause) => format!(
+            "local transport I/O failed: {} while reading client.token or contacting the supervisor socket. Open the Beacon desktop and retry. {DESKTOP_USER_HINT}",
+            cause.kind()
+        ),
+        LocalTransportError::Remote {
+            code: LocalErrorCode::NotAuthenticated,
+            ..
+        } => format!(
+            "{error}. Sign in to the Beacon desktop to unlock the Workspace, or complete Owner setup if prompted."
+        ),
+        LocalTransportError::Remote {
+            code: LocalErrorCode::UnauthorizedClient,
+            ..
+        }
+        | LocalTransportError::InvalidTokenFile
+        | LocalTransportError::InsecurePermissions => format!("{error}. {DESKTOP_USER_HINT}"),
+        _ => error.to_string(),
     }
 }
 
