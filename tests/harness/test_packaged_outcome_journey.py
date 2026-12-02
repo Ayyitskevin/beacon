@@ -1,9 +1,8 @@
-"""The packaged Outcome journey decides things; those decisions are tested without an AppImage.
+"""Exercise the packaged Outcome journey without launching an AppImage.
 
-The real run needs a packaged binary, a display and OCR. Everything that DECIDES -- the step
-sequence, the evidence names, the digest comparison and the summary -- is separated from that
-boundary on purpose, so it can be exercised here with a fake driver. What remains untested is
-exactly `AppImageDriver`, and it decides nothing.
+A fake driver tests the step sequence, evidence names, digest comparison and summary.
+Recovery confirmation tests exercise AppImageDriver with simulated screen capture, OCR
+and input subprocesses to check which control it clicks and when it refuses to send input.
 
 The digest tests are the point of the eighth step. A journey that reports the bytes are right
 because two hex strings are the same LENGTH would pass every well-formed pair in the system.
@@ -19,7 +18,10 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -173,6 +175,141 @@ def _run(tmp_path: Path, driver: FakeDriver) -> tuple[int, dict]:
     evidence.mkdir(parents=True)
     status = journey.run_journey(driver, evidence, "/nowhere/Beacon.AppImage")
     return status, json.loads((evidence / "summary.json").read_text())
+
+
+@pytest.fixture
+def recovery_screen(tmp_path, monkeypatch, capsys):
+    """Supply only the display tools. The actual driver chooses the inputs and evidence."""
+    work = tmp_path / "private"
+    work.mkdir(mode=0o700)
+    phrase = "synthetic-passphrase-marker"
+    marker = "synthetic-recovery-screen-marker"
+    driver = journey.AppImageDriver(tmp_path / "data", ":123", phrase, work)
+    calls = []
+    raw = marker.encode()
+
+    def configure(words, ocr_exit=0, click_exit=0):
+        header = (
+            "level page_num block_num par_num line_num word_num left top width height conf text"
+        )
+        tsv = header.replace(" ", "\t") + "\n"
+        for number, (word, left, top) in enumerate([(marker, 110, 150), *words], 1):
+            tsv += f"5\t1\t1\t1\t1\t{number}\t{left}\t{top}\t40\t16\t97\t{word}\n"
+
+        def run(command, **kwargs):
+            args = list(map(str, command))
+            calls.append(args)
+            stdout, stderr, status = b"", b"", 0
+            if args[:2] == ["xdotool", "search"]:
+                stdout = b"37\n"
+            elif args[0] == "import":
+                assert args[args.index("-window") + 1] == "37"
+                image = Path(args[-1])
+                assert image.is_relative_to(work)
+                image.write_bytes(raw)
+            elif args[0] == "tesseract":
+                assert Path(args[1]).read_bytes() == raw
+                assert args[2] == "stdout"
+                if not kwargs.get("capture_output"):
+                    assert kwargs.get("stdout") == subprocess.PIPE
+                    assert kwargs.get("stderr") in (subprocess.PIPE, subprocess.DEVNULL)
+                stdout, stderr, status = tsv.encode(), raw + phrase.encode(), ocr_exit
+            elif args[0] == "xdotool" and "click" in args and click_exit:
+                stderr, status = raw + phrase.encode(), click_exit
+            elif args[0] != "xdotool":
+                raise AssertionError(f"unexpected screen tool: {args[0]}")
+            if kwargs.get("text"):
+                stdout, stderr = stdout.decode(), stderr.decode()
+            return subprocess.CompletedProcess(command, status, stdout, stderr)
+
+        monkeypatch.setattr(subprocess, "run", run)
+
+    def assert_private(outcome):
+        captured = capsys.readouterr()
+        public = repr(outcome) + captured.out + captured.err
+        assert marker not in public and phrase not in public
+        assert all(phrase not in arg and marker not in arg for call in calls for arg in call)
+
+    return driver, configure, calls, assert_private
+
+
+@pytest.mark.parametrize(("left", "top"), [(317, 401), (761, 269)])
+def test_recovery_confirmation_clicks_the_observed_label_then_submits(recovery_screen, left, top):
+    driver, configure, calls, assert_private = recovery_screen
+    configure([("saved", left, top)])
+    outcome = driver.act("confirm_recovery_saved")
+
+    assert_private(outcome)
+    assert outcome.exit == 0
+    commands = [cmd[0] for cmd in calls]
+    assert "import" in commands and "tesseract" in commands
+    assert commands.index("import") < commands.index("tesseract")
+    ocr_index = commands.index("tesseract")
+    assert "tsv" in calls[ocr_index]
+    inputs = [cmd[1:] for cmd in calls if cmd[0] == "xdotool" and cmd[1] != "search"]
+    assert inputs and calls.index(["xdotool", *inputs[0]]) > ocr_index
+    tokens = [arg for cmd in inputs for arg in cmd]
+    click = tokens.index("click")
+    assert tokens.index("mousemove") < click < tokens.index("Tab") < tokens.index("Return")
+    move = tokens[tokens.index("mousemove") + 1 : click]
+    assert "--window" in move and move[move.index("--window") + 1] == "37"
+    assert tokens[click + 1] == "1" and tokens.count("click") == 1
+    x, y = map(int, tokens[click - 2 : click])
+    assert left <= x < left + 40 and top <= y < top + 16
+
+
+@pytest.mark.parametrize(
+    ("words", "ocr_exit"),
+    [
+        ([("unsaved", 317, 401)], 0),
+        ([("saved", 317, 401), ("saved", 560, 400)], 0),
+        ([("saved", 317, 401)], 1),
+    ],
+    ids=["absent", "ambiguous", "ocr-error"],
+)
+def test_recovery_confirmation_refuses_without_input(recovery_screen, words, ocr_exit):
+    driver, configure, calls, assert_private = recovery_screen
+    configure(words, ocr_exit)
+    outcome = driver.act("confirm_recovery_saved")
+
+    assert_private(outcome)
+    assert outcome.exit != 0
+    assert any(cmd[0] == "tesseract" for cmd in calls)
+    assert all(cmd[0] != "xdotool" or cmd[1] == "search" for cmd in calls)
+
+
+def test_recovery_confirmation_stops_on_failed_label_click(recovery_screen):
+    driver, configure, calls, assert_private = recovery_screen
+    configure([("saved", 317, 401)], click_exit=8)
+    outcome = driver.act("confirm_recovery_saved")
+
+    assert outcome.exit != 0
+    assert any(cmd[0] == "xdotool" and "click" in cmd for cmd in calls)
+    assert all("Tab" not in cmd and "Return" not in cmd for cmd in calls)
+    assert_private(outcome)
+
+
+def test_starter_screen_timeout_keeps_the_raw_recovery_image_private(
+    recovery_screen, tmp_path, monkeypatch
+):
+    driver, configure, calls, assert_private = recovery_screen
+    configure([("saved", 317, 401)])
+    now = 0
+
+    def advance_clock(_delay):
+        nonlocal now
+        now += 61
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance_clock)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    outcome = driver.observe("Build your starter organization", evidence / "unlocked.png")
+
+    assert_private(outcome)
+    assert outcome.exit != 0
+    assert any(cmd[0] == "tesseract" for cmd in calls)
+    assert not list(evidence.iterdir())
 
 
 # -- the summary ------------------------------------------------------------------------------

@@ -26,7 +26,9 @@ caller made a mistake before the journey existed.
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
+import io
 import json
 import re
 import sys
@@ -39,6 +41,7 @@ from typing import Protocol
 # the retained bytes themselves, under this canonicalizer -- not over any rendering of them.
 DIGEST_ALGORITHM = "sha256"
 RAW_CONTENT_CANONICALIZER = "beacon.raw.v1"
+STARTER_SCREEN = "Build your starter organization"
 
 _HEX_DIGEST = re.compile(r"\A[0-9a-f]{64}\Z")
 
@@ -598,7 +601,7 @@ class _Journey:
             "Save this one-time Recovery Key", "recovery-redacted", redact_recovery_key=True
         )
         self._act("confirm_recovery_saved")
-        self._observe("Build your starter organization", "unlocked")
+        self._observe(STARTER_SCREEN, "unlocked")
         status = self._request("session", "status")
         phase = self._field(status, "status", "phase")
         access = self._field(status, "status", "workspaceAccess")
@@ -934,8 +937,8 @@ def run_journey(
 class AppImageDriver:
     """Drive the running packaged application over its own local socket and X display.
 
-    NOT EXERCISED YET: no AppImage existed when this was written, and building one needs the
-    compiler slot. Every method here is I/O; the first live run is what proves it.
+    Fixture tests cover control selection and refusals. The packaged run checks that the UI
+    transitions and supervisor responses agree.
     """
 
     def __init__(self, data_dir: Path, display: str, passphrase: str, work_dir: Path) -> None:
@@ -1005,12 +1008,15 @@ class AppImageDriver:
         return windows[0]
 
     def capture(self, target: Path) -> CommandOutcome:
-        import subprocess
-
         try:
             window = self._window()
         except JourneyRefusal as refusal:
             return CommandOutcome("capture", 1, None, refusal.detail)
+        return self._capture_window(window, target)
+
+    def _capture_window(self, window: str, target: Path) -> CommandOutcome:
+        import subprocess
+
         result = subprocess.run(
             ["import", "-display", self.display, "-window", window, str(target)],
             capture_output=True,
@@ -1050,7 +1056,8 @@ class AppImageDriver:
                 ["convert", str(raw), "-crop", "1280x300+0+0", "+repage", str(target)],
                 check=False,
             )
-        elif raw.is_file():
+        # A failed transition to Starter Organization can still show the recovery key.
+        elif needle != STARTER_SCREEN and raw.is_file():
             target.write_bytes(raw.read_bytes())
         return CommandOutcome(f"observe:{needle}", 1, None, "timed out")
 
@@ -1101,7 +1108,46 @@ class AppImageDriver:
                 ["xdotool", "key", "--clearmodifiers", "Return"],
             ]
         elif action == "confirm_recovery_saved":
+            try:
+                window = self._window()
+            except JourneyRefusal as refusal:
+                return CommandOutcome(f"act:{action}", 1, None, refusal.detail)
+            raw = self.work_dir / "confirm.png"
+            if self._capture_window(window, raw).exit != 0:
+                return CommandOutcome(f"act:{action}", 1, None, "could not capture recovery form")
+            ocr = subprocess.run(
+                ["tesseract", str(raw), "stdout", "--psm", "6", "tsv"],
+                capture_output=True,
+                check=False,
+            )
+            if ocr.returncode != 0:
+                return CommandOutcome(f"act:{action}", 1, None, "could not read recovery label")
+            rows = csv.DictReader(io.StringIO(ocr.stdout.decode(errors="replace")), delimiter="\t")
+            matches = [r for r in rows if (r.get("text") or "").strip().casefold() == "saved"]
+            if len(matches) != 1:
+                return CommandOutcome(f"act:{action}", 1, None, "expected one saved label")
+            try:
+                left, top, width, height = (
+                    int(matches[0][k]) for k in ("left", "top", "width", "height")
+                )
+            except (KeyError, ValueError, TypeError):
+                return CommandOutcome(f"act:{action}", 1, None, "invalid saved label bounds")
+            if left < 0 or top < 0 or width <= 0 or height <= 0:
+                return CommandOutcome(f"act:{action}", 1, None, "invalid saved label bounds")
             script = [
+                [
+                    "xdotool",
+                    "mousemove",
+                    "--sync",
+                    "--window",
+                    window,
+                    str(left + width // 2),
+                    str(top + height // 2),
+                    "click",
+                    "1",
+                    "sleep",
+                    "0.2",
+                ],
                 ["xdotool", "key", "--clearmodifiers", "Tab"],
                 ["xdotool", "key", "--clearmodifiers", "Return"],
             ]
@@ -1110,9 +1156,7 @@ class AppImageDriver:
         for command in script:
             result = subprocess.run(command, capture_output=True, check=False, env=environment)
             if result.returncode != 0:
-                return CommandOutcome(
-                    f"act:{action}", result.returncode, None, result.stderr.decode()[:200]
-                )
+                return CommandOutcome(f"act:{action}", result.returncode, None, "UI input failed")
         return CommandOutcome(f"act:{action}", 0)
 
 
