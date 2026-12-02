@@ -738,7 +738,9 @@ class _Journey:
                 "teamLeadSelection": {
                     "requiredCapabilities": ["work.coordinate_mission"],
                     "availabilityRule": "current_team_eligibility",
-                    "trackRecordRequirements": [],
+                    "trackRecordRequirements": [
+                        {"evidenceKind": "mission_outcome", "minimumCount": 1}
+                    ],
                     "conflictRule": "require_no_declared_conflict",
                     "ambiguityRule": "require_operator_decision",
                 }

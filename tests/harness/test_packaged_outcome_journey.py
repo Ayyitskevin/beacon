@@ -531,6 +531,24 @@ def test_step_two_rejects_one_native_resident_serving_both_roles(tmp_path):
     assert driver.asked[-1] == "residents"
 
 
+def test_journey_publishes_the_disposable_project_team_lead_policy(tmp_path: Path) -> None:
+    driver = FakeDriver()
+    status, _ = _run(tmp_path, driver)
+
+    assert status == 0
+    (policy,) = [
+        params
+        for command, params in zip(driver.asked, driver.params, strict=True)
+        if command == "publish_project_policy"
+    ]
+    # The native Outcome transport fixture publishes this policy before forming its Team.
+    selection = policy["draft"]["teamLeadSelection"]
+    assert selection["requiredCapabilities"] == ["work.coordinate_mission"]
+    assert selection["trackRecordRequirements"] == [
+        {"evidenceKind": "mission_outcome", "minimumCount": 1}
+    ]
+
+
 def test_a_refused_step_stops_the_journey_and_leaves_later_steps_not_evaluated(
     tmp_path: Path,
 ) -> None:
