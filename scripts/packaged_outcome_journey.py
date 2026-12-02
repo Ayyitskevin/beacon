@@ -172,7 +172,7 @@ class JourneyPlan:
     impact: str = "ordinary"
     classification_reason: str = "A disposable journey Mission with no external effect."
     disposition: str = "concluded"
-    summary: str = "Completed on the journey harness."
+    summary: str = "Candidate preparation and readback are pending."
     spend_not_measured: str = "no meter on this disposable Mission"
     appendix_request: str = "policy_default"
     author_capabilities: tuple[str, ...] = ("artifact.produce",)
@@ -810,7 +810,7 @@ class _Journey:
             "accountableResidentId": self.author["resident_id"],
             "disposition": self.plan.disposition,
             "conditionResults": [
-                {"ordinal": ordinal, "outcome": "met", "support": [], "note": None}
+                {"ordinal": ordinal, "outcome": "not_assessed", "support": [], "note": None}
                 for ordinal, _ in enumerate(self.plan.success_conditions)
             ],
             "deliveredArtifacts": [],

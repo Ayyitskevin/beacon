@@ -146,7 +146,8 @@ class FakeDriver:
 
     def request(self, command: str, /, **params: object) -> journey.CommandOutcome:
         self.asked.append(command)
-        self.params.append(dict(params))
+        # Snapshot the wire payload even if the caller later reuses its nested request.
+        self.params.append(json.loads(json.dumps(params)))
         if command in self.exits:
             return journey.CommandOutcome(command, self.exits[command], None, "fake refusal")
         result = json.loads(json.dumps(RESULTS[command]))
@@ -547,6 +548,33 @@ def test_journey_publishes_the_disposable_project_team_lead_policy(tmp_path: Pat
     assert selection["trackRecordRequirements"] == [
         {"evidenceKind": "mission_outcome", "minimumCount": 1}
     ]
+
+
+def test_completion_records_candidate_readback_as_not_assessed_before_preparation(tmp_path):
+    reviewed_token = hashlib.sha256(b"readback condition preview").hexdigest()
+
+    def preview(result):
+        result["preview"]["intentSha256"] = reviewed_token
+        return result
+
+    driver = FakeDriver(overrides={"preview_mission_completion": preview})
+    status, _ = _run(tmp_path, driver)
+
+    assert status == 0
+    admission = driver.params[driver.asked.index("admit_mission")]["draft"]
+    assert admission["successConditions"] == ["The candidate document is retained and readable."]
+    assert driver.asked[-4:] == [
+        "preview_mission_completion",
+        "record_mission_completion",
+        "prepare_outcome_candidate",
+        "read_outcome_candidate_document",
+    ]
+    reviewed = driver.params[-4]["request"]
+    assert reviewed["disposition"] == "concluded"
+    assert reviewed["conditionResults"] == [
+        {"ordinal": 0, "outcome": "not_assessed", "support": [], "note": None}
+    ]
+    assert driver.params[-3] == {"request": reviewed, "reviewed_intent_sha256": reviewed_token}
 
 
 def test_a_refused_step_stops_the_journey_and_leaves_later_steps_not_evaluated(
