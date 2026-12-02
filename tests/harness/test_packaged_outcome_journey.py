@@ -1,8 +1,8 @@
 """Exercise the packaged Outcome journey without launching an AppImage.
 
 A fake driver tests the step sequence, evidence names, digest comparison and summary.
-Recovery confirmation tests exercise AppImageDriver with simulated screen capture, OCR
-and input subprocesses to check which control it clicks and when it refuses to send input.
+Recovery confirmation and Starter admission exercise AppImageDriver with simulated screen
+capture, OCR and input subprocesses to check which control it clicks and when it refuses input.
 
 The digest tests are the point of the eighth step. A journey that reports the bytes are right
 because two hex strings are the same LENGTH would pass every well-formed pair in the system.
@@ -151,6 +151,8 @@ class FakeDriver:
             return journey.CommandOutcome(command, self.exits[command], None, "fake refusal")
         result = json.loads(json.dumps(RESULTS[command]))
         result["kind"] = journey.COMMAND_RESULT_KIND[command]
+        if command == "starter_organization" and "admit_selected_residents" in self.actions:
+            result["organization"]["decision"] = "accepted"
         if command in self.overrides:
             result = self.overrides[command](result)
         return journey.CommandOutcome(command, 0, {"protocol": 1, "result": result, "error": None})
@@ -158,6 +160,14 @@ class FakeDriver:
     def observe(
         self, needle: str, target: Path, *, redact_recovery_key: bool = False
     ) -> journey.CommandOutcome:
+        observation = f"observe:{needle}"
+        if observation in self.exits:
+            return journey.CommandOutcome(observation, self.exits[observation])
+        if (
+            needle == "Residents in this Workspace"
+            and "admit_selected_residents" not in self.actions
+        ):
+            return journey.CommandOutcome(observation, 1, None, "Starter form is still visible")
         target.write_bytes(b"screenshot")
         return journey.CommandOutcome(f"observe:{needle}", 0)
 
@@ -312,6 +322,47 @@ def test_starter_screen_timeout_keeps_the_raw_recovery_image_private(
     assert not list(evidence.iterdir())
 
 
+def test_starter_admission_clicks_the_visible_admit_control(recovery_screen):
+    driver, configure, calls, assert_private = recovery_screen
+    configure([("Admit", 280, 404), ("selected", 337, 404), ("Residents", 399, 404)])
+    outcome = driver.act("admit_selected_residents")
+
+    assert_private(outcome)
+    assert outcome.exit == 0
+    tools = [cmd[0] for cmd in calls]
+    assert tools.index("import") < tools.index("tesseract")
+    inputs = [cmd for cmd in calls if cmd[0] == "xdotool" and cmd[1] != "search"]
+    assert inputs and calls.index(inputs[0]) > tools.index("tesseract")
+    tokens = [arg for cmd in inputs for arg in cmd[1:]]
+    click = tokens.index("click")
+    move = tokens[tokens.index("mousemove") + 1 : click]
+    assert "--window" in move and move[move.index("--window") + 1] == "37"
+    x, y = map(int, move[-2:])
+    assert 280 <= x < 320 and 404 <= y < 420
+    assert tokens.count("click") == 1 and tokens[click + 1] == "1"
+    assert "key" not in tokens and "type" not in tokens
+
+
+@pytest.mark.parametrize(
+    ("words", "ocr_exit"),
+    [
+        ([("Admitted", 280, 404)], 0),
+        ([("Admit", 280, 404), ("Admit", 510, 405)], 0),
+        ([("Admit", 280, 404)], 1),
+    ],
+    ids=["absent", "ambiguous", "ocr-error"],
+)
+def test_starter_admission_refuses_without_input(recovery_screen, words, ocr_exit):
+    driver, configure, calls, assert_private = recovery_screen
+    configure(words, ocr_exit)
+    outcome = driver.act("admit_selected_residents")
+
+    assert_private(outcome)
+    assert outcome.exit != 0
+    assert any(cmd[0] == "tesseract" for cmd in calls)
+    assert all(cmd[0] != "xdotool" or cmd[1] == "search" for cmd in calls)
+
+
 # -- the summary ------------------------------------------------------------------------------
 
 
@@ -386,11 +437,29 @@ def test_a_complete_journey_observes_all_eight_steps_and_records_the_digest(tmp_
     digest = rows["candidate_bytes_inspected"]["digest"]
     assert digest["recomputed_content_value"] == CONTENT_VALUE
     assert digest["candidate_content_bytes"] == len(CONTENT)
-    assert driver.actions == ["enter_passphrase", "confirm_recovery_saved"]
+    assert driver.actions == [
+        "enter_passphrase",
+        "confirm_recovery_saved",
+        "admit_selected_residents",
+    ]
     # Every command the journey sent is named in its own step's row, with its own exit.
     ordered = sorted(rows.values(), key=lambda step: step["order"])
     named = [row["command"] for step in ordered for row in step["commands"]]
     assert driver.asked == [name for name in named if name in journey.COMMAND_RESULT_KIND]
+    step_two = rows["starter_organization_with_author_and_reviewer"]
+    assert [row["command"] for row in step_two["commands"]][:4] == [
+        "act:admit_selected_residents",
+        "observe:Residents in this Workspace",
+        "starter_organization",
+        "residents",
+    ]
+    assert "accept_starter_organization" not in driver.asked
+    configured = [
+        params["resident_id"]
+        for command, params in zip(driver.asked, driver.params, strict=True)
+        if command == "configure_resident"
+    ]
+    assert configured == [AUTHOR, REVIEWER]
 
 
 def test_the_journey_walks_the_f5_order(tmp_path: Path) -> None:
@@ -401,7 +470,6 @@ def test_the_journey_walks_the_f5_order(tmp_path: Path) -> None:
     assert driver.asked == [
         "status",
         "starter_organization",
-        "accept_starter_organization",
         "residents",
         "discover_local_models",
         "inspect_local_model",
@@ -423,6 +491,44 @@ def test_the_journey_walks_the_f5_order(tmp_path: Path) -> None:
         "prepare_outcome_candidate",
         "read_outcome_candidate_document",
     ]
+
+
+def test_step_two_requires_the_briefing_screen_before_model_discovery(tmp_path):
+    driver = FakeDriver(exits={"observe:Residents in this Workspace": 1})
+    status, summary = _run(tmp_path, driver)
+
+    row = summary["steps"]["starter_organization_with_author_and_reviewer"]
+    assert status == 1 and row["status"] == "absent"
+    assert driver.actions[-1] == "admit_selected_residents"
+    assert "discover_local_models" not in driver.asked
+
+
+def test_step_two_requires_native_acceptance_even_when_briefing_is_visible(tmp_path):
+    def still_pending(result):
+        result["organization"]["decision"] = "pending"
+        return result
+
+    driver = FakeDriver(overrides={"starter_organization": still_pending})
+    status, summary = _run(tmp_path, driver)
+
+    row = summary["steps"]["starter_organization_with_author_and_reviewer"]
+    assert status == 1 and row["status"] == "broken"
+    assert "pending" in row["detail"]
+    assert driver.asked[-1] == "starter_organization"
+
+
+def test_step_two_rejects_one_native_resident_serving_both_roles(tmp_path):
+    def duplicate_identity(result):
+        result["residents"][1]["id"] = result["residents"][0]["id"]
+        return result
+
+    driver = FakeDriver(overrides={"residents": duplicate_identity})
+    status, summary = _run(tmp_path, driver)
+
+    row = summary["steps"]["starter_organization_with_author_and_reviewer"]
+    assert status == 1 and row["status"] == "broken"
+    assert "same Resident" in row["detail"]
+    assert driver.asked[-1] == "residents"
 
 
 def test_a_refused_step_stops_the_journey_and_leaves_later_steps_not_evaluated(

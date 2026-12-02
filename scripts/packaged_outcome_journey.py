@@ -154,7 +154,7 @@ class JourneyDriver(Protocol):
 
 
 # The closed set of UI actions. An action outside it is a programming error, not a runtime choice.
-UI_ACTIONS = ("enter_passphrase", "confirm_recovery_saved")
+UI_ACTIONS = ("enter_passphrase", "confirm_recovery_saved", "admit_selected_residents")
 
 
 @dataclass
@@ -465,7 +465,6 @@ def select_author_and_reviewer(residents: Iterable[dict]) -> tuple[dict, dict]:
 COMMAND_RESULT_KIND = {
     "status": "session_status",
     "starter_organization": "starter_organization",
-    "accept_starter_organization": "starter_organization",
     "residents": "residents",
     "discover_local_models": "local_model_discovery",
     "inspect_local_model": "local_model_activation_review",
@@ -613,17 +612,9 @@ class _Journey:
 
     def starter_organization_with_author_and_reviewer(self) -> None:
         self._begin(STEPS[1])
-        proposal = self._request("proposal", "starter_organization")
-        version = self._field(proposal, "organization", "proposalVersion")
-        accepted = self._request(
-            "accepted",
-            "accept_starter_organization",
-            proposal_version=version,
-            residents=[
-                {"role": "builder", "displayName": "Journey author"},
-                {"role": "reviewer", "displayName": "Journey reviewer"},
-            ],
-        )
+        self._act("admit_selected_residents")
+        self._observe("Residents in this Workspace", "briefing")
+        accepted = self._request("accepted", "starter_organization")
         decision = self._field(accepted, "organization", "decision")
         if decision != "accepted":
             raise self._refuse("broken", f"the starter organization is {decision!r}")
@@ -635,7 +626,6 @@ class _Journey:
         self.activation_id = self._activate_local_model()
         self.author = self._enable(author, self.plan.author_capabilities, "author")
         self.reviewer = self._enable(reviewer, self.plan.reviewer_capabilities, "reviewer")
-        self._observe("Residents in this Workspace", "briefing")
         self._finish(
             f"two distinct Residents: author {self.author['resident_id']} produces, "
             f"reviewer {self.reviewer['resident_id']} evaluates"
@@ -1107,33 +1097,34 @@ class AppImageDriver:
                 ["xdotool", "type", "--clearmodifiers", "--delay", "25", "--", self.passphrase],
                 ["xdotool", "key", "--clearmodifiers", "Return"],
             ]
-        elif action == "confirm_recovery_saved":
+        elif action in ("confirm_recovery_saved", "admit_selected_residents"):
+            label = "saved" if action == "confirm_recovery_saved" else "admit"
             try:
                 window = self._window()
             except JourneyRefusal as refusal:
                 return CommandOutcome(f"act:{action}", 1, None, refusal.detail)
-            raw = self.work_dir / "confirm.png"
+            raw = self.work_dir / f"{action}.png"
             if self._capture_window(window, raw).exit != 0:
-                return CommandOutcome(f"act:{action}", 1, None, "could not capture recovery form")
+                return CommandOutcome(f"act:{action}", 1, None, "could not capture form")
             ocr = subprocess.run(
                 ["tesseract", str(raw), "stdout", "--psm", "6", "tsv"],
                 capture_output=True,
                 check=False,
             )
             if ocr.returncode != 0:
-                return CommandOutcome(f"act:{action}", 1, None, "could not read recovery label")
+                return CommandOutcome(f"act:{action}", 1, None, f"could not read {label} label")
             rows = csv.DictReader(io.StringIO(ocr.stdout.decode(errors="replace")), delimiter="\t")
-            matches = [r for r in rows if (r.get("text") or "").strip().casefold() == "saved"]
+            matches = [r for r in rows if (r.get("text") or "").strip().casefold() == label]
             if len(matches) != 1:
-                return CommandOutcome(f"act:{action}", 1, None, "expected one saved label")
+                return CommandOutcome(f"act:{action}", 1, None, f"expected one {label} label")
             try:
                 left, top, width, height = (
                     int(matches[0][k]) for k in ("left", "top", "width", "height")
                 )
             except (KeyError, ValueError, TypeError):
-                return CommandOutcome(f"act:{action}", 1, None, "invalid saved label bounds")
+                return CommandOutcome(f"act:{action}", 1, None, f"invalid {label} label bounds")
             if left < 0 or top < 0 or width <= 0 or height <= 0:
-                return CommandOutcome(f"act:{action}", 1, None, "invalid saved label bounds")
+                return CommandOutcome(f"act:{action}", 1, None, f"invalid {label} label bounds")
             script = [
                 [
                     "xdotool",
@@ -1148,9 +1139,14 @@ class AppImageDriver:
                     "sleep",
                     "0.2",
                 ],
-                ["xdotool", "key", "--clearmodifiers", "Tab"],
-                ["xdotool", "key", "--clearmodifiers", "Return"],
             ]
+            if action == "confirm_recovery_saved":
+                script.extend(
+                    [
+                        ["xdotool", "key", "--clearmodifiers", "Tab"],
+                        ["xdotool", "key", "--clearmodifiers", "Return"],
+                    ]
+                )
         else:
             raise ValueError(f"UI action outside the closed set: {action!r}")
         for command in script:
