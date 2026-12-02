@@ -605,3 +605,159 @@ def test_wrong_argument_count_refuses_with_exit_2(tmp_path: Path) -> None:
 
     assert result.returncode == 2
     assert "usage: scripts/packaged-outcome-journey" in result.stderr
+
+
+# -- startup at the executable boundary (no account setup or provider) -----------------------
+
+
+def _startup_entry(tmp_path: Path, mode: str = "delayed") -> subprocess.CompletedProcess[str]:
+    root = _isolated(tmp_path)
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    # Compress only the polling interval at the external clock boundary. Service startup
+    # below still happens asynchronously; timeout cases need not spend 20 seconds asleep.
+    polling_sleep = commands / "sleep"
+    polling_sleep.write_text("#!/bin/sh\nexec /bin/sleep 0.005\n")
+    polling_sleep.chmod(0o755)
+
+    def executable(name: str, body: str) -> Path:
+        path = commands / name
+        path.write_text(f"#!{sys.executable}\n" + body)
+        path.chmod(0o755)
+        return path
+
+    # These processes stand in for the external X server and packaged application. Readiness
+    # is delayed independently of the wrapper's polling implementation.
+    server = """import os, pathlib, time
+state = pathlib.Path(os.environ['STARTUP_STATE'])
+mode = os.environ['STARTUP_MODE']
+"""
+    executable(
+        "Xvfb",
+        server
+        + """(state / 'display.pid').write_text(str(os.getpid()))
+if mode == 'dead-display':
+    raise SystemExit(7)
+time.sleep(0.2)
+if mode != 'never-display':
+    (state / 'display-ready').touch()
+os.execl('/bin/sleep', 'sleep', '60')
+""",
+    )
+    appimage = executable(
+        "Beacon.AppImage",
+        server
+        + """(state / 'app.pid').write_text(str(os.getpid()))
+(state / 'private-home').write_text(os.environ['HOME'])
+if not (state / 'display-ready').exists():
+    raise SystemExit(8)
+if mode == 'dead-app':
+    raise SystemExit(9)
+time.sleep(0.2)
+if mode != 'never-window':
+    (state / 'window-ready').touch()
+os.execl('/bin/sleep', 'sleep', '60')
+""",
+    )
+    executable(
+        "xdpyinfo",
+        server + "raise SystemExit(0 if (state / 'display-ready').exists() else 1)\n",
+    )
+    executable(
+        "xdotool",
+        server
+        + """if not (state / 'window-ready').exists():
+    raise SystemExit(1)
+print('123')
+""",
+    )
+    executable(
+        "python3",
+        "import os, sys, pathlib\n"
+        # Only intercept the driver process, leaving the actual secret scanner running.
+        + f"if sys.argv[1] == '-':\n    os.execv({sys.executable!r}, sys.argv)\n"
+        + """state = pathlib.Path(os.environ['STARTUP_STATE'])
+(state / 'driver-started').touch()
+if not (state / 'display-ready').exists() or not (state / 'window-ready').exists():
+    print('driver reached before startup was ready', file=sys.stderr)
+    raise SystemExit(42)
+print('driver reached ready window')
+""",
+    )
+    result = subprocess.run(
+        [
+            str(root / "scripts" / "packaged-outcome-journey"),
+            str(appimage),
+            str(tmp_path / "evidence"),
+        ],
+        cwd=root,
+        env={
+            **os.environ,
+            "PATH": f"{commands}:{os.environ['PATH']}",
+            "STARTUP_STATE": str(tmp_path),
+            "STARTUP_MODE": mode,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=35,
+    )
+    # Successful and failed startup must both reap the disposable processes and private store.
+    for pid_file in (tmp_path / "display.pid", tmp_path / "app.pid"):
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise AssertionError(f"startup process survived cleanup: {pid_file.name}")
+    private_home = tmp_path / "private-home"
+    if private_home.exists():
+        assert not Path(private_home.read_text()).exists(), "private startup store survived cleanup"
+    return result
+
+
+def test_wrapper_waits_for_delayed_display_and_window_before_driver(tmp_path: Path) -> None:
+    result = _startup_entry(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "driver reached ready window" in result.stdout
+    assert (tmp_path / "evidence" / ".export-safe").exists()
+
+
+def test_wrapper_reports_dead_display_without_starting_app_or_driver(tmp_path: Path) -> None:
+    result = _startup_entry(tmp_path, "dead-display")
+
+    assert result.returncode == 1
+    assert "Xvfb exited before startup was ready (exit 7)" in result.stderr
+    assert not (tmp_path / "app.pid").exists()
+    assert not (tmp_path / "driver-started").exists()
+    assert not (tmp_path / "evidence" / ".export-safe").exists()
+
+
+def test_wrapper_reports_dead_app_without_starting_driver(tmp_path: Path) -> None:
+    result = _startup_entry(tmp_path, "dead-app")
+
+    assert result.returncode == 1
+    assert "AppImage exited before startup was ready (exit 9)" in result.stderr
+    assert not (tmp_path / "driver-started").exists()
+    assert not (tmp_path / "evidence" / ".export-safe").exists()
+
+
+def test_wrapper_times_out_live_app_without_a_mapped_window(tmp_path: Path) -> None:
+    result = _startup_entry(tmp_path, "never-window")
+
+    assert result.returncode == 1
+    assert "Beacon window readiness timed out" in result.stderr
+    assert not (tmp_path / "driver-started").exists()
+    assert not (tmp_path / "evidence" / ".export-safe").exists()
+
+
+def test_wrapper_times_out_live_display_without_starting_app(tmp_path: Path) -> None:
+    result = _startup_entry(tmp_path, "never-display")
+
+    assert result.returncode == 1
+    assert "X display readiness timed out" in result.stderr
+    assert not (tmp_path / "app.pid").exists()
+    assert not (tmp_path / "driver-started").exists()
+    assert not (tmp_path / "evidence" / ".export-safe").exists()
