@@ -425,6 +425,15 @@ impl Fixture {
         accountable: (Uuid, Uuid),
         unfinished_work: Vec<NarrativeItem<UnfinishedKind>>,
     ) -> (String, MissionCompletionV1) {
+        self.complete_with_condition(accountable, unfinished_work, ConditionOutcome::Met)
+    }
+
+    fn complete_with_condition(
+        &self,
+        accountable: (Uuid, Uuid),
+        unfinished_work: Vec<NarrativeItem<UnfinishedKind>>,
+        outcome: ConditionOutcome,
+    ) -> (String, MissionCompletionV1) {
         let boundary = self.latest_event_seq();
         let record = MissionCompletionV1 {
             workspace_id: self.workspace_id,
@@ -439,7 +448,7 @@ impl Fixture {
             declared_conditions_sha256: declared_conditions_digest(&[CONDITION_TEXT.to_owned()]),
             condition_results: vec![ConditionResultRecord {
                 ordinal: 0,
-                outcome: ConditionOutcome::Met,
+                outcome,
                 support: vec![],
                 note: None,
             }],
@@ -9308,6 +9317,75 @@ mod candidate_evaluation {
             before,
             "B15.CONTEXT.READ_WRITES_NOTHING"
         );
+    }
+
+    #[test]
+    fn selecting_either_candidate_reads_its_own_bytes_and_leaves_both_unassessed() {
+        let first = admitted_mission_with_reviewer_capabilities(
+            "evaluation-context-two-candidates",
+            2,
+            &[BeaconCapability::ArtifactEvaluate],
+        );
+        let second = first.admit_second_mission("Review the sibling Mission independently.");
+        let prepare = |fixture: &Fixture| {
+            fixture.classify(ImpactLevel::Ordinary);
+            fixture.complete_with_condition(
+                (fixture.resident_id, fixture.configuration_id),
+                Vec::new(),
+                ConditionOutcome::NotAssessed,
+            );
+            let candidate = fixture
+                .outcomes
+                .prepare_for_mission(fixture.mission_id, AppendixRequest::PolicyDefault)
+                .unwrap();
+            let artifact = fixture
+                .artifacts()
+                .get(&candidate.candidate_artifact_digest)
+                .unwrap();
+            let content_hash = data_encoding::HEXLOWER.encode(&sha2_256(artifact.content()));
+            assert_eq!(artifact.payload().content_digest.value, content_hash);
+            (candidate, artifact)
+        };
+        let (a, a_artifact) = prepare(&first);
+        let (b, b_artifact) = prepare(&second);
+        assert_ne!(a.manifest_digest, b.manifest_digest);
+        assert_ne!(
+            a_artifact.payload().content_digest,
+            b_artifact.payload().content_digest
+        );
+
+        let before = record_counts(&first);
+        let service =
+            CandidateEvaluationService::new(Arc::clone(&first.accounts), first.workspace_id);
+        // Request both selectors in the same Workspace so always returning the first or most
+        // recent candidate fails. The sibling's independent Artifact read must remain identical.
+        for (selected, mission, artifact, sibling, sibling_artifact) in [
+            (&a, first.mission_id, &a_artifact, &b, &b_artifact),
+            (&b, second.mission_id, &b_artifact, &a, &a_artifact),
+        ] {
+            let context = service.context(&selected.manifest_digest).unwrap().unwrap();
+            assert_eq!(context.mission_admission().id, mission);
+            assert_eq!(context.manifest().manifest_id(), selected.manifest_id);
+            assert_eq!(context.candidate(), artifact);
+            assert_eq!(
+                context.manifest().manifest().success_conditions[0].outcome,
+                OutcomeState::NotEvaluated("not_assessed".to_owned())
+            );
+            assert_eq!(
+                context.source_packet(),
+                beacond::EvaluationSourcePacket::NotCollected
+            );
+            assert_eq!(
+                &first.outcomes.candidate(&sibling.manifest_digest).unwrap(),
+                sibling_artifact
+            );
+            assert!(
+                beacond::enumerate_evaluation_keys(&first.store.connect())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(record_counts(&first), before);
+        }
     }
 
     #[test]
