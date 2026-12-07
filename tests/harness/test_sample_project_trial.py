@@ -138,6 +138,12 @@ def evidence(tmp_path):
     )
     for index, role in enumerate(("author", "reviewer"), 3):
         response(
+            f"02-starter-organization-{role}-activated.json",
+            "resident",
+            "resident",
+            {"id": str(UUID(int=index)), "role": "builder" if role == "author" else "reviewer"},
+        )
+        response(
             f"02-starter-organization-{role}-configured.json",
             "resident_configuration",
             "configuration",
@@ -246,3 +252,32 @@ def test_grade(evidence, name, path, value, reason):
             assert report["independent_candidate_check"]["reason"] == reason
         else:
             assert report["reason"] == reason
+
+
+@pytest.mark.parametrize("change", ["invalid_uuid", "swapped_configurations", "wrong_role"])
+def test_grade_rejects_wrong_resident(evidence, change):
+    def replace(role, stage, field, value):
+        file = evidence / f"02-starter-organization-{role}-{stage}.json"
+        data = json.loads(file.read_text())
+        payload = "resident" if stage == "activated" else "configuration"
+        data["result"][payload][field] = value
+        file.write_text(json.dumps(data))
+
+    if change == "invalid_uuid":
+        replace("author", "activated", "id", " ")
+        replace("author", "configured", "residentId", " ")
+    elif change == "swapped_configurations":
+        replace("author", "configured", "residentId", str(UUID(int=4)))
+        replace("reviewer", "configured", "residentId", str(UUID(int=3)))
+    else:
+        replace("author", "activated", "role", "reviewer")
+
+    proc = subprocess.run(
+        [sys.executable, "-B", TRIAL / "grade.py", evidence, evidence / "fixture", "0", "0"],
+        capture_output=True,
+        timeout=5,
+    )
+    report = json.loads(proc.stdout)
+    assert proc.returncode == 1
+    assert report["verdict"] == "FAIL"
+    assert report["reason"] == "configured_resident_mismatch"

@@ -115,11 +115,19 @@ def grade(root, fixture_path, journey_exit, fixture_exit):
         }
 
         ids = []
-        for role in ("author", "reviewer"):
-            filename = f"02-starter-organization-{role}-configured.json"
+        for role, starter_roles in (("author", ("builder", "lead")), ("reviewer", ("reviewer",))):
+            prefix = f"02-starter-organization-{role}"
+            activated = response(root, f"{prefix}-activated.json", "resident", "resident")
+            filename = f"{prefix}-configured.json"
             configuration = response(root, filename, "resident_configuration", "configuration")
             resident = configuration["residentId"]
-            require(isinstance(resident, str) and resident, "missing_configured_resident")
+            require(
+                isinstance(resident, str)
+                and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", resident)
+                and resident == activated["id"]
+                and activated["role"] in starter_roles,
+                "configured_resident_mismatch",
+            )
             ids.append(resident)
         require(ids[0] != ids[1], "same_resident_configured_twice")
         report["configured_residents_distinct"] = True
