@@ -71,6 +71,10 @@ scripts/gate all > gate.log 2>&1; echo "exit=$?" >> gate.log; grep '^exit=' gate
 `cargo clippy` runs with `-D warnings`, so speculative helpers written for a future change will fail
 the build. Write what this change uses.
 
+## Replaying the packaged Sample Project
+
+The [offline Linux trial](docs/implementation/offline-sample-project-trial.md) exercises a checksum-pinned AppImage through candidate byte readback and produces a verification receipt.
+
 ## Downloading the CI AppImage
 
 A push to `main`, a manual CI run with an explicit `ref`, or a pull request with the
