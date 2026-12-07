@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::value::RawValue;
+use serde::de::IgnoredAny;
 
 use crate::proposal::sha256;
 
@@ -90,23 +90,48 @@ pub fn raw_digest(envelope: &[u8]) -> [u8; 32] {
 pub fn extract_judgment(envelope: &[u8]) -> Extraction {
     // Keep fields as borrowed JSON until their own types are needed. A syntactically valid
     // number can exceed every Rust numeric type while unrelated fields remain readable.
-    let parsed = serde_json::from_slice::<&RawValue>(envelope)
-        .ok()
-        .and_then(|raw| object_fields(raw).ok());
+    let parsed = std::str::from_utf8(envelope).ok().and_then(|text| {
+        serde_json::from_str::<IgnoredAny>(text).ok()?;
+        object_fields(
+            text,
+            &["message", "done_reason", "prompt_eval_count", "eval_count"],
+        )
+    });
     Extraction {
         content: read_content(parsed.as_ref()),
         note: read_note(parsed.as_ref()),
     }
 }
 
-type Fields<'a> = BTreeMap<String, &'a RawValue>;
+type Fields<'a> = BTreeMap<String, &'a str>;
 
-fn object_fields(raw: &RawValue) -> serde_json::Result<Fields<'_>> {
-    if raw.get().starts_with('{') {
-        serde_json::from_str(raw.get())
-    } else {
-        Ok(Fields::new())
+/// Index only the requested fields of an already validated JSON value. Serde consumes each entire key and
+/// value (including nested objects and escaped quotes) and supplies its exact byte length.
+/// Non-objects have no fields, and repeated names retain the last value.
+fn object_fields<'a>(text: &'a str, wanted: &[&str]) -> Option<Fields<'a>> {
+    let mut fields = Fields::new();
+    let Some(mut entries) = text.trim_ascii_start().strip_prefix('{') else {
+        return Some(fields);
+    };
+    while !entries.trim_ascii_start().starts_with('}') {
+        let mut keys = serde_json::Deserializer::from_str(entries).into_iter::<String>();
+        let key = keys.next()?.ok()?;
+        let value_start = entries[keys.byte_offset()..]
+            .trim_ascii_start()
+            .strip_prefix(':')?
+            .trim_ascii_start();
+        let mut values = serde_json::Deserializer::from_str(value_start).into_iter::<IgnoredAny>();
+        values.next()?.ok()?;
+        let (value, rest) = value_start.split_at(values.byte_offset());
+        if wanted.contains(&key.as_str()) {
+            fields.insert(key, value);
+        }
+        let Some(next) = rest.trim_ascii_start().strip_prefix(',') else {
+            break;
+        };
+        entries = next;
     }
+    Some(fields)
 }
 
 fn read_content(parsed: Option<&Fields<'_>>) -> Result<Vec<u8>, ContentRefusal> {
@@ -114,11 +139,11 @@ fn read_content(parsed: Option<&Fields<'_>>) -> Result<Vec<u8>, ContentRefusal> 
     let message = value
         .get("message")
         .ok_or(ContentRefusal::MessageContentAbsent)?;
-    let fields = object_fields(message).map_err(|_| ContentRefusal::EnvelopeNotJson)?;
+    let fields = object_fields(message, &["content"]).ok_or(ContentRefusal::EnvelopeNotJson)?;
     let content = fields
         .get("content")
         .ok_or(ContentRefusal::MessageContentAbsent)?;
-    serde_json::from_str::<String>(content.get())
+    serde_json::from_str::<String>(content)
         .map(String::into_bytes)
         .map_err(|_| ContentRefusal::MessageContentNotString)
 }
@@ -152,8 +177,7 @@ fn read_text(value: &Fields<'_>, field: &'static str) -> Result<Option<String>, 
     value
         .get(field)
         .map(|raw| {
-            serde_json::from_str(raw.get())
-                .map_err(|_| NoteRefusal::AccountingFieldWrongType(field))
+            serde_json::from_str(raw).map_err(|_| NoteRefusal::AccountingFieldWrongType(field))
         })
         .transpose()
 }
@@ -164,8 +188,7 @@ fn read_count(value: &Fields<'_>, field: &'static str) -> Result<Option<u32>, No
     value
         .get(field)
         .map(|raw| {
-            raw.get()
-                .parse::<u32>()
+            raw.parse::<u32>()
                 .map_err(|_| NoteRefusal::AccountingFieldWrongType(field))
         })
         .transpose()
@@ -291,6 +314,27 @@ mod tests {
                 prompt_eval_count: None,
                 eval_count: Some(4),
             })
+        );
+    }
+
+    #[test]
+    fn escaped_and_repeated_fields_keep_json_object_semantics() {
+        let extraction = extract_judgment(
+            br#" { "message": 1e400, "m\u0065ssage" : {"content":null,"content":"x\"}y"}, "eval_count":7, "eval_count":3 } "#,
+        );
+        assert_eq!(extraction.content(), Ok(&b"x\"}y"[..]));
+        assert!(matches!(
+            extraction.note(),
+            NoteEvidence::Read(ProviderCompletionNote {
+                eval_count: Some(3),
+                ..
+            })
+        ));
+        let malformed = extract_judgment(br#"{"message":{"content":"ok"},"x":1e}"#);
+        assert_eq!(malformed.content(), Err(ContentRefusal::EnvelopeNotJson));
+        assert_eq!(
+            malformed.note(),
+            &NoteEvidence::Unreadable(NoteRefusal::EnvelopeNotJson)
         );
     }
 
