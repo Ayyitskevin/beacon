@@ -1,6 +1,6 @@
 # Offline Sample Project trial on Linux
 
-Run this from the root of a clean checkout on an x86-64 Linux host with Bash and a working Docker Engine. The trial uses a virtual display, its own disposable Workspace and a loopback-only synthetic model metadata service. It does not need a desktop session, a real provider, Rust, Node, or a Python environment on the host.
+Run this from the root of a clean checkout on an x86-64 Linux host with Bash, standard GNU utilities (including realpath and sha256sum), and a working Docker Engine. The trial uses a virtual display, its own disposable Workspace and a loopback-only synthetic model metadata service. It does not need a desktop session, a real provider, Rust, Node, or a Python environment on the host.
 
 ## Prepare the two inputs
 
