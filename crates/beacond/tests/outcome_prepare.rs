@@ -2505,6 +2505,84 @@ fn manifest_bytes_remain_retrievable_for_every_retained_outcome_version() {
 }
 
 #[test]
+fn mission_candidate_recall_pages_at_64_and_65_via_the_authenticated_socket() {
+    let (fixture, mut manifest, sources) = ordinary("recall-pages");
+    // The product command currently deduplicates the same input. The established owner fixture
+    // varies an absence reason to get distinct canonical manifests and candidate Artifacts, with
+    // real completion, classification, Artifact and Event proof. Nothing is planted in SQLite.
+    let mut sealed = Vec::new();
+    let mut prepare = |ordinal| {
+        manifest.proposal_refs = OutcomeState::Absent(format!(
+            "No Proposal was cited for fixture preparation {ordinal}."
+        ));
+        fixture
+            .outcomes
+            .prepare(&manifest, &sources)
+            .unwrap()
+            .manifest_digest
+    };
+    for ordinal in 0..64 {
+        sealed.push(prepare(ordinal));
+    }
+    sealed.sort_unstable();
+    let wire = B12Wire::open(&fixture);
+    let ids = |page: &beacond::OutcomeCandidatePageDto| {
+        page.candidates
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry.mission_id, fixture.mission_id);
+                entry.manifest_digest.value.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let exactly_64 = wire
+        .client
+        .list_outcome_candidates(fixture.mission_id, None)
+        .unwrap();
+    assert_eq!(ids(&exactly_64), sealed);
+    assert!(exactly_64.next_after_manifest_digest.is_none());
+
+    sealed.push(prepare(64));
+    sealed.sort_unstable();
+    assert!(sealed.windows(2).all(|pair| pair[0] < pair[1]));
+    let first = wire
+        .client
+        .list_outcome_candidates(fixture.mission_id, None)
+        .unwrap();
+    assert_eq!(ids(&first), sealed[..64]);
+    assert_eq!(first.next_after_manifest_digest.as_ref(), Some(&sealed[63]));
+    let second = wire
+        .client
+        .list_outcome_candidates(fixture.mission_id, first.next_after_manifest_digest)
+        .unwrap();
+    assert_eq!(ids(&second), sealed[64..]);
+    assert!(second.next_after_manifest_digest.is_none());
+
+    let final_cursor = Some(sealed[64].clone());
+    let past_end = wire
+        .client
+        .list_outcome_candidates(fixture.mission_id, final_cursor)
+        .unwrap();
+    assert!(past_end.candidates.is_empty());
+    assert!(past_end.next_after_manifest_digest.is_none());
+
+    // A list entry is still only a summary. Reload the exact last candidate independently.
+    let document = wire
+        .client
+        .read_outcome_candidate_document(&sealed[64])
+        .unwrap();
+    let received = BASE64
+        .decode(document.candidate_content_base64.as_bytes())
+        .unwrap();
+    let trusted = fixture.outcomes.candidate(&sealed[64]).unwrap();
+    assert_eq!(received, trusted.content());
+    assert_eq!(
+        document.candidate_content_digest,
+        second.candidates[0].candidate_content_digest
+    );
+}
+
+#[test]
 fn prepare_survives_restart_without_activity_or_trace() {
     let (fixture, manifest, sources) = ordinary("restart");
     let candidate = fixture.outcomes.prepare(&manifest, &sources).unwrap();

@@ -2890,6 +2890,141 @@ fn the_candidate_document_crosses_the_socket_as_the_owners_exact_bytes() {
     thread.join().unwrap().unwrap();
 }
 
+#[test]
+fn mission_candidate_recall_returns_all_verified_summaries_without_writing() {
+    let runtime = TestRuntime::new("recall");
+    let address = serve_ollama_inspections(2);
+    let server = runtime.server_with_model_endpoint(LocalModelEndpoint::new(address).unwrap());
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let thread = thread::spawn(move || server.serve_until(server_running));
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let a = prepare_c6_fixture(&client);
+    let b = admit_another_mission(&client, &a, "Ship one reviewed feature (other)");
+    let empty = admit_another_mission(&client, &a, "Ship one reviewed feature (pending)");
+    complete_mission(&client, &a, b);
+
+    let first = client
+        .prepare_outcome_candidate(a.mission_id, AppendixRequestDto::PolicyDefault)
+        .unwrap();
+    let second = client
+        .prepare_outcome_candidate(a.mission_id, AppendixRequestDto::Include)
+        .unwrap();
+    let sibling = client
+        .prepare_outcome_candidate(b, AppendixRequestDto::PolicyDefault)
+        .unwrap();
+    let mut expected = [first, second];
+    assert_ne!(expected[0].manifest_digest, expected[1].manifest_digest);
+    expected.sort_by(|left, right| left.manifest_digest.value.cmp(&right.manifest_digest.value));
+    let document = |entry: &beacond::PreparedOutcomeCandidateDto| {
+        client
+            .read_outcome_candidate_document(&entry.manifest_digest.value)
+            .unwrap()
+    };
+    let originals = expected.each_ref().map(document);
+    let sibling_before = document(&sibling);
+    assert_ne!(
+        originals[0].candidate_content_digest,
+        sibling_before.candidate_content_digest
+    );
+    let verify_counts = || {
+        let connection = rusqlite::Connection::open(&runtime.store).unwrap();
+        connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM evaluations),
+                    (SELECT count(*) FROM outcome_publications),
+                    (SELECT count(*) FROM runs)",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let before = (domain_row_counts(&runtime.store), verify_counts());
+
+    // Alternate Missions, checking the exact full DTOs and the returned document bytes, not
+    // merely that a digest of the right shape was rendered.
+    assert_eq!(
+        client
+            .list_outcome_candidates(b, None)
+            .unwrap()
+            .candidates
+            .as_slice(),
+        std::slice::from_ref(&sibling)
+    );
+    let page = client.list_outcome_candidates(a.mission_id, None).unwrap();
+    assert!(page.next_after_manifest_digest.is_none());
+    let recalled = page.candidates;
+    assert_eq!(recalled, expected);
+    assert_eq!(recalled.iter().map(document).collect::<Vec<_>>(), originals);
+    assert_eq!(document(&sibling), sibling_before);
+    let blank = client.list_outcome_candidates(empty, None).unwrap();
+    assert!(blank.candidates.is_empty());
+    assert!(blank.next_after_manifest_digest.is_none());
+    let a_cursor = expected[0].manifest_digest.value.clone();
+    let continuation = client
+        .list_outcome_candidates(a.mission_id, Some(a_cursor.clone()))
+        .unwrap();
+    assert_eq!(
+        continuation.candidates.as_slice(),
+        std::slice::from_ref(&expected[1])
+    );
+    assert!(continuation.next_after_manifest_digest.is_none());
+    assert_remote_code(
+        client.list_outcome_candidates(b, Some(a_cursor)),
+        LocalErrorCode::OutcomeCandidateNotFound,
+    );
+    for invalid in ["not a digest".to_owned(), "A".repeat(64), "0".repeat(64)] {
+        assert_remote_code(
+            client.list_outcome_candidates(a.mission_id, Some(invalid)),
+            LocalErrorCode::OutcomeCandidateNotFound,
+        );
+    }
+    assert_eq!(
+        client
+            .list_outcome_candidates(b, None)
+            .unwrap()
+            .candidates
+            .as_slice(),
+        std::slice::from_ref(&sibling),
+    );
+    assert_remote_code(
+        client.list_outcome_candidates(Uuid::new_v4(), None),
+        LocalErrorCode::MissionNotFound,
+    );
+    assert_eq!((domain_row_counts(&runtime.store), verify_counts()), before);
+
+    client.lock().unwrap();
+    for id in [a.mission_id, empty, Uuid::new_v4()] {
+        assert_remote_code(
+            client.list_outcome_candidates(id, None),
+            LocalErrorCode::NotAuthenticated,
+        );
+    }
+    client
+        .authenticate_password(
+            SecretString::new("a long local passphrase".to_owned()),
+            AccessOrigin::SameMachine,
+        )
+        .unwrap();
+    assert_eq!(
+        client
+            .list_outcome_candidates(a.mission_id, None)
+            .unwrap()
+            .candidates,
+        expected
+    );
+
+    running.store(false, Ordering::Release);
+    UnixStream::connect(&runtime.socket).ok();
+    thread.join().unwrap().unwrap();
+}
+
 /// The Command journey retains its completion and candidate across a real stop, reopen and sign-in.
 /// C6/C7 own the individual command and encoding cases; this bar owns their restart seam. All domain
 /// setup uses their public-Command fixture, including classification BEFORE completion. The local
@@ -3392,6 +3527,15 @@ fn the_command_journey_retains_completion_and_candidate_bytes_across_server_rest
         Some(intent_before),
         "B14.JOURNEY.REVIEWED_INTENT_SURVIVES_RESTART"
     );
+    assert_eq!(
+        client
+            .list_outcome_candidates(fixture.mission_id, None)
+            .unwrap()
+            .candidates
+            .as_slice(),
+        std::slice::from_ref(&receipt_before),
+        "B14.JOURNEY.RECALL_NEEDS_ONLY_THE_MISSION_AFTER_RESTART"
+    );
     let document_after = client
         .read_outcome_candidate_document(&receipt_before.manifest_digest.value)
         .expect("B14.JOURNEY.HELD_DOCUMENT_READS_BEFORE_REPEAT");
@@ -3595,6 +3739,15 @@ fn an_absent_manifest_and_a_foreign_manifest_answer_identical_bytes() {
         )
         .unwrap_or_else(|error| panic!("C7T.OPACITY.THE_SESSION_REOPENS: {error}"));
 
+    // The original Mission is real but outside the session's selected Workspace.
+    // It is opaque on the new list path as well as the pre-existing digest path.
+    for id in [prepared_mission.mission_id, Uuid::new_v4()] {
+        assert_remote_code(
+            client.list_outcome_candidates(id, None),
+            LocalErrorCode::MissionNotFound,
+        );
+    }
+
     // Raw bytes on both sides: the comparison is of what the caller receives, not of what it parses.
     let token = fs::read_to_string(&runtime.token).unwrap();
     let ask = |digest: &str| -> Vec<u8> {
@@ -3727,6 +3880,18 @@ fn a_missing_candidate_artifact_is_unavailable_and_never_absence() {
         )
         .unwrap_or_else(|error| panic!("C7T.BROKEN.THE_CANDIDATE_IS_PREPARED: {error}"));
 
+    let intact = client
+        .prepare_outcome_candidate(prepared_mission.mission_id, AppendixRequestDto::Include)
+        .unwrap();
+    assert_eq!(
+        client
+            .list_outcome_candidates(prepared_mission.mission_id, None)
+            .unwrap()
+            .candidates
+            .len(),
+        2
+    );
+
     // It reads as a real document FIRST, so what changes the answer below is the missing row and
     // nothing else.
     client
@@ -3833,6 +3998,18 @@ fn a_missing_candidate_artifact_is_unavailable_and_never_absence() {
         answered.get("result"),
         Some(&serde_json::Value::Null),
         "C7T.BROKEN.NO_DOCUMENT_IS_RETURNED"
+    );
+    assert_remote_code(
+        client.list_outcome_candidates(prepared_mission.mission_id, None),
+        LocalErrorCode::OutcomeCandidateUnavailable,
+    );
+    // The intact sibling still verifies on its own, but a list must not return a partial success.
+    assert_eq!(
+        client
+            .read_outcome_candidate_document(&intact.manifest_digest.value)
+            .unwrap()
+            .manifest_id,
+        intact.manifest_id,
     );
     // The manifest is still there and still readable as a manifest: this is NOT an absent manifest
     // dressed up as a broken candidate.
@@ -4177,6 +4354,52 @@ fn a_document_response_may_exceed_the_default_frame_and_its_ceiling_is_finite() 
 ///
 /// Raw bytes rather than a client method, for the reason the C5 and C6 route bars used them: at the
 /// moment this is written there is no client method to call, and a test that cannot compile cannot be
+#[test]
+fn mission_candidate_recall_wire_requires_authentication_and_a_single_mission_key() {
+    let runtime = TestRuntime::new("recall-wire");
+    let server = runtime.server();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let thread = thread::spawn(move || server.serve_until(server_running));
+    let token = fs::read_to_string(&runtime.token).unwrap();
+    let mission_id = Uuid::new_v4();
+    let ask = |command: serde_json::Value| -> serde_json::Value {
+        let body = serde_json::to_vec(&json!({
+            "protocol": 1,
+            "token": token,
+            "command": command,
+        }))
+        .unwrap();
+        let mut stream = UnixStream::connect(&runtime.socket).unwrap();
+        stream.write_all(&body).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        serde_json::from_slice(&answer).unwrap()
+    };
+    let answer = ask(json!({"name":"list_outcome_candidates","mission_id":mission_id}));
+    let explicit_null = ask(json!({
+        "name":"list_outcome_candidates","mission_id":mission_id,"after_manifest_digest":null,
+    }));
+    let bad_type = ask(json!({
+        "name":"list_outcome_candidates","mission_id":mission_id,"after_manifest_digest":7,
+    }));
+    let missing = ask(json!({"name":"list_outcome_candidates"}));
+    let foreign_key = ask(json!({
+        "name":"list_outcome_candidates","mission_id":mission_id,"workspace_id":Uuid::new_v4(),
+    }));
+    running.store(false, Ordering::Release);
+    thread.join().unwrap().unwrap();
+
+    assert_eq!(answer["error"]["code"], "not_authenticated");
+    assert!(answer["result"].is_null());
+    assert_eq!(answer, explicit_null);
+    for refused in [missing, foreign_key, bad_type] {
+        assert_eq!(refused["error"]["code"], "protocol_error");
+        assert!(refused["result"].is_null());
+    }
+}
+
 /// RED by a named behaviour.
 ///
 /// The request carries exactly ONE field, and this bar pins that shape at the wire seam before any

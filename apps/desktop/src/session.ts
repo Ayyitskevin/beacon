@@ -1857,6 +1857,13 @@ function isOutcomeDigest(value: unknown, canonicalizer: string): value is Outcom
   );
 }
 
+/** The store uses the first sixteen manifest digest bytes verbatim, including the version and
+ *  variant positions that a minted UUID would reserve. See manifest_reference_id in outcome_store.rs. */
+function isManifestReference(value: unknown, digest: string): value is string {
+  return value ===
+    `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
+}
+
 function isPreparedOutcomeCandidate(value: unknown): value is PreparedOutcomeCandidate {
   if (
     !hasExactKeys(value, [
@@ -1873,7 +1880,7 @@ function isPreparedOutcomeCandidate(value: unknown): value is PreparedOutcomeCan
   ) {
     return false;
   }
-  if (!isUuid(value.missionId) || !isUuid(value.manifestId)) return false;
+  if (!isUuid(value.missionId)) return false;
   if (value.appendixRequest !== "policy_default" && value.appendixRequest !== "include") return false;
   if (value.appendixMode !== "included" && value.appendixMode !== "policy_state_not_high_impact") {
     return false;
@@ -1882,11 +1889,49 @@ function isPreparedOutcomeCandidate(value: unknown): value is PreparedOutcomeCan
   // a different identity wearing the right shape, and accepting it would let this screen show one
   // record's hex under another record's label.
   if (!isOutcomeDigest(value.manifestDigest, "beacon.outcome.manifest.v2")) return false;
+  if (!isManifestReference(value.manifestId, value.manifestDigest.value)) return false;
   if (!isOutcomeDigest(value.candidateArtifactDigest, "beacon.artifact.v1")) return false;
   if (!isOutcomeDigest(value.candidateContentDigest, "beacon.raw.v1")) return false;
   if (!isNonnegativeInteger(value.candidateContentBytes)) return false;
   if (value.candidateContentBytes > MAX_CANDIDATE_CONTENT_BYTES) return false;
   return value.mediaType === CANDIDATE_MEDIA_TYPE;
+}
+
+export type OutcomeCandidatePage = {
+  candidates: PreparedOutcomeCandidate[];
+  nextAfterManifestDigest: string | null;
+};
+
+/** Read one bounded page without selecting or preparing a candidate. */
+export function listOutcomeCandidates(
+  missionId: string,
+  afterManifestDigest: string | null,
+): Promise<OutcomeCandidatePage> {
+  return invokeAndValidate(
+    "list_mission_outcome_candidates",
+    { missionId, afterManifestDigest },
+    (value): value is OutcomeCandidatePage => {
+      if (!hasExactKeys(value, ["candidates", "nextAfterManifestDigest"])) return false;
+      const { candidates, nextAfterManifestDigest } = value;
+      if (!Array.isArray(candidates) || candidates.length > 64) return false;
+      let previous = afterManifestDigest;
+      const manifestIds = new Set<string>();
+      for (const candidate of candidates) {
+        if (!isPreparedOutcomeCandidate(candidate) || candidate.missionId !== missionId) return false;
+        const digest = candidate.manifestDigest.value;
+        if ((previous !== null && digest <= previous) || manifestIds.has(candidate.manifestId)) {
+          return false;
+        }
+        manifestIds.add(candidate.manifestId);
+        previous = digest;
+      }
+      return (
+        nextAfterManifestDigest === null ||
+        (candidates.length === 64 && nextAfterManifestDigest === previous)
+      );
+    },
+    "prepared candidate page",
+  );
 }
 
 /** Prepare one Outcome candidate from a Mission's recorded completion and evidence.
@@ -1982,8 +2027,9 @@ function isOutcomeCandidateDocument(value: unknown): value is OutcomeCandidateDo
   ) {
     return false;
   }
-  if (!isUuid(value.missionId) || !isUuid(value.manifestId)) return false;
+  if (!isUuid(value.missionId)) return false;
   if (!isOutcomeDigest(value.manifestDigest, "beacon.outcome.manifest.v2")) return false;
+  if (!isManifestReference(value.manifestId, value.manifestDigest.value)) return false;
   if (!isOutcomeDigest(value.candidateArtifactDigest, "beacon.artifact.v1")) return false;
   if (!isOutcomeDigest(value.candidateContentDigest, "beacon.raw.v1")) return false;
   if (!isNonnegativeInteger(value.candidateContentBytes)) return false;

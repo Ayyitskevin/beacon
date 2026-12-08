@@ -50,6 +50,7 @@ const COMMANDS: &[&str] = &[
     "get_mission_classification",
     "prepare_outcome_candidate",
     "read_outcome_candidate_document",
+    "list_mission_outcome_candidates",
     "admit_mission",
     "mission_publications",
     "outcome_document",

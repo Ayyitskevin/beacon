@@ -44,6 +44,10 @@ The [blueprint](docs/BLUEPRINT.md) defines the full product; the
 This is a scoped overview, not a complete inventory. See the
 [repository contract](AGENTS.md), [implementation records](docs/implementation/), and
 [AppImage first-launch evidence](docs/implementation/phase-1-appimage-first-launch.md).
+To reopen a prepared Outcome candidate after restarting Beacon, unlock your Workspace, open its Project,
+and find the Mission. Under **Prepared candidates**, select the preparation you want and choose
+**View candidate document**. Opening the stored document is read-only.
+
 Some earlier checkpoint descriptions predate later implementation; read each record's scope
 and evidence before treating it as a current capability claim.
 

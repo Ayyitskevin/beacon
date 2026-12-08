@@ -9,6 +9,15 @@ import { expectNoWcagViolations } from "./test/axe";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 const invokeMock = vi.mocked(invoke);
+function mockOutcomeInvoke(handler: Parameters<typeof invokeMock.mockImplementation>[0]): void {
+  invokeMock.mockImplementation((command, args, options) => {
+    if (command === "list_mission_outcome_candidates") {
+      return Promise.resolve({ candidates: [], nextAfterManifestDigest: null });
+    }
+    return handler(command, args, options);
+  });
+}
+
 const missionId = "22222222-2222-4222-8222-222222222222";
 const first = "a".repeat(64);
 const second = "b".repeat(64);
@@ -50,7 +59,7 @@ const documentFor = (version: number) => ({
 
 beforeEach(() => {
   invokeMock.mockReset();
-  invokeMock.mockImplementation((command, payload) => {
+  mockOutcomeInvoke((command, payload) => {
     if (command === "mission_publications") return Promise.resolve(publications);
     if (command === "outcome_document") {
       const version = (payload as { version: number | null }).version ?? 2;
@@ -105,7 +114,7 @@ it("renders the document as text and never as HTML", async () => {
   // One version only, so the fixture is self-consistent: the session guards refuse a history whose
   // versions do not run down to 1, and a document whose version exceeds its count. They caught this
   // fixture when it did not, which is the guards doing their job on the way in.
-  invokeMock.mockImplementation((command) => {
+  mockOutcomeInvoke((command) => {
     if (command === "mission_publications") {
       return Promise.resolve([{ ...publications[1], isCurrent: true }]);
     }
@@ -127,7 +136,7 @@ it("renders the document as text and never as HTML", async () => {
 });
 
 it("says so when a Mission has no published Outcome", async () => {
-  invokeMock.mockImplementation((command) => {
+  mockOutcomeInvoke((command) => {
     if (command === "mission_publications") return Promise.resolve([]);
     return Promise.reject(new Error("unexpected"));
   });
@@ -136,7 +145,7 @@ it("says so when a Mission has no published Outcome", async () => {
 });
 
 it("clears a failed version's error when another selected version loads", async () => {
-  invokeMock.mockImplementation((command, payload) => {
+  mockOutcomeInvoke((command, payload) => {
     if (command === "mission_publications") return Promise.resolve(publications);
     if (command === "outcome_document") {
       const version = (payload as { version: number }).version;
@@ -160,7 +169,7 @@ it("clears a failed version's error when another selected version loads", async 
 });
 
 it("labels each Mission's Outcome section with its own heading", async () => {
-  invokeMock.mockImplementation((command) => {
+  mockOutcomeInvoke((command) => {
     if (command === "mission_publications") return Promise.resolve([]);
     return Promise.reject(new Error(`unexpected command: ${String(command)}`));
   });
@@ -194,7 +203,7 @@ const copyOldExpected =
 const copyCurrentSource = "# Outcome, version two\r\n\r\nThe CURRENT document.\r\n";
 
 function mockCopyFixtures() {
-  invokeMock.mockImplementation((command, payload) => {
+  mockOutcomeInvoke((command, payload) => {
     if (command === "mission_publications") return Promise.resolve(publications);
     if (command === "outcome_document") {
       const version = (payload as { version: number | null }).version ?? 2;
@@ -373,7 +382,7 @@ it("retries the selected version's failed document read without restarting", asy
   let documentCalls = 0;
   const payloads: unknown[] = [];
   let resolveSecond: ((value: unknown) => void) | null = null;
-  invokeMock.mockImplementation((command, payload) => {
+  mockOutcomeInvoke((command, payload) => {
     if (command === "mission_publications") return Promise.resolve(soleReadPublication);
     if (command === "outcome_document") {
       documentCalls += 1;
@@ -435,7 +444,7 @@ it("ignores a read that settles after the operator selected another version", as
   const user = userEvent.setup();
   let rejectVersionTwo: ((cause: unknown) => void) | null = null;
   let documentCalls = 0;
-  invokeMock.mockImplementation((command, payload) => {
+  mockOutcomeInvoke((command, payload) => {
     if (command === "mission_publications") return Promise.resolve(publications);
     if (command === "outcome_document") {
       documentCalls += 1;
@@ -491,7 +500,7 @@ it("ignores a read that settles after the operator selected another version", as
 const historyRetryName = /^Retry publication history$/;
 
 it("does not call a failed publication history an empty one, and offers recovery", async () => {
-  invokeMock.mockImplementation((command) => {
+  mockOutcomeInvoke((command) => {
     if (command === "mission_publications") return Promise.reject(new Error("the list failed"));
     return Promise.reject(new Error(`unexpected command: ${String(command)}`));
   });
@@ -514,7 +523,7 @@ it("retries the publication history for the same Mission through the same reader
   let historyCalls = 0;
   let documentCalls = 0;
   const historyPayloads: unknown[] = [];
-  invokeMock.mockImplementation((command, payload) => {
+  mockOutcomeInvoke((command, payload) => {
     if (command === "mission_publications") {
       historyCalls += 1;
       historyPayloads.push(payload);
@@ -543,7 +552,7 @@ it("retries the publication history for the same Mission through the same reader
 it("shows a pending status while a retried publication-history read is in flight", async () => {
   const user = userEvent.setup();
   let historyCalls = 0;
-  invokeMock.mockImplementation((command) => {
+  mockOutcomeInvoke((command) => {
     if (command === "mission_publications") {
       historyCalls += 1;
       if (historyCalls === 1) return Promise.reject(new Error("the list failed"));
@@ -579,7 +588,7 @@ it("shows a pending status while a retried publication-history read is in flight
 it("recovers the version list and the selected document after a successful history retry", async () => {
   const user = userEvent.setup();
   let historyCalls = 0;
-  invokeMock.mockImplementation((command, payload) => {
+  mockOutcomeInvoke((command, payload) => {
     if (command === "mission_publications") {
       historyCalls += 1;
       if (historyCalls === 1) return Promise.reject(new Error("the list failed"));
@@ -613,7 +622,7 @@ it("recovers the version list and the selected document after a successful histo
 it("keeps a second failed publication-history read an error rather than an empty list", async () => {
   const user = userEvent.setup();
   let historyCalls = 0;
-  invokeMock.mockImplementation((command) => {
+  mockOutcomeInvoke((command) => {
     if (command === "mission_publications") {
       historyCalls += 1;
       return Promise.reject(new Error("the list failed again"));
@@ -643,7 +652,7 @@ it("ignores a history read that settles after the operator opened another Missio
   const otherMission = "33333333-3333-4333-8333-333333333333";
   let settleOld: ((value: unknown) => void) | null = null;
   let historyCalls = 0;
-  invokeMock.mockImplementation((command, payload) => {
+  mockOutcomeInvoke((command, payload) => {
     if (command === "mission_publications") {
       historyCalls += 1;
       const asked = (payload as { missionId: string }).missionId;

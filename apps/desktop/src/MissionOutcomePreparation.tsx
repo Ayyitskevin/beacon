@@ -38,7 +38,7 @@ const REQUESTS: readonly (readonly [AppendixRequest, string, string])[] = [
   ],
 ];
 
-const REQUEST_LABEL: Record<AppendixRequest, string> = {
+export const APPENDIX_REQUEST_LABEL: Record<AppendixRequest, string> = {
   policy_default: "Policy default",
   include: "Include verification appendix",
 };
@@ -111,7 +111,13 @@ function describePreparationError(error: unknown): string {
  *  as evidence that it was recorded. */
 type Intent = { missionId: string; appendixRequest: AppendixRequest };
 
-export function MissionOutcomePreparation({ missionId }: { missionId: string }): React.JSX.Element {
+export function MissionOutcomePreparation({
+  missionId,
+  onPrepared,
+}: {
+  missionId: string;
+  onPrepared?: () => void;
+}): React.JSX.Element {
   const styles = useStyles();
   const headingId = useId();
   const [choice, setChoice] = useState<"" | AppendixRequest>("");
@@ -179,6 +185,7 @@ export function MissionOutcomePreparation({ missionId }: { missionId: string }):
         setPending(false);
         setReceipt(prepared);
         setOutcome("prepared");
+        onPrepared?.();
       },
       (error: unknown) => {
         if (stale(mine)) return;
@@ -241,14 +248,14 @@ export function MissionOutcomePreparation({ missionId }: { missionId: string }):
           <p className={styles.body}>
             Outcome candidate prepared. Preparing does not evaluate or publish it.
           </p>
-          {/* C7 replaced the temporary "this screen cannot display its document yet" line. Keeping
-              it beside a working View control would be false. The child gets the HELD receipt as a
-              prop -- it never parses this panel's DOM for an identity -- and it runs nothing until
-              the Operator clicks. */}
-          <OutcomeCandidateDocument receipt={receipt} />
+          {onPrepared === undefined ? (
+            <OutcomeCandidateDocument receipt={receipt} />
+          ) : (
+            <p className={styles.body}>Open the stored document under Prepared candidates.</p>
+          )}
           <ul className={styles.identities}>
             <li>
-              <span>{`Appendix: ${REQUEST_LABEL[receipt.appendixRequest]} — ${MODE_LABEL[receipt.appendixMode]}.`}</span>
+              <span>{`Appendix: ${APPENDIX_REQUEST_LABEL[receipt.appendixRequest]} — ${MODE_LABEL[receipt.appendixMode]}.`}</span>
             </li>
             <li>
               Manifest: <span className={styles.digest}>{receipt.manifestId}</span>
