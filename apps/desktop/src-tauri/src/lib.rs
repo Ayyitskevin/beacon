@@ -3716,12 +3716,14 @@ mod tests {
         // Counted at THIS source: 80 + the four preparation codes, 24 + the two preparation carriers.
         // 84 before C7, plus its two candidate-document codes.
         // 86 before B15 F1, plus `COMPLETION_CLASSIFICATION_REQUIRED`.
-        assert_eq!(remote_rows().len(), 87, "R42S1.DESKTOP.CARDINALITY.REMOTE");
+        // 87 before independent review preview, plus its four typed refusals.
+        assert_eq!(remote_rows().len(), 91, "R42S1.DESKTOP.CARDINALITY.REMOTE");
         // 26 before C7, plus its `OutcomeCandidateDocument` carrier.
         assert_eq!(local_rows().len(), 27, "R42S1.DESKTOP.CARDINALITY.LOCAL");
         // 110 before C7: two new Remote codes and the new local carrier.
         // 113 before B15 F1, plus the one new Remote code.
-        assert_eq!(cases.len(), 114, "R42S1.DESKTOP.CARDINALITY.CASES");
+        // 114 before independent review preview, plus the same four refusals.
+        assert_eq!(cases.len(), 118, "R42S1.DESKTOP.CARDINALITY.CASES");
         let ids: std::collections::BTreeSet<&str> =
             cases.iter().map(|case| case.id.as_str()).collect();
         assert_eq!(ids.len(), cases.len(), "R42S1.DESKTOP.CASE_IDS_UNIQUE");
