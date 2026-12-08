@@ -7,7 +7,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::artifact::{
@@ -15,7 +15,8 @@ use crate::artifact::{
 };
 use crate::evaluation::Evaluator;
 use crate::mission::{
-    MissionError, MissionView, mission_within_context_read_limits, verified_mission_admission,
+    MissionError, MissionView, mission_within_context_read_limits,
+    verified_mission_admission_with_event,
 };
 use crate::operator_account::{OperatorAccountError, OperatorAccountService};
 use crate::outcome::SourceDigest;
@@ -35,6 +36,12 @@ use crate::{
     BeaconCapability, LocalModelActivation, LocalModelActivationError, LocalModelActivationState,
     ResidentAgentView, ResidentConfiguration, ResidentConfigurationError,
     ResidentConfigurationState, ResidentLifecycle, ResidentLifecycleError,
+};
+
+mod preview;
+
+pub use preview::{
+    CandidateReviewPreview, CandidateReviewPreviewError, ReviewPreviewReviewer, ReviewPreviewSource,
 };
 
 const RUBRIC_BYTES: &[u8] = include_bytes!("../resources/evaluation/outcome-fidelity-v1.txt");
@@ -267,120 +274,207 @@ impl CandidateEvaluationService {
         manifest_digest: &str,
     ) -> Result<Option<CandidateEvaluationContext>, CandidateEvaluationError> {
         self.accounts.with_authenticated_store(|connection, _now| {
-            if manifest_digest.len() != 64
-                || !manifest_digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
-                return Err(CandidateEvaluationError::InvalidManifestDigest);
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(CandidateEvaluationError::from)?;
+            let Some(proven) = self.read_candidate(&transaction, manifest_digest)? else {
+                return Ok(None);
+            };
+            let context = self.context_for_candidate(&transaction, proven)?;
+            transaction.commit()?;
+            Ok(Some(context))
+        })
+    }
+
+    fn read_candidate(
+        &self,
+        connection: &Connection,
+        manifest_digest: &str,
+    ) -> Result<Option<ProvenCandidate>, CandidateEvaluationError> {
+        if manifest_digest.len() != 64
+            || !manifest_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(CandidateEvaluationError::InvalidManifestDigest);
+        }
+        match candidate_context_read_preflight(connection, self.workspace_id, manifest_digest)
+            .map_err(CandidateEvaluationError::Manifest)?
+        {
+            CandidateContextReadPreflight::Absent => return Ok(None),
+            CandidateContextReadPreflight::OverLimit => {
+                return Err(CandidateEvaluationError::ReadLimit);
             }
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            match candidate_context_read_preflight(&transaction, self.workspace_id, manifest_digest)
-                .map_err(CandidateEvaluationError::Manifest)?
-            {
-                CandidateContextReadPreflight::Absent => return Ok(None),
-                CandidateContextReadPreflight::OverLimit => return Err(CandidateEvaluationError::ReadLimit),
-                CandidateContextReadPreflight::Keys { candidate_digest, mission_id } => {
-                    if !artifact_within_context_read_limits(&transaction, self.workspace_id, &candidate_digest)
-                        .map_err(CandidateEvaluationError::Artifact)?
-                        || !mission_within_context_read_limits(&transaction, self.workspace_id, mission_id)
-                            .map_err(CandidateEvaluationError::Mission)?
-                    {
-                        return Err(CandidateEvaluationError::ReadLimit);
-                    }
+            CandidateContextReadPreflight::Keys {
+                candidate_digest,
+                mission_id,
+            } => {
+                if !artifact_within_context_read_limits(
+                    connection,
+                    self.workspace_id,
+                    &candidate_digest,
+                )
+                .map_err(CandidateEvaluationError::Artifact)?
+                    || !mission_within_context_read_limits(
+                        connection,
+                        self.workspace_id,
+                        mission_id,
+                    )
+                    .map_err(CandidateEvaluationError::Mission)?
+                {
+                    return Err(CandidateEvaluationError::ReadLimit);
                 }
             }
-            let (manifest, candidate) = match verified_candidate_context_within(
-                &transaction,
-                self.workspace_id,
-                manifest_digest,
-            ) {
+        }
+        let (manifest, candidate) =
+            match verified_candidate_context_within(connection, self.workspace_id, manifest_digest)
+            {
                 Ok(records) => records,
                 Err(ManifestStoreRefusal::Absent | ManifestStoreRefusal::CrossWorkspace) => {
                     return Ok(None);
                 }
                 Err(error) => return Err(CandidateEvaluationError::Manifest(error)),
             };
-            let mission_admission = verified_mission_admission(
-                &transaction,
+        let (mission_admission, mission_event) = verified_mission_admission_with_event(
+            connection,
+            self.workspace_id,
+            manifest.manifest().mission_id,
+        )
+        .map_err(CandidateEvaluationError::Mission)?
+        .ok_or(CandidateEvaluationError::MissionAbsent)?;
+        if !matches!(candidate.payload().context,
+            ArtifactContext::Mission { project_id, mission_id }
+                if project_id == mission_admission.project_id && mission_id == mission_admission.id)
+        {
+            return Err(CandidateEvaluationError::ScopeMismatch);
+        }
+        Ok(Some(ProvenCandidate {
+            manifest,
+            artifact: candidate,
+            mission: mission_admission,
+            mission_event,
+        }))
+    }
+
+    fn context_for_candidate(
+        &self,
+        connection: &Connection,
+        proven: ProvenCandidate,
+    ) -> Result<CandidateEvaluationContext, CandidateEvaluationError> {
+        let ProvenCandidate {
+            manifest,
+            artifact: candidate,
+            mission: mission_admission,
+            ..
+        } = proven;
+        let admitted_non_author_residents: Vec<Evaluator> = mission_admission
+            .members
+            .iter()
+            .filter(|member| member.resident_id != candidate.payload().accountable_resident_id)
+            .map(|member| Evaluator {
+                resident_id: member.resident_id,
+                configuration_id: member.admission_configuration_id,
+            })
+            .collect();
+        let mut current_evaluator_evidence = Vec::new();
+        for admitted in &admitted_non_author_residents {
+            if !lifecycle_within_context_read_limits(
+                connection,
                 self.workspace_id,
-                manifest.manifest().mission_id,
+                admitted.resident_id,
             )
-            .map_err(CandidateEvaluationError::Mission)?
-            .ok_or(CandidateEvaluationError::MissionAbsent)?;
-            if !matches!(candidate.payload().context,
-                ArtifactContext::Mission { project_id, mission_id }
-                    if project_id == mission_admission.project_id && mission_id == mission_admission.id)
+            .map_err(CandidateEvaluationError::Resident)?
+                || !configuration_within_context_read_limits(
+                    connection,
+                    self.workspace_id,
+                    admitted.resident_id,
+                )
+                .map_err(CandidateEvaluationError::Configuration)?
             {
-                return Err(CandidateEvaluationError::ScopeMismatch);
+                return Err(CandidateEvaluationError::ReadLimit);
             }
-            let admitted_non_author_residents: Vec<Evaluator> = mission_admission
-                .members
-                .iter()
-                .filter(|member| member.resident_id != candidate.payload().accountable_resident_id)
-                .map(|member| Evaluator {
-                    resident_id: member.resident_id,
-                    configuration_id: member.admission_configuration_id,
+            let resident = verified_resident_lifecycle_within(
+                connection,
+                self.workspace_id,
+                admitted.resident_id,
+            )
+            .map_err(CandidateEvaluationError::Resident)?;
+            let current_configuration = verified_current_configuration_within(
+                connection,
+                self.workspace_id,
+                admitted.resident_id,
+            )
+            .map_err(CandidateEvaluationError::Configuration)?;
+            let mut gaps = Vec::new();
+            if resident.lifecycle != ResidentLifecycle::Active {
+                gaps.push(CurrentEvaluatorGap::ResidentNotActive);
+            }
+            if current_configuration.state == ResidentConfigurationState::Cleared {
+                gaps.push(CurrentEvaluatorGap::ConfigurationCleared);
+            }
+            if current_configuration.id != admitted.configuration_id {
+                gaps.push(CurrentEvaluatorGap::ConfigurationChanged);
+            }
+            if !current_configuration
+                .binding
+                .as_ref()
+                .is_some_and(|binding| {
+                    binding
+                        .capabilities
+                        .contains(&BeaconCapability::ArtifactEvaluate)
                 })
-                .collect();
-            let mut current_evaluator_evidence = Vec::new();
-            for admitted in &admitted_non_author_residents {
-                if !lifecycle_within_context_read_limits(&transaction, self.workspace_id, admitted.resident_id)
-                    .map_err(CandidateEvaluationError::Resident)?
-                    || !configuration_within_context_read_limits(&transaction, self.workspace_id, admitted.resident_id)
-                        .map_err(CandidateEvaluationError::Configuration)? {
-                    return Err(CandidateEvaluationError::ReadLimit);
-                }
-                let resident = verified_resident_lifecycle_within(
-                    &transaction, self.workspace_id, admitted.resident_id,
-                ).map_err(CandidateEvaluationError::Resident)?;
-                let current_configuration = verified_current_configuration_within(
-                    &transaction, self.workspace_id, admitted.resident_id,
-                ).map_err(CandidateEvaluationError::Configuration)?;
-                let mut gaps = Vec::new();
-                if resident.lifecycle != ResidentLifecycle::Active {
-                    gaps.push(CurrentEvaluatorGap::ResidentNotActive);
-                }
-                if current_configuration.state == ResidentConfigurationState::Cleared {
-                    gaps.push(CurrentEvaluatorGap::ConfigurationCleared);
-                }
-                if current_configuration.id != admitted.configuration_id {
-                    gaps.push(CurrentEvaluatorGap::ConfigurationChanged);
-                }
-                if !current_configuration.binding.as_ref().is_some_and(|binding|
-                    binding.capabilities.contains(&BeaconCapability::ArtifactEvaluate)) {
-                    gaps.push(CurrentEvaluatorGap::MissingArtifactEvaluate);
-                }
-                let activation = if let Some(binding) = &current_configuration.binding {
-                    let (configured, latest_for_resource) = verified_activation_chain_within(
-                        &transaction, self.workspace_id, binding.activation_id,
-                    ).map_err(CandidateEvaluationError::Activation)?;
-                    if configured.id != latest_for_resource.id {
-                        gaps.push(CurrentEvaluatorGap::ActivationSuperseded);
-                    }
-                    if latest_for_resource.state == LocalModelActivationState::Inactive {
-                        gaps.push(CurrentEvaluatorGap::ActivationInactive);
-                    }
-                    Some(CurrentActivationEvidence { configured, latest_for_resource })
-                } else { None };
-                current_evaluator_evidence.push(CurrentEvaluatorEvidence {
-                    admitted: *admitted, resident, current_configuration, activation, gaps,
-                });
+            {
+                gaps.push(CurrentEvaluatorGap::MissingArtifactEvaluate);
             }
-            let rubric = ProposedOutcomeFidelityRubric {
-                digest: SourceDigest {
-                    algorithm: "sha256".to_owned(),
-                    canonicalizer: "beacon.raw.v1".to_owned(),
-                    value: data_encoding::HEXLOWER.encode(&crate::proposal::sha256(RUBRIC_BYTES)),
-                },
+            let activation = if let Some(binding) = &current_configuration.binding {
+                let (configured, latest_for_resource) = verified_activation_chain_within(
+                    connection,
+                    self.workspace_id,
+                    binding.activation_id,
+                )
+                .map_err(CandidateEvaluationError::Activation)?;
+                if configured.id != latest_for_resource.id {
+                    gaps.push(CurrentEvaluatorGap::ActivationSuperseded);
+                }
+                if latest_for_resource.state == LocalModelActivationState::Inactive {
+                    gaps.push(CurrentEvaluatorGap::ActivationInactive);
+                }
+                Some(CurrentActivationEvidence {
+                    configured,
+                    latest_for_resource,
+                })
+            } else {
+                None
             };
-            transaction.commit()?;
-            Ok(Some(CandidateEvaluationContext {
-                manifest,
-                candidate,
-                mission_admission,
-                admitted_non_author_residents,
-                current_evaluator_evidence,
-                rubric,
-            }))
+            current_evaluator_evidence.push(CurrentEvaluatorEvidence {
+                admitted: *admitted,
+                resident,
+                current_configuration,
+                activation,
+                gaps,
+            });
+        }
+        let rubric = ProposedOutcomeFidelityRubric {
+            digest: SourceDigest {
+                algorithm: "sha256".to_owned(),
+                canonicalizer: "beacon.raw.v1".to_owned(),
+                value: data_encoding::HEXLOWER.encode(&crate::proposal::sha256(RUBRIC_BYTES)),
+            },
+        };
+        Ok(CandidateEvaluationContext {
+            manifest,
+            candidate,
+            mission_admission,
+            admitted_non_author_residents,
+            current_evaluator_evidence,
+            rubric,
         })
     }
+}
+
+struct ProvenCandidate {
+    manifest: StoredOutcomeManifest,
+    artifact: VerifiedArtifactRecord,
+    mission: MissionView,
+    mission_event: String,
 }

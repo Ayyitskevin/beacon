@@ -200,6 +200,10 @@ pub enum LocalErrorCode {
     OutcomeNoClassificationAtCompletion,
     OutcomePreparationUnavailable,
     OutcomeCandidateNotFound,
+    ReviewMissionMismatch,
+    ReviewSelfRefused,
+    ReviewReviewerNotAdmitted,
+    ReviewEvidenceUnavailable,
     OutcomeCandidateUnavailable,
     OutcomeAbsent,
     OutcomeUnavailable,
@@ -1156,6 +1160,179 @@ impl From<OutcomeCandidateSummary> for PreparedOutcomeCandidateDto {
     }
 }
 
+/// Local evidence metadata. The owner supplies each identity from one authenticated snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewPreviewDto {
+    pub mission_id: uuid::Uuid,
+    pub manifest_id: uuid::Uuid,
+    pub manifest_digest: DigestEnvelopeDto,
+    pub candidate_artifact_digest: crate::ArtifactDigest,
+    pub candidate_content_digest: crate::ArtifactDigest,
+    pub candidate_content_bytes: u64,
+    pub author_resident_id: uuid::Uuid,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub prospective_reviewer_id: Option<uuid::Uuid>,
+    pub reviewers: Vec<ReviewPreviewReviewerDto>,
+    pub evidence: Vec<ReviewPreviewSourceDto>,
+    pub evidence_digest: DigestEnvelopeDto,
+    pub rubric: ReviewPreviewRubricDto,
+    pub authority: ReviewAuthorityDto,
+    pub eligibility: ReviewEligibilityDto,
+    pub remote_packet: RemotePacketDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewPreviewReviewerDto {
+    pub resident_id: uuid::Uuid,
+    pub name: String,
+    pub admitted_configuration_id: uuid::Uuid,
+    pub current_configuration_id: uuid::Uuid,
+    pub gaps: Vec<ReviewerGapDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerGapDto {
+    ResidentNotActive,
+    ConfigurationCleared,
+    ConfigurationChanged,
+    MissingArtifactEvaluate,
+    ActivationSuperseded,
+    ActivationInactive,
+}
+
+impl From<crate::CurrentEvaluatorGap> for ReviewerGapDto {
+    fn from(gap: crate::CurrentEvaluatorGap) -> Self {
+        use crate::CurrentEvaluatorGap as G;
+        match gap {
+            G::ResidentNotActive => Self::ResidentNotActive,
+            G::ConfigurationCleared => Self::ConfigurationCleared,
+            G::ConfigurationChanged => Self::ConfigurationChanged,
+            G::MissingArtifactEvaluate => Self::MissingArtifactEvaluate,
+            G::ActivationSuperseded => Self::ActivationSuperseded,
+            G::ActivationInactive => Self::ActivationInactive,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAuthorityDto {
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewEligibilityDto {
+    NotMeasured,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemotePacketDto {
+    Withheld,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewPreviewSourceDto {
+    pub kind: ReviewPreviewSourceKindDto,
+    pub record_identity: String,
+    pub sha256: String,
+    pub byte_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewPreviewSourceKindDto {
+    CandidateArtifact,
+    CandidateContent,
+    Completion,
+    Manifest,
+    Mission,
+    Policy,
+}
+
+impl TryFrom<&str> for ReviewPreviewSourceKindDto {
+    type Error = LocalTransportError;
+
+    fn try_from(kind: &str) -> Result<Self, Self::Error> {
+        match kind {
+            "candidate_artifact" => Ok(Self::CandidateArtifact),
+            "candidate_content" => Ok(Self::CandidateContent),
+            "completion" => Ok(Self::Completion),
+            "manifest" => Ok(Self::Manifest),
+            "mission" => Ok(Self::Mission),
+            "policy" => Ok(Self::Policy),
+            _ => Err(review_refusal(LocalErrorCode::ReviewEvidenceUnavailable)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewPreviewRubricDto {
+    pub id: String,
+    pub version: u32,
+    pub digest: DigestEnvelopeDto,
+}
+
+impl TryFrom<crate::CandidateReviewPreview> for ReviewPreviewDto {
+    type Error = LocalTransportError;
+
+    fn try_from(value: crate::CandidateReviewPreview) -> Result<Self, Self::Error> {
+        let envelope = |digest: crate::outcome::SourceDigest| DigestEnvelopeDto {
+            algorithm: digest.algorithm,
+            canonicalizer: digest.canonicalizer,
+            value: digest.value,
+        };
+        Ok(Self {
+            mission_id: value.mission_id,
+            manifest_id: value.manifest_id,
+            manifest_digest: envelope(value.manifest_digest),
+            candidate_artifact_digest: value.candidate_artifact_digest,
+            candidate_content_digest: value.candidate_content_digest,
+            candidate_content_bytes: value.candidate_content_bytes,
+            author_resident_id: value.author_resident_id,
+            prospective_reviewer_id: value.prospective_reviewer_id,
+            reviewers: value
+                .reviewers
+                .into_iter()
+                .map(|reviewer| ReviewPreviewReviewerDto {
+                    resident_id: reviewer.resident_id,
+                    name: reviewer.name,
+                    admitted_configuration_id: reviewer.admitted_configuration_id,
+                    current_configuration_id: reviewer.current_configuration_id,
+                    gaps: reviewer.gaps.into_iter().map(Into::into).collect(),
+                })
+                .collect(),
+            evidence: value
+                .evidence
+                .into_iter()
+                .map(|source| {
+                    Ok(ReviewPreviewSourceDto {
+                        kind: source.kind.try_into()?,
+                        record_identity: source.record_identity,
+                        sha256: source.sha256,
+                        byte_count: source.byte_count,
+                    })
+                })
+                .collect::<Result<_, LocalTransportError>>()?,
+            evidence_digest: envelope(value.evidence_digest),
+            rubric: ReviewPreviewRubricDto {
+                id: value.rubric.id().to_owned(),
+                version: value.rubric.version(),
+                digest: envelope(value.rubric.digest().clone()),
+            },
+            authority: ReviewAuthorityDto::Missing,
+            eligibility: ReviewEligibilityDto::NotMeasured,
+            remote_packet: RemotePacketDto::Withheld,
+        })
+    }
+}
+
 /// One verified Mission page. The continuation is the last displayed digest, and is absent on the
 /// final page. No page contains document bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1451,6 +1628,11 @@ enum LocalCommand {
     ReadOutcomeCandidateDocument {
         manifest_digest: String,
     },
+    ReviewPreview {
+        mission_id: uuid::Uuid,
+        manifest_digest: String,
+        reviewer_id: Option<uuid::Uuid>,
+    },
     /// Verified metadata only, for one Mission in the authenticated Workspace.
     ListOutcomeCandidates {
         mission_id: uuid::Uuid,
@@ -1481,6 +1663,22 @@ struct ResponseEnvelope {
     protocol: u16,
     result: Option<LocalResult>,
     error: Option<WireError>,
+}
+
+impl ResponseEnvelope {
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
+        let bytes = Zeroizing::new(serde_json::to_vec(self)?);
+        if matches!(self.result, Some(LocalResult::ReviewPreview { .. }))
+            && bytes.len() as u64 > MAX_MESSAGE_BYTES
+        {
+            // No partial evidence index, no larger response domain for any command.
+            let refusal = response_from_transport_error(review_refusal(
+                LocalErrorCode::ReviewEvidenceUnavailable,
+            ));
+            return serde_json::to_vec(&refusal).map(Zeroizing::new);
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1588,6 +1786,9 @@ enum LocalResult {
     OutcomeCandidateDocument {
         document: OutcomeCandidateDocumentDto,
     },
+    ReviewPreview {
+        preview: ReviewPreviewDto,
+    },
     OutcomeCandidates {
         page: OutcomeCandidatePageDto,
     },
@@ -1639,6 +1840,7 @@ pub struct LocalSupervisorServer {
     mission_completions: crate::MissionCompletionReadService,
     completion_commands: crate::MissionCompletionCommandService,
     impact_classifications: crate::MissionImpactCommandService,
+    candidate_evaluations: crate::CandidateEvaluationService,
     outcomes: OutcomeService,
     resource_discovery: ResourceDiscoveryService,
     disk_encryption: DiskEncryptionService,
@@ -1691,6 +1893,8 @@ impl LocalSupervisorServer {
             crate::MissionCompletionCommandService::new(Arc::clone(&accounts), report.workspace.id);
         let impact_classifications =
             crate::MissionImpactCommandService::new(Arc::clone(&accounts), report.workspace.id);
+        let candidate_evaluations =
+            crate::CandidateEvaluationService::new(Arc::clone(&accounts), report.workspace.id);
         let outcomes = OutcomeService::new(Arc::clone(&accounts), report.workspace.id);
         let resource_discovery =
             ResourceDiscoveryService::new(Arc::clone(&accounts), config.local_model_endpoint);
@@ -1728,6 +1932,7 @@ impl LocalSupervisorServer {
             mission_completions,
             completion_commands,
             impact_classifications,
+            candidate_evaluations,
             outcomes,
             resource_discovery,
             disk_encryption,
@@ -1763,8 +1968,7 @@ impl LocalSupervisorServer {
             .and_then(|()| self.read_request(&mut stream))
             .and_then(|request| self.dispatch(request))
             .unwrap_or_else(response_from_transport_error);
-        if let Ok(serialized) = serde_json::to_vec(&response) {
-            let serialized = Zeroizing::new(serialized);
+        if let Ok(serialized) = response.encode() {
             let _ = stream.write_all(&serialized);
         }
     }
@@ -2309,6 +2513,20 @@ impl LocalSupervisorServer {
                     document: self.read_outcome_candidate_document(&manifest_digest)?,
                 }
             }
+            LocalCommand::ReviewPreview {
+                mission_id,
+                manifest_digest,
+                reviewer_id,
+            } => {
+                let verified = self
+                    .candidate_evaluations
+                    .preview(mission_id, &manifest_digest, reviewer_id)
+                    .map_err(review_preview_error)?
+                    .ok_or_else(|| review_refusal(LocalErrorCode::OutcomeCandidateNotFound))?;
+                LocalResult::ReviewPreview {
+                    preview: verified.try_into()?,
+                }
+            }
             LocalCommand::ListOutcomeCandidates {
                 mission_id,
                 after_manifest_digest,
@@ -2842,6 +3060,28 @@ impl LocalSupervisorClient {
         }
     }
 
+    pub fn review_preview(
+        &self,
+        mission_id: uuid::Uuid,
+        manifest_digest: &str,
+        reviewer_id: Option<uuid::Uuid>,
+    ) -> Result<ReviewPreviewDto, LocalTransportError> {
+        match self.send(LocalCommand::ReviewPreview {
+            mission_id,
+            manifest_digest: manifest_digest.to_owned(),
+            reviewer_id,
+        })? {
+            LocalResult::ReviewPreview { preview }
+                if preview.mission_id == mission_id
+                    && preview.manifest_digest.value == manifest_digest
+                    && preview.prospective_reviewer_id == reviewer_id =>
+            {
+                Ok(preview)
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
     pub fn read_outcome_candidate_document(
         &self,
         manifest_digest: &str,
@@ -2994,6 +3234,7 @@ fn response_max(command: &LocalCommand) -> u64 {
         // Fixed-size metadata (including three digest envelopes), no document bytes. Recall bounds
         // the list in the owner so it, too, stays within the ordinary frame.
         | LocalCommand::PrepareOutcomeCandidate { .. }
+        | LocalCommand::ReviewPreview { .. }
         | LocalCommand::ListOutcomeCandidates { .. }
         | LocalCommand::Status
         | LocalCommand::SessionPolicy
@@ -3844,6 +4085,28 @@ fn wire_error_from_post_preparation(_fault: PostPreparationFault) -> WireError {
     }
 }
 
+fn review_refusal(code: LocalErrorCode) -> LocalTransportError {
+    LocalTransportError::Remote {
+        code,
+        retry_after_ms: None,
+    }
+}
+
+fn review_preview_error(error: crate::CandidateReviewPreviewError) -> LocalTransportError {
+    use crate::CandidateReviewPreviewError as E;
+    match error {
+        E::Context(crate::CandidateEvaluationError::Account(error)) => {
+            LocalTransportError::Account(error)
+        }
+        E::MissionMismatch => review_refusal(LocalErrorCode::ReviewMissionMismatch),
+        E::SelfReview => review_refusal(LocalErrorCode::ReviewSelfRefused),
+        E::ReviewerNotAdmitted => review_refusal(LocalErrorCode::ReviewReviewerNotAdmitted),
+        E::EvidenceUnavailable | E::Context(_) => {
+            review_refusal(LocalErrorCode::ReviewEvidenceUnavailable)
+        }
+    }
+}
+
 /// The candidate document read: absence is answerable at the FIRST manifest read and nowhere else.
 ///
 /// `Absent` and `CrossWorkspace` at that first read are ONE answer, deliberately. The owner's
@@ -4033,6 +4296,46 @@ mod tests {
     // ---------------------------------------------------------------------------------------
     // B16 -- the two boundaries, measured on the ACTUAL types and the ACTUAL server read.
     // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn review_preview_closes_the_dto_and_refuses_a_frame_that_cannot_fit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/review-preview.json");
+        let fixture: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let raw = &fixture["selected"]["response"];
+        let preview: super::ReviewPreviewDto = serde_json::from_value(raw.clone()).unwrap();
+        let encode = |preview| {
+            ResponseEnvelope {
+                protocol: PROTOCOL_VERSION,
+                result: Some(LocalResult::ReviewPreview { preview }),
+                error: None,
+            }
+            .encode()
+            .unwrap()
+        };
+        let valid: serde_json::Value = serde_json::from_slice(&encode(preview.clone())).unwrap();
+        assert_eq!(&valid["result"]["preview"], raw);
+        let mut widened = raw.clone();
+        widened["reviewers"][0]["endpoint"] = serde_json::json!("private");
+        assert!(serde_json::from_value::<super::ReviewPreviewDto>(widened).is_err());
+        let mut missing = raw.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("prospectiveReviewerId");
+        assert!(serde_json::from_value::<super::ReviewPreviewDto>(missing).is_err());
+        let mut unknown = raw.clone();
+        unknown["eligibility"] = serde_json::json!("eligible");
+        assert!(serde_json::from_value::<super::ReviewPreviewDto>(unknown).is_err());
+
+        let mut too_large = preview;
+        too_large.evidence[0].record_identity = "x".repeat(MAX_MESSAGE_BYTES as usize);
+        let refusal: serde_json::Value = serde_json::from_slice(&encode(too_large)).unwrap();
+        assert_eq!(
+            refusal,
+            serde_json::json!({"protocol":1,"result":null,"error":{"code":"review_evidence_unavailable","retry_after_ms":null}})
+        );
+    }
 
     /// The owner's closed value domain, written here as independent literals.
     ///
@@ -5275,6 +5578,10 @@ mod tests {
         "OutcomeNoClassificationAtCompletion" | LocalErrorCode::OutcomeNoClassificationAtCompletion => "OutcomeNoClassificationAtCompletion", LocalErrorCode::OutcomeNoClassificationAtCompletion, &[];
         "OutcomePreparationUnavailable" | LocalErrorCode::OutcomePreparationUnavailable => "OutcomePreparationUnavailable", LocalErrorCode::OutcomePreparationUnavailable, &[];
         "OutcomeCandidateNotFound" | LocalErrorCode::OutcomeCandidateNotFound => "OutcomeCandidateNotFound", LocalErrorCode::OutcomeCandidateNotFound, &[];
+        "ReviewMissionMismatch" | LocalErrorCode::ReviewMissionMismatch => "ReviewMissionMismatch", LocalErrorCode::ReviewMissionMismatch, &[];
+        "ReviewSelfRefused" | LocalErrorCode::ReviewSelfRefused => "ReviewSelfRefused", LocalErrorCode::ReviewSelfRefused, &[];
+        "ReviewReviewerNotAdmitted" | LocalErrorCode::ReviewReviewerNotAdmitted => "ReviewReviewerNotAdmitted", LocalErrorCode::ReviewReviewerNotAdmitted, &[];
+        "ReviewEvidenceUnavailable" | LocalErrorCode::ReviewEvidenceUnavailable => "ReviewEvidenceUnavailable", LocalErrorCode::ReviewEvidenceUnavailable, &[];
         "OutcomeCandidateUnavailable" | LocalErrorCode::OutcomeCandidateUnavailable => "OutcomeCandidateUnavailable", LocalErrorCode::OutcomeCandidateUnavailable, &[];
         "OutcomeAbsent" | LocalErrorCode::OutcomeAbsent => "OutcomeAbsent", LocalErrorCode::OutcomeAbsent, &[];
         "OutcomeUnavailable" | LocalErrorCode::OutcomeUnavailable => "OutcomeUnavailable", LocalErrorCode::OutcomeUnavailable, &[];
@@ -7074,7 +7381,7 @@ mod tests {
         // `outcome_candidate_unavailable`.
         assert_eq!(
             code_rows().len(),
-            87,
+            91,
             "R42S2.TRANSPORT.CARDINALITY.LocalErrorCode"
         );
         // 23 before this slice, plus the `MissionCompletionCommand` carrier. 27 before C7, plus its
@@ -7109,7 +7416,8 @@ mod tests {
         // per disagreement label. Measured after the walk, not predicted: my design paper said 881
         // by counting the enum's three arms, which is the count that hides the twelve labels a
         // caller actually matches on (B6.11).
-        assert_eq!(cases.len(), 1073, "R42S2.TRANSPORT.CARDINALITY.CASES");
+        // Review Preview adds four opaque Remote codes.
+        assert_eq!(cases.len(), 1077, "R42S2.TRANSPORT.CARDINALITY.CASES");
         assert_eq!(
             supervisor_rows().len(),
             80,
@@ -7982,7 +8290,7 @@ mod tests {
     /// read off the enum: a spelling that agreed with the code because it was generated from it
     /// would witness nothing. (`MissionCompletionUnavailable` has no row here -- C3 added the code
     /// without a spelling; that gap is C3's to close, not this slice's to edit.)
-    const CODE_SPELLINGS: [(&str, &str, &str); 86] = [
+    const CODE_SPELLINGS: [(&str, &str, &str); 90] = [
         ("PasswordTooShort", "password_too_short", "PasswordTooShort"),
         ("PasswordTooLong", "password_too_long", "PasswordTooLong"),
         (
@@ -8185,6 +8493,26 @@ mod tests {
             "OutcomeCandidateUnavailable",
             "outcome_candidate_unavailable",
             "OutcomeCandidateUnavailable",
+        ),
+        (
+            "ReviewMissionMismatch",
+            "review_mission_mismatch",
+            "ReviewMissionMismatch",
+        ),
+        (
+            "ReviewSelfRefused",
+            "review_self_refused",
+            "ReviewSelfRefused",
+        ),
+        (
+            "ReviewReviewerNotAdmitted",
+            "review_reviewer_not_admitted",
+            "ReviewReviewerNotAdmitted",
+        ),
+        (
+            "ReviewEvidenceUnavailable",
+            "review_evidence_unavailable",
+            "ReviewEvidenceUnavailable",
         ),
         ("OutcomeAbsent", "outcome_absent", "OutcomeAbsent"),
         (
@@ -8411,7 +8739,7 @@ mod tests {
     #[test]
     fn r42_wire_projection_preserves_the_closed_contract() {
         assert_eq!(WIRE_MAP.len(), 200, "R42S2.WIRE.CARDINALITY.MAP");
-        assert_eq!(CODE_SPELLINGS.len(), 86, "R42S2.WIRE.CARDINALITY.CODES");
+        assert_eq!(CODE_SPELLINGS.len(), 90, "R42S2.WIRE.CARDINALITY.CODES");
 
         // Lead cases, in the spec's order, so a mutant's first RED is predictable.
         let leads: Vec<(String, LocalTransportError, &'static str, Option<u64>)> = vec![

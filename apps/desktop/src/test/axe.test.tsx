@@ -134,6 +134,7 @@ it("every surface test file runs the WCAG bar", () => {
     "OutcomeCandidateDocument.test.tsx",
     "PreparedCandidateJourney.test.tsx",
     "ProjectMissions.test.tsx",
+    "ReviewPreview.test.tsx",
     "SampleProject.test.tsx",
   ]);
 

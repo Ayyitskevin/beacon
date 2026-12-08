@@ -71,8 +71,10 @@ function describeReadError(error: unknown): string {
 
 export function OutcomeCandidateDocument({
   receipt,
+  children,
 }: {
   receipt: PreparedOutcomeCandidate;
+  children?: React.ReactNode;
 }): React.JSX.Element {
   const styles = useStyles();
   const headingId = useId();
@@ -165,6 +167,7 @@ export function OutcomeCandidateDocument({
           <pre className={styles.document} aria-labelledby={documentId} tabIndex={0}>
             {text}
           </pre>
+          {children}
         </>
       )}
     </section>

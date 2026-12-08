@@ -3025,6 +3025,281 @@ fn mission_candidate_recall_returns_all_verified_summaries_without_writing() {
     thread.join().unwrap().unwrap();
 }
 
+fn preview_command(runtime: &TestRuntime, command: serde_json::Value) -> serde_json::Value {
+    let mut stream = UnixStream::connect(&runtime.socket).unwrap();
+    serde_json::to_writer(
+        &mut stream,
+        &json!({
+            "protocol": 1,
+            "token": fs::read_to_string(&runtime.token).unwrap(),
+            "command": command,
+        }),
+    )
+    .unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    serde_json::from_reader(stream).unwrap()
+}
+
+#[test]
+fn review_preview_client_rejects_a_valid_sibling_reply_under_the_primary_request() {
+    let fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/review-preview.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let requested = &fixture["selected"]["request"];
+    let sibling = fixture["sibling"]["response"].clone();
+    assert_ne!(sibling["missionId"], requested["missionId"]);
+    let runtime = TestRuntime::new("preview-sibling-replay");
+    initialize_local_auth_token(&runtime.token).unwrap();
+    let listener = UnixListener::bind(&runtime.socket).unwrap();
+    fs::set_permissions(&runtime.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let reply = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request: serde_json::Value = serde_json::from_reader(&stream).unwrap();
+        assert_eq!(request["command"]["name"], "review_preview");
+        serde_json::to_writer(&mut stream, &json!({"protocol":1,"result":{"kind":"review_preview","preview":sibling},"error":null})).unwrap();
+    });
+    let answer = client.review_preview(
+        serde_json::from_value(requested["missionId"].clone()).unwrap(),
+        requested["manifestDigest"].as_str().unwrap(),
+        serde_json::from_value(requested["reviewerId"].clone()).unwrap(),
+    );
+    reply.join().unwrap();
+    assert!(matches!(answer, Err(LocalTransportError::Protocol)));
+}
+
+/// Every table count and the Event high-water on the disposable fixture. Nothing in the preview
+/// creates a new row, including on a refusal or on the discovery read before selection.
+fn preview_store_snapshot(runtime: &TestRuntime) -> (Vec<(String, i64)>, i64) {
+    let conn = rusqlite::Connection::open(&runtime.store).unwrap();
+    let mut tables = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .unwrap();
+    let counts = tables
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|row| {
+            let name = row.unwrap();
+            assert!(name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+            let count = conn
+                .query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            (name, count)
+        })
+        .collect();
+    let sequence = conn
+        .query_row("SELECT max(sequence) FROM events", [], |row| row.get(0))
+        .unwrap();
+    (counts, sequence)
+}
+
+#[test]
+fn review_preview_binds_signed_in_evidence_and_is_read_only_after_restart() {
+    let runtime = TestRuntime::new("review-preview");
+    let address = serve_ollama_inspections(2);
+    let start = |address| {
+        let server = runtime.server_with_model_endpoint(LocalModelEndpoint::new(address).unwrap());
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let handle = thread::spawn(move || server.serve_until(server_running));
+        (running, handle)
+    };
+    let (running, handle) = start(address);
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let fixture = prepare_c6_fixture_with_reviewer(&client);
+    let sibling_id = admit_another_mission(&client, &fixture, "Review the second feature");
+    complete_mission(&client, &fixture, sibling_id);
+    let primary = client
+        .prepare_outcome_candidate(fixture.mission_id, AppendixRequestDto::PolicyDefault)
+        .unwrap();
+    let sibling = client
+        .prepare_outcome_candidate(sibling_id, AppendixRequestDto::Include)
+        .unwrap();
+    let digests = [
+        &primary.manifest_digest.value,
+        &sibling.manifest_digest.value,
+    ];
+    let documents =
+        || digests.map(|digest| client.read_outcome_candidate_document(digest).unwrap());
+    let original_documents = documents();
+    let reviewer = Some(fixture.reviewer_resident_id);
+    let select = || {
+        client
+            .review_preview(fixture.mission_id, digests[0], reviewer)
+            .unwrap()
+    };
+    let before_restart = select();
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+
+    // Observe actual connection attempts on this unused local endpoint for the entire new session.
+    let provider = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    provider.set_nonblocking(true).unwrap();
+    let (running, handle) = start(provider.local_addr().unwrap());
+    client
+        .authenticate_password(
+            SecretString::new("a long local passphrase".to_owned()),
+            AccessOrigin::SameMachine,
+        )
+        .unwrap();
+    let before = preview_store_snapshot(&runtime);
+    let selected = select();
+    assert_eq!(selected, before_restart);
+    assert_eq!(select(), selected);
+    assert_eq!(selected.manifest_id, primary.manifest_id);
+    assert_eq!(
+        selected.candidate_artifact_digest.value,
+        primary.candidate_artifact_digest.value
+    );
+    assert_eq!(
+        selected.candidate_content_digest.value,
+        primary.candidate_content_digest.value
+    );
+    assert_eq!(selected.author_resident_id, fixture.resident_id);
+    assert_eq!(selected.reviewers.len(), 1);
+    assert_eq!(
+        selected.reviewers[0].resident_id,
+        fixture.reviewer_resident_id
+    );
+    assert_eq!(
+        selected.reviewers[0].admitted_configuration_id,
+        fixture.reviewer_configuration_id
+    );
+    let sources = serde_json::to_value(&selected.evidence).unwrap();
+    let rows = sources.as_array().unwrap();
+    let kinds: Vec<_> = rows
+        .iter()
+        .map(|row| row["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "candidate_artifact",
+            "candidate_content",
+            "completion",
+            "manifest",
+            "mission",
+            "policy"
+        ]
+    );
+    assert_eq!(
+        rows[0]["recordIdentity"],
+        primary.candidate_artifact_digest.value
+    );
+    assert_eq!(rows[1]["sha256"], primary.candidate_content_digest.value);
+    assert_eq!(rows[1]["byteCount"], primary.candidate_content_bytes);
+    assert_eq!(rows[3]["recordIdentity"], primary.manifest_digest.value);
+    assert_eq!(rows[4]["recordIdentity"], fixture.mission_id.to_string());
+    assert_eq!(
+        selected.evidence_digest.canonicalizer,
+        "beacon.review_preview.v1"
+    );
+
+    // Keep raw socket DTOs and refusals, alongside the actual held preparation receipts.
+    let capture = |mission_id: Uuid, digest: &str, reviewer_id: Option<Uuid>| {
+        let request =
+            json!({"missionId":mission_id, "manifestDigest":digest, "reviewerId":reviewer_id});
+        let answer = preview_command(
+            &runtime,
+            json!({"name":"review_preview", "mission_id":mission_id, "manifest_digest":digest, "reviewer_id":reviewer_id}),
+        );
+        let response = if answer["error"].is_null() {
+            assert_eq!(answer["result"]["kind"], "review_preview");
+            &answer["result"]["preview"]
+        } else {
+            assert!(answer["result"].is_null());
+            &answer["error"]
+        };
+        json!({"request":request,"response":response})
+    };
+    let discovery = capture(fixture.mission_id, digests[0], None);
+    let selected_reply = capture(fixture.mission_id, digests[0], reviewer);
+    let sibling_reply = capture(sibling_id, digests[1], reviewer);
+    let mismatch = capture(fixture.mission_id, digests[1], reviewer);
+    assert_eq!(
+        selected_reply["response"],
+        serde_json::to_value(&selected).unwrap()
+    );
+    assert_eq!(selected_reply["response"]["eligibility"], "not_measured");
+    assert_eq!(selected_reply["response"]["authority"], "missing");
+    assert_eq!(selected_reply["response"]["remotePacket"], "withheld");
+    assert!(discovery["response"]["prospectiveReviewerId"].is_null());
+    assert_ne!(
+        discovery["response"]["evidenceDigest"],
+        selected_reply["response"]["evidenceDigest"]
+    );
+    assert_eq!(
+        sibling_reply["response"]["manifestId"],
+        json!(sibling.manifest_id)
+    );
+    assert_eq!(
+        mismatch["response"],
+        json!({"code":"review_mission_mismatch","retry_after_ms":null})
+    );
+    let artifact = json!({"candidates":{"primary":primary,"sibling":sibling},"discovery":discovery,"selected":selected_reply,"sibling":sibling_reply,"wrongMission":mismatch});
+    if let Some(path) = std::env::var_os("BEACON_REVIEW_PREVIEW_FIXTURE") {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer_pretty(file, &artifact).unwrap();
+    }
+
+    for (id, expected) in [
+        (fixture.resident_id, LocalErrorCode::ReviewSelfRefused),
+        (Uuid::new_v4(), LocalErrorCode::ReviewReviewerNotAdmitted),
+    ] {
+        assert_remote_code(
+            client.review_preview(fixture.mission_id, digests[0], Some(id)),
+            expected,
+        );
+    }
+    let widened = preview_command(
+        &runtime,
+        json!({"name":"review_preview","mission_id":fixture.mission_id,"manifest_digest":digests[0],"reviewer_id":reviewer,"workspace_id":fixture.workspace_id}),
+    );
+    assert_eq!(widened["error"]["code"], "protocol_error");
+    assert_eq!(documents(), original_documents);
+    assert_eq!(preview_store_snapshot(&runtime), before);
+
+    client
+        .clear_resident_configuration(
+            fixture.reviewer_resident_id,
+            fixture.reviewer_configuration_id,
+        )
+        .unwrap();
+    let cleared = select();
+    assert_ne!(cleared.evidence_digest, selected.evidence_digest);
+    let current_gaps = serde_json::to_value(&cleared.reviewers[0].gaps).unwrap();
+    assert!(
+        current_gaps
+            .as_array()
+            .unwrap()
+            .contains(&json!("configuration_cleared"))
+    );
+    client.lock().unwrap();
+    for digest in [digests[0].as_str(), "bad-digest"] {
+        assert_remote_code(
+            client.review_preview(fixture.mission_id, digest, reviewer),
+            LocalErrorCode::NotAuthenticated,
+        );
+    }
+    assert_eq!(
+        provider.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+}
+
 /// The Command journey retains its completion and candidate across a real stop, reopen and sign-in.
 /// C6/C7 own the individual command and encoding cases; this bar owns their restart seam. All domain
 /// setup uses their public-Command fixture, including classification BEFORE completion. The local
@@ -3793,6 +4068,25 @@ fn an_absent_manifest_and_a_foreign_manifest_answer_identical_bytes() {
         "C7T.OPACITY.THE_ASKING_WORKSPACE_IS_NOT_THE_OWNING_ONE"
     );
 
+    let review = |digest: &str| {
+        preview_command(
+            &runtime,
+            json!({
+                "name": "review_preview",
+                "mission_id": prepared_mission.mission_id,
+                "manifest_digest": digest,
+                "reviewer_id": prepared_mission.resident_id,
+            }),
+        )
+    };
+    let foreign_review = review(&real_digest);
+    assert_eq!(foreign_review, review(&"0".repeat(64)));
+    assert_eq!(
+        foreign_review,
+        json!({"protocol":1, "result":null,
+        "error":{"code":"outcome_candidate_not_found","retry_after_ms":null}})
+    );
+
     let foreign = ask(&real_digest);
     let never_existed = ask("00000000000000000000000000000000000000000000000000000000000000ab");
     assert_eq!(
@@ -3897,6 +4191,19 @@ fn a_missing_candidate_artifact_is_unavailable_and_never_absence() {
     client
         .read_outcome_candidate_document(&receipt.manifest_digest.value)
         .unwrap_or_else(|error| panic!("C7T.BROKEN.THE_DOCUMENT_READS_FIRST: {error}"));
+    let preview = || {
+        preview_command(
+            &runtime,
+            json!({
+                "name": "review_preview", "mission_id": prepared_mission.mission_id,
+                "manifest_digest": receipt.manifest_digest.value, "reviewer_id":null,
+            }),
+        )
+    };
+    assert_eq!(
+        preview()["result"]["preview"]["manifestId"],
+        json!(receipt.manifest_id)
+    );
     let before = domain_row_counts(&runtime.store);
 
     let connection = rusqlite::Connection::open(&runtime.store).unwrap();
@@ -4002,6 +4309,11 @@ fn a_missing_candidate_artifact_is_unavailable_and_never_absence() {
     assert_remote_code(
         client.list_outcome_candidates(prepared_mission.mission_id, None),
         LocalErrorCode::OutcomeCandidateUnavailable,
+    );
+    assert_eq!(
+        preview(),
+        json!({"protocol":1,"result":null,
+        "error":{"code":"review_evidence_unavailable","retry_after_ms":null}})
     );
     // The intact sibling still verifies on its own, but a list must not return a partial success.
     assert_eq!(

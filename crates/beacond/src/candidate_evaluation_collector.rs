@@ -94,7 +94,7 @@ fn record_declaration(
     Ok(crate::candidate_evaluation_packet::digest_charge(canonicalizer) + 8 + bytes)
 }
 
-fn declared_entry_charge(
+pub(crate) fn declared_entry_charge(
     connection: &Connection,
     workspace_id: Uuid,
     citation: &Citation,

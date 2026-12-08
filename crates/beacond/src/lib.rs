@@ -72,8 +72,10 @@ mod local_transport;
 
 pub use candidate_evaluation::{
     CandidateEvaluationContext, CandidateEvaluationError, CandidateEvaluationService,
-    CurrentActivationEvidence, CurrentEvaluationEligibility, CurrentEvaluatorEvidence,
-    CurrentEvaluatorGap, EvaluationSourcePacket, ProposedOutcomeFidelityRubric,
+    CandidateReviewPreview, CandidateReviewPreviewError, CurrentActivationEvidence,
+    CurrentEvaluationEligibility, CurrentEvaluatorEvidence, CurrentEvaluatorGap,
+    EvaluationSourcePacket, ProposedOutcomeFidelityRubric, ReviewPreviewReviewer,
+    ReviewPreviewSource,
 };
 pub use check_preflight::{
     CheckPreflightError, CheckPreflightService, PreflightOutcome, PreflightReceipt, Recorded,
@@ -93,7 +95,7 @@ pub use disk_encryption::{
 pub use local_transport::{
     AppendixRequestDto, CandidateDocumentFault, LocalErrorCode, LocalServerConfig,
     LocalSupervisorClient, LocalSupervisorServer, LocalTransportError, OutcomeCandidateDocumentDto,
-    OutcomeCandidatePageDto, PostPreparationFault, PreparedOutcomeCandidateDto,
+    OutcomeCandidatePageDto, PostPreparationFault, PreparedOutcomeCandidateDto, ReviewPreviewDto,
     initialize_local_auth_token,
 };
 #[cfg(unix)]

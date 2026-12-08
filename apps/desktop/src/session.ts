@@ -1934,6 +1934,157 @@ export function listOutcomeCandidates(
   );
 }
 
+const REVIEWER_GAPS = [
+  "resident_not_active",
+  "configuration_cleared",
+  "configuration_changed",
+  "missing_artifact_evaluate",
+  "activation_superseded",
+  "activation_inactive",
+] as const;
+
+type ReviewerGap = (typeof REVIEWER_GAPS)[number];
+
+export type ReviewPreviewReviewer = {
+  residentId: string;
+  name: string;
+  admittedConfigurationId: string;
+  currentConfigurationId: string;
+  gaps: ReviewerGap[];
+};
+
+const REVIEW_EVIDENCE_KINDS = [
+  "candidate_artifact", "candidate_content", "completion", "manifest", "mission", "policy",
+] as const;
+
+type ReviewEvidence = {
+  kind: (typeof REVIEW_EVIDENCE_KINDS)[number];
+  recordIdentity: string;
+  sha256: string;
+  byteCount: number;
+};
+
+export type CandidateReviewPreview = {
+  missionId: string;
+  manifestId: string;
+  manifestDigest: OutcomeDigestValue;
+  candidateArtifactDigest: OutcomeDigestValue;
+  candidateContentDigest: OutcomeDigestValue;
+  candidateContentBytes: number;
+  authorResidentId: string;
+  prospectiveReviewerId: string | null;
+  reviewers: ReviewPreviewReviewer[];
+  evidence: ReviewEvidence[];
+  evidenceDigest: OutcomeDigestValue;
+  rubric: { id: string; version: number; digest: OutcomeDigestValue };
+  authority: "missing";
+  eligibility: "not_measured";
+  remotePacket: "withheld";
+};
+
+function isReviewerGap(value: unknown): value is ReviewerGap {
+  return REVIEWER_GAPS.some((gap) => gap === value);
+}
+
+function isPreviewReviewer(value: unknown): value is ReviewPreviewReviewer {
+  return (
+    hasExactKeys(value, [
+      "admittedConfigurationId", "currentConfigurationId", "gaps", "name", "residentId",
+    ]) &&
+    isUuid(value.residentId) &&
+    isTrimmedText(value.name, 256) &&
+    isUuid(value.admittedConfigurationId) &&
+    isUuid(value.currentConfigurationId) &&
+    Array.isArray(value.gaps) &&
+    value.gaps.every(isReviewerGap) &&
+    new Set(value.gaps).size === value.gaps.length
+  );
+}
+
+function isReviewEvidence(value: unknown): value is ReviewEvidence {
+  return (
+    hasExactKeys(value, ["byteCount", "kind", "recordIdentity", "sha256"]) &&
+    REVIEW_EVIDENCE_KINDS.some((kind) => kind === value.kind) &&
+    isHex64(value.sha256) &&
+    (value.kind === "mission" ? isUuid(value.recordIdentity) : value.recordIdentity === value.sha256) &&
+    isNonnegativeInteger(value.byteCount)
+  );
+}
+
+function isCandidateReviewPreview(
+  value: unknown,
+  held: PreparedOutcomeCandidate,
+  reviewerId: string | null,
+): value is CandidateReviewPreview {
+  if (!hasExactKeys(value, [
+    "authorResidentId", "authority", "candidateArtifactDigest", "candidateContentBytes",
+    "candidateContentDigest", "eligibility", "evidence", "evidenceDigest", "manifestDigest",
+    "manifestId", "missionId", "prospectiveReviewerId", "remotePacket", "reviewers", "rubric",
+  ])) return false;
+
+  if (
+    !isUuid(value.missionId) ||
+    value.missionId !== held.missionId ||
+    !isOutcomeDigest(value.manifestDigest, "beacon.outcome.manifest.v2") ||
+    !sameDigest(value.manifestDigest, held.manifestDigest) ||
+    !isManifestReference(value.manifestId, value.manifestDigest.value) ||
+    value.manifestId !== held.manifestId ||
+    !isOutcomeDigest(value.candidateArtifactDigest, "beacon.artifact.v1") ||
+    !sameDigest(value.candidateArtifactDigest, held.candidateArtifactDigest) ||
+    !isOutcomeDigest(value.candidateContentDigest, "beacon.raw.v1") ||
+    !sameDigest(value.candidateContentDigest, held.candidateContentDigest) ||
+    !isNonnegativeInteger(value.candidateContentBytes) ||
+    value.candidateContentBytes !== held.candidateContentBytes ||
+    !isUuid(value.authorResidentId) ||
+    value.prospectiveReviewerId !== reviewerId ||
+    value.authority !== "missing" ||
+    value.eligibility !== "not_measured" ||
+    value.remotePacket !== "withheld"
+  ) return false;
+
+  if (!Array.isArray(value.reviewers) || !value.reviewers.every(isPreviewReviewer)) return false;
+  const identities = new Set(value.reviewers.map((reviewer) => reviewer.residentId));
+  if (
+    identities.size !== value.reviewers.length ||
+    identities.has(value.authorResidentId) ||
+    (reviewerId !== null && !identities.has(reviewerId))
+  ) return false;
+
+  return (
+    Array.isArray(value.evidence) &&
+    value.evidence.length === REVIEW_EVIDENCE_KINDS.length &&
+    value.evidence.every(isReviewEvidence) &&
+    new Set(value.evidence.map((record) => record.kind)).size === REVIEW_EVIDENCE_KINDS.length &&
+    value.evidence.every((record) => {
+      switch (record.kind) {
+        case "mission": return record.recordIdentity === held.missionId;
+        case "manifest": return record.sha256 === held.manifestDigest.value;
+        case "candidate_artifact": return record.sha256 === held.candidateArtifactDigest.value;
+        case "candidate_content": return record.sha256 === held.candidateContentDigest.value &&
+          record.byteCount === held.candidateContentBytes;
+        default: return true;
+      }
+    }) &&
+    isOutcomeDigest(value.evidenceDigest, "beacon.review_preview.v1") &&
+    hasExactKeys(value.rubric, ["digest", "id", "version"]) &&
+    isTrimmedText(value.rubric.id, 128) &&
+    isPositiveInteger(value.rubric.version) &&
+    isOutcomeDigest(value.rubric.digest, "beacon.raw.v1")
+  );
+}
+
+export function loadCandidateReviewPreview(
+  held: PreparedOutcomeCandidate,
+  reviewerId: string | null,
+): Promise<CandidateReviewPreview> {
+  return invokeAndValidate(
+    "review_preview",
+    { missionId: held.missionId, manifestDigest: held.manifestDigest.value, reviewerId },
+    (value): value is CandidateReviewPreview => isCandidateReviewPreview(value, held, reviewerId),
+    "candidate review preview",
+  );
+}
+
 /** Prepare one Outcome candidate from a Mission's recorded completion and evidence.
  *
  *  The Operator's two values go out unchanged and nothing else does: the owner derives the manifest,

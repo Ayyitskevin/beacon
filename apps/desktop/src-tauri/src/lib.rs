@@ -497,6 +497,38 @@ impl From<LocalTransportError> for CommandError {
                 None,
             ),
             LocalTransportError::Remote {
+                code: LocalErrorCode::ReviewMissionMismatch,
+                ..
+            } => (
+                "review_mission_mismatch",
+                "This candidate belongs to a different Mission.",
+                None,
+            ),
+            LocalTransportError::Remote {
+                code: LocalErrorCode::ReviewSelfRefused,
+                ..
+            } => (
+                "review_self_refused",
+                "The candidate’s author cannot be selected as the independent reviewer.",
+                None,
+            ),
+            LocalTransportError::Remote {
+                code: LocalErrorCode::ReviewReviewerNotAdmitted,
+                ..
+            } => (
+                "review_reviewer_not_admitted",
+                "The selected Resident was not admitted as a reviewer for this Mission.",
+                None,
+            ),
+            LocalTransportError::Remote {
+                code: LocalErrorCode::ReviewEvidenceUnavailable,
+                ..
+            } => (
+                "review_evidence_unavailable",
+                "Beacon could not verify the local evidence for this preview.",
+                None,
+            ),
+            LocalTransportError::Remote {
                 code: LocalErrorCode::OutcomeAbsent,
                 ..
             } => (
@@ -1819,6 +1851,19 @@ fn list_mission_outcome_candidates(
 }
 
 #[tauri::command]
+fn review_preview(
+    state: State<'_, DesktopState>,
+    mission_id: uuid::Uuid,
+    manifest_digest: String,
+    reviewer_id: Option<uuid::Uuid>,
+) -> Result<beacond::ReviewPreviewDto, CommandError> {
+    state
+        .supervisor
+        .review_preview(mission_id, &manifest_digest, reviewer_id)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 fn read_outcome_candidate_document(
     state: State<'_, DesktopState>,
     manifest_digest: String,
@@ -2162,6 +2207,7 @@ pub fn run() {
             get_mission_classification,
             prepare_outcome_candidate,
             read_outcome_candidate_document,
+            review_preview,
             list_mission_outcome_candidates,
             mission,
             admit_mission,
@@ -2515,6 +2561,7 @@ mod tests {
                 "allow-get-mission-classification",
                 "allow-prepare-outcome-candidate",
                 "allow-read-outcome-candidate-document",
+                "allow-review-preview",
                 "allow-list-mission-outcome-candidates",
                 "allow-missions",
                 "allow-mission",
@@ -3500,6 +3547,10 @@ mod tests {
         // answer is also what a foreign Workspace's real manifest returns.
         "OUTCOME_CANDIDATE_NOT_FOUND" | OutcomeCandidateNotFound => ("outcome_candidate_not_found", "That Outcome candidate is not available in this Workspace.", None);
         "OUTCOME_CANDIDATE_UNAVAILABLE" | OutcomeCandidateUnavailable => ("outcome_candidate_unavailable", "Beacon could not verify this Outcome candidate.", None);
+        "REVIEW_MISSION_MISMATCH" | ReviewMissionMismatch => ("review_mission_mismatch", "This candidate belongs to a different Mission.", None);
+        "REVIEW_SELF_REFUSED" | ReviewSelfRefused => ("review_self_refused", "The candidate’s author cannot be selected as the independent reviewer.", None);
+        "REVIEW_REVIEWER_NOT_ADMITTED" | ReviewReviewerNotAdmitted => ("review_reviewer_not_admitted", "The selected Resident was not admitted as a reviewer for this Mission.", None);
+        "REVIEW_EVIDENCE_UNAVAILABLE" | ReviewEvidenceUnavailable => ("review_evidence_unavailable", "Beacon could not verify the local evidence for this preview.", None);
         "SETUP_NOT_STARTED" | SetupNotStarted => ("local_request_failed", "Beacon could not complete that local request.", None);
         "ACCOUNT_ALREADY_EXISTS" | AccountAlreadyExists => ("local_request_failed", "Beacon could not complete that local request.", None);
         "ACCOUNT_MISSING" | AccountMissing => ("local_request_failed", "Beacon could not complete that local request.", None);
@@ -3665,12 +3716,14 @@ mod tests {
         // Counted at THIS source: 80 + the four preparation codes, 24 + the two preparation carriers.
         // 84 before C7, plus its two candidate-document codes.
         // 86 before B15 F1, plus `COMPLETION_CLASSIFICATION_REQUIRED`.
-        assert_eq!(remote_rows().len(), 87, "R42S1.DESKTOP.CARDINALITY.REMOTE");
+        // 87 before independent review preview, plus its four typed refusals.
+        assert_eq!(remote_rows().len(), 91, "R42S1.DESKTOP.CARDINALITY.REMOTE");
         // 26 before C7, plus its `OutcomeCandidateDocument` carrier.
         assert_eq!(local_rows().len(), 27, "R42S1.DESKTOP.CARDINALITY.LOCAL");
         // 110 before C7: two new Remote codes and the new local carrier.
         // 113 before B15 F1, plus the one new Remote code.
-        assert_eq!(cases.len(), 114, "R42S1.DESKTOP.CARDINALITY.CASES");
+        // 114 before independent review preview, plus the same four refusals.
+        assert_eq!(cases.len(), 118, "R42S1.DESKTOP.CARDINALITY.CASES");
         let ids: std::collections::BTreeSet<&str> =
             cases.iter().map(|case| case.id.as_str()).collect();
         assert_eq!(ids.len(), cases.len(), "R42S1.DESKTOP.CASE_IDS_UNIQUE");

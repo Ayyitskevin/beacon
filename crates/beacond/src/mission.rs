@@ -997,6 +997,18 @@ pub(crate) fn verified_mission_admission(
     workspace_id: Uuid,
     mission_id: Uuid,
 ) -> Result<Option<MissionView>, MissionError> {
+    Ok(
+        verified_mission_admission_with_event(connection, workspace_id, mission_id)?
+            .map(|(mission, _event)| mission),
+    )
+}
+
+/// Supply exact verified admission Event bytes for a local evidence index.
+pub(crate) fn verified_mission_admission_with_event(
+    connection: &Connection,
+    workspace_id: Uuid,
+    mission_id: Uuid,
+) -> Result<Option<(MissionView, String)>, MissionError> {
     let Some(stored) = load_stored_mission(connection, workspace_id, mission_id)? else {
         return Ok(None);
     };
@@ -1014,12 +1026,12 @@ pub(crate) fn verified_mission_admission(
     drop(statement);
     // Exactly one. None is a Mission the log does not account for; two would make "when was this
     // Mission admitted" a question with two answers.
-    let [(payload_json, occurred_at_ms)] = events.as_slice() else {
+    let Ok([(payload_json, occurred_at_ms)]) = <[_; 1]>::try_from(events) else {
         return Err(MissionError::InvalidStore);
     };
-    let occurred_at_ms = u64::try_from(*occurred_at_ms).map_err(|_| MissionError::InvalidStore)?;
-    verify_mission_event(connection, workspace_id, occurred_at_ms, payload_json)?;
-    Ok(Some(render_mission(stored)))
+    let occurred_at_ms = u64::try_from(occurred_at_ms).map_err(|_| MissionError::InvalidStore)?;
+    verify_mission_event(connection, workspace_id, occurred_at_ms, &payload_json)?;
+    Ok(Some((render_mission(stored), payload_json)))
 }
 
 pub(crate) fn verify_mission_event(

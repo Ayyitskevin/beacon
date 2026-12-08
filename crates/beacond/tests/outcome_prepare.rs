@@ -9467,6 +9467,310 @@ mod candidate_evaluation {
     }
 
     #[test]
+    fn preview_checks_local_bytes_and_rederives_recorded_reviewer_gaps() {
+        use beacond::CurrentEvaluatorGap;
+
+        let fixture = admitted_mission_with_reviewer_capabilities(
+            "review-preview-evidence",
+            2,
+            &[BeaconCapability::ArtifactEvaluate],
+        );
+        let (_, _, policy_digest) = fixture.classify(ImpactLevel::Ordinary);
+        let (completion_digest, _) =
+            fixture.complete((fixture.resident_id, fixture.configuration_id));
+        let candidate = fixture
+            .outcomes
+            .prepare_for_mission(fixture.mission_id, AppendixRequest::PolicyDefault)
+            .unwrap();
+        let manifest = &candidate.manifest_digest;
+        let service =
+            CandidateEvaluationService::new(Arc::clone(&fixture.accounts), fixture.workspace_id);
+        let reviewer = Some(fixture.other_resident_id);
+        let selected = || {
+            service
+                .preview(fixture.mission_id, manifest, reviewer)
+                .unwrap()
+                .unwrap()
+        };
+        let before = record_counts(&fixture);
+        let preview = selected();
+        assert_eq!(selected(), preview);
+        assert_eq!(preview.manifest_id, candidate.manifest_id);
+        assert_eq!(preview.mission_id, fixture.mission_id);
+        assert_eq!(preview.author_resident_id, fixture.resident_id);
+        assert_eq!(preview.prospective_reviewer_id, reviewer);
+        assert_eq!(preview.reviewers.len(), 1);
+        assert_eq!(preview.reviewers[0].resident_id, fixture.other_resident_id);
+        assert_eq!(
+            preview.reviewers[0].admitted_configuration_id,
+            fixture.other_configuration_id
+        );
+        assert!(preview.reviewers[0].gaps.is_empty());
+        let discovery = service
+            .preview(fixture.mission_id, manifest, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(discovery.reviewers, preview.reviewers);
+        assert_eq!(discovery.evidence, preview.evidence);
+        assert_ne!(discovery.evidence_digest, preview.evidence_digest);
+
+        let connection = fixture.store.connect();
+        let read_bytes = |query: &str, id: &str| -> Vec<u8> {
+            connection.query_row(query, [id], |row| row.get(0)).unwrap()
+        };
+        let artifact_id = &candidate.candidate_artifact_digest;
+        let content_id = &preview.candidate_content_digest.value;
+        let mission_id = fixture.mission_id.to_string();
+        let expected = [
+            (
+                "candidate_artifact",
+                artifact_id.as_str(),
+                read_bytes(
+                    "SELECT canonical_bytes FROM artifacts WHERE digest_value = ?1",
+                    artifact_id,
+                ),
+            ),
+            (
+                "candidate_content",
+                content_id.as_str(),
+                read_bytes(
+                    "SELECT content_inline FROM artifacts WHERE digest_value = ?1",
+                    artifact_id,
+                ),
+            ),
+            (
+                "completion",
+                completion_digest.as_str(),
+                read_bytes(
+                    "SELECT canonical_bytes FROM mission_completions WHERE digest_value = ?1",
+                    &completion_digest,
+                ),
+            ),
+            (
+                "manifest",
+                manifest.as_str(),
+                read_bytes(
+                    "SELECT canonical_bytes FROM outcome_manifests WHERE manifest_digest = ?1",
+                    manifest,
+                ),
+            ),
+            (
+                "mission",
+                mission_id.as_str(),
+                read_bytes(
+                    "SELECT CAST(payload_json AS BLOB) FROM events WHERE kind = 'mission.admitted'
+               AND json_extract(payload_json, '$.mission.id') = ?1",
+                    &mission_id,
+                ),
+            ),
+            (
+                "policy",
+                policy_digest.as_str(),
+                read_bytes(
+                    "SELECT canonical_bytes FROM mission_impact_classifications WHERE digest_value = ?1",
+                    &policy_digest,
+                ),
+            ),
+        ];
+        assert_eq!(preview.evidence.len(), expected.len());
+        for (row, (kind, identity, bytes)) in preview.evidence.iter().zip(expected) {
+            assert_eq!(row.kind, kind);
+            assert_eq!(row.record_identity, identity);
+            assert_eq!(
+                row.sha256,
+                data_encoding::HEXLOWER.encode(&sha2_256(&bytes))
+            );
+            assert_eq!(row.byte_count, bytes.len() as u64);
+        }
+        assert_eq!(
+            preview.candidate_content_bytes,
+            preview.evidence[1].byte_count
+        );
+        assert_eq!(preview.rubric.id(), "outcome-fidelity-draft");
+        assert_eq!(
+            preview.rubric.digest().value,
+            data_encoding::HEXLOWER.encode(&sha2_256(preview.rubric.bytes()))
+        );
+        assert_eq!(record_counts(&fixture), before);
+
+        let newer = fixture
+            .outcomes
+            .prepare_for_mission(fixture.mission_id, AppendixRequest::Include)
+            .unwrap();
+        let both_prepared = record_counts(&fixture);
+        let newer_preview = service
+            .preview(fixture.mission_id, &newer.manifest_digest, reviewer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(newer_preview.manifest_id, newer.manifest_id);
+        assert_ne!(
+            newer_preview.candidate_content_digest,
+            preview.candidate_content_digest
+        );
+        assert_ne!(newer_preview.evidence_digest, preview.evidence_digest);
+        assert_eq!(selected(), preview);
+        assert_eq!(record_counts(&fixture), both_prepared);
+
+        let accounts = Arc::new(OperatorAccountService::open(&fixture.store.path).unwrap());
+        accounts
+            .authenticate_password(
+                SecretString::new("a long local passphrase".to_owned()),
+                AccessOrigin::SameMachine,
+            )
+            .unwrap();
+        let restarted = CandidateEvaluationService::new(accounts, fixture.workspace_id);
+        assert_eq!(
+            restarted
+                .preview(fixture.mission_id, manifest, reviewer)
+                .unwrap()
+                .unwrap(),
+            preview
+        );
+
+        let configurations =
+            ResidentConfigurationService::new(Arc::clone(&fixture.accounts), fixture.workspace_id);
+        let prior = configurations
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|configuration| configuration.resident_id == fixture.other_resident_id)
+            .unwrap();
+        let reconfigured = configurations
+            .configure(
+                fixture.other_resident_id,
+                Some(prior.id),
+                prior.binding.unwrap().activation_id,
+                vec![BeaconCapability::ArtifactProduce],
+            )
+            .unwrap();
+        let after_reconfiguration = record_counts(&fixture);
+        let changed = selected();
+        assert_eq!(changed.manifest_digest, preview.manifest_digest);
+        assert_eq!(changed.evidence, preview.evidence);
+        assert_eq!(
+            changed.reviewers[0].admitted_configuration_id,
+            fixture.other_configuration_id
+        );
+        assert_eq!(
+            changed.reviewers[0].current_configuration_id,
+            reconfigured.id
+        );
+        assert_eq!(
+            changed.reviewers[0].gaps,
+            [
+                CurrentEvaluatorGap::ConfigurationChanged,
+                CurrentEvaluatorGap::MissingArtifactEvaluate
+            ]
+        );
+        assert_ne!(changed.evidence_digest, preview.evidence_digest);
+        assert_eq!(selected(), changed);
+        assert_eq!(record_counts(&fixture), after_reconfiguration);
+    }
+
+    #[test]
+    fn preview_refuses_wrong_selectors_and_broken_owners_without_disclosing_evidence() {
+        use beacond::{CandidateEvaluationError, CandidateReviewPreviewError as Refusal};
+
+        let fixture = admitted_mission("review-preview-scope");
+        let second = fixture.admit_second_mission("A second independently prepared Mission");
+        let prepare = |fixture: &Fixture| {
+            fixture.classify(ImpactLevel::Ordinary);
+            fixture.complete((fixture.resident_id, fixture.configuration_id));
+            fixture
+                .outcomes
+                .prepare_for_mission(fixture.mission_id, AppendixRequest::PolicyDefault)
+                .unwrap()
+        };
+        let first = prepare(&fixture);
+        let sibling = prepare(&second);
+        let manifest = &first.manifest_digest;
+        let reviewer = Some(fixture.other_resident_id);
+        let service =
+            CandidateEvaluationService::new(Arc::clone(&fixture.accounts), fixture.workspace_id);
+        let other_workspace = Uuid::new_v4();
+        let connection = fixture.store.connect();
+        connection
+            .execute(
+                "INSERT INTO workspaces (id, name, created_at_ms) VALUES (?1, 'Second scope', 1)",
+                [other_workspace.to_string()],
+            )
+            .unwrap();
+        let foreign =
+            CandidateEvaluationService::new(Arc::clone(&fixture.accounts), other_workspace);
+        let before = record_counts(&fixture);
+        assert_eq!(
+            foreign
+                .preview(fixture.mission_id, manifest, reviewer)
+                .unwrap(),
+            service
+                .preview(fixture.mission_id, &"ff".repeat(32), reviewer)
+                .unwrap()
+        );
+        assert!(
+            foreign
+                .preview(fixture.mission_id, manifest, reviewer)
+                .unwrap()
+                .is_none()
+        );
+
+        let held = service
+            .preview(fixture.mission_id, manifest, reviewer)
+            .unwrap()
+            .unwrap();
+        let second_preview = service
+            .preview(second.mission_id, &sibling.manifest_digest, reviewer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_preview.manifest_id, sibling.manifest_id);
+        assert_ne!(second_preview.evidence_digest, held.evidence_digest);
+        assert!(matches!(
+            service.preview(second.mission_id, manifest, reviewer),
+            Err(Refusal::MissionMismatch)
+        ));
+        assert!(matches!(
+            service.preview(fixture.mission_id, manifest, Some(fixture.resident_id)),
+            Err(Refusal::SelfReview)
+        ));
+        assert!(matches!(
+            service.preview(fixture.mission_id, manifest, Some(Uuid::new_v4())),
+            Err(Refusal::ReviewerNotAdmitted)
+        ));
+        assert_eq!(record_counts(&fixture), before);
+
+        let removed = connection
+            .execute(
+                "DELETE FROM events WHERE kind = 'mission.impact_classified'
+           AND json_extract(payload_json, '$.digest.value') = ?1",
+                [&held
+                    .evidence
+                    .iter()
+                    .find(|source| source.kind == "policy")
+                    .unwrap()
+                    .record_identity],
+            )
+            .unwrap();
+        assert_eq!(removed, 1);
+        let after_damage = record_counts(&fixture);
+        assert!(matches!(
+            service.preview(fixture.mission_id, manifest, reviewer),
+            Err(Refusal::EvidenceUnavailable)
+        ));
+        assert_eq!(
+            service
+                .preview(second.mission_id, &sibling.manifest_digest, reviewer)
+                .unwrap()
+                .unwrap(),
+            second_preview
+        );
+        fixture.accounts.lock().unwrap();
+        assert!(matches!(
+            service.preview(second.mission_id, "malformed", Some(fixture.resident_id)),
+            Err(Refusal::Context(CandidateEvaluationError::Account(_)))
+        ));
+        assert_eq!(record_counts(&fixture), after_damage);
+    }
+
+    #[test]
     fn later_author_reconfiguration_preserves_historical_non_author_context() {
         let fixture = admitted_mission("evaluation-context-author");
         fixture.classify(ImpactLevel::Ordinary);

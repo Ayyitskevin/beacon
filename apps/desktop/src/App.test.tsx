@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import reviewFixture from "../../../crates/beacond/tests/fixtures/review-preview.json";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -4100,7 +4101,7 @@ describe("Beacon desktop shell", () => {
     };
   }
 
-  function installC3(completion: (args: unknown) => Promise<unknown>) {
+  function installC3(completion: (args: unknown) => Promise<unknown>, missionId = C3_MISSION) {
     const project = {
       id: C3_PROJECT,
       workspaceId: acceptedOrganization.workspaceId,
@@ -4126,7 +4127,7 @@ describe("Beacon desktop shell", () => {
       createdAtMs: 120,
     };
     const mission = {
-      id: C3_MISSION,
+      id: missionId,
       workspaceId: project.workspaceId,
       projectId: project.id,
       charterRevision: 1,
@@ -4230,6 +4231,55 @@ describe("Beacon desktop shell", () => {
       .not.toBeInTheDocument();
     expect(lists).toBe(2);
     await expectNoWcagViolations(document.body);
+  });
+
+  it("keeps pointer selection in the Mission and conceals a pending preview on window blur", async () => {
+    const user = userEvent.setup();
+    const candidate = reviewFixture.candidates.primary;
+    const { appendixRequest: _request, appendixMode: _mode, ...identity } = candidate;
+    installC3(() => Promise.resolve(null), candidate.missionId);
+    const base = invokeMock.getMockImplementation()!;
+    let phase: Phase = "unlocked";
+    let resolvePreview!: (reply: unknown) => void;
+    const pending = new Promise((resolve) => { resolvePreview = resolve; });
+    invokeMock.mockImplementation((command, args, options) => {
+      if (command === "session_status") return Promise.resolve(status(phase));
+      if (command === "list_mission_outcome_candidates") {
+        return Promise.resolve({ candidates: [candidate], nextAfterManifestDigest: null });
+      }
+      if (command === "read_outcome_candidate_document") {
+        // This shell test stubs document content; the review DTO is the Rust store-backed fixture.
+        return Promise.resolve({ ...identity, candidateContentBase64: btoa("x".repeat(candidate.candidateContentBytes)) });
+      }
+      if (command === "review_preview") {
+        return (args as { reviewerId: string | null }).reviewerId === null
+          ? Promise.resolve(reviewFixture.discovery.response)
+          : pending;
+      }
+      return base(command, args, options);
+    });
+
+    await openC3Mission(user);
+    await user.click(await screen.findByRole("button", { name: /Select candidate/ }));
+    await user.click(screen.getByRole("button", { name: "View candidate document" }));
+    await user.click(await screen.findByRole("button", { name: "Preview independent review" }));
+    const reviewer = await screen.findByRole("radio", { name: new RegExp(reviewFixture.selected.request.reviewerId) });
+    await user.click(reviewer);
+    expect(reviewer).toBeChecked();
+    expect(screen.getByText(C3_OUTCOME)).toBeVisible();
+    expect(screen.getByText("Checking local review evidence…")).toBeVisible();
+    expect(invokeMock).toHaveBeenCalledWith("review_preview", reviewFixture.selected.request);
+
+    fireEvent.blur(window);
+    expect(screen.getByRole("heading", { name: "Beacon is concealed" })).toBeVisible();
+    await act(async () => resolvePreview(reviewFixture.selected.response));
+    expect(screen.queryByText(reviewFixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
+
+    phase = "locked";
+    fireEvent.focus(window);
+    expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Independent review preview" })).not.toBeInTheDocument();
+    expect(screen.queryByText(reviewFixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
   });
 
   it("shows a recorded Mission completion with every condition outcome distinct", async () => {

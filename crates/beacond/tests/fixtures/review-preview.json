@@ -1,0 +1,346 @@
+{
+  "candidates": {
+    "primary": {
+      "appendixMode": "included",
+      "appendixRequest": "policy_default",
+      "candidateArtifactDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.artifact.v1",
+        "value": "e3f4d7489371b8f96ca338640137a786c581e3224be4e01aec7042df939ad75c"
+      },
+      "candidateContentBytes": 6639,
+      "candidateContentDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.raw.v1",
+        "value": "ae295607eff229a99a0a2eca6dedad3592face6f1c592fabda961890de15926e"
+      },
+      "manifestDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.outcome.manifest.v2",
+        "value": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6"
+      },
+      "manifestId": "a6c3c940-a42a-c949-a781-4132dba1448b",
+      "mediaType": "text/markdown; charset=utf-8",
+      "missionId": "0e926967-c54d-410c-98f4-46e0d04d67b6"
+    },
+    "sibling": {
+      "appendixMode": "included",
+      "appendixRequest": "include",
+      "candidateArtifactDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.artifact.v1",
+        "value": "843d8ac5d82ad4cadf82660bc30227a9f3357bfc2988b6e82ecc57919675e2c3"
+      },
+      "candidateContentBytes": 6619,
+      "candidateContentDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.raw.v1",
+        "value": "2b71f172d2d0861d54f810107cc20ee68b768946443b7341005431a02cf85815"
+      },
+      "manifestDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.outcome.manifest.v2",
+        "value": "b8b027d2825209fb6ebcc2631ad35564662ad2027670d912ad2d2185517a89db"
+      },
+      "manifestId": "b8b027d2-8252-09fb-6ebc-c2631ad35564",
+      "mediaType": "text/markdown; charset=utf-8",
+      "missionId": "c0f1b78d-fef7-4af5-b889-521b87f82ecb"
+    }
+  },
+  "discovery": {
+    "request": {
+      "manifestDigest": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6",
+      "missionId": "0e926967-c54d-410c-98f4-46e0d04d67b6",
+      "reviewerId": null
+    },
+    "response": {
+      "authorResidentId": "30a84fae-5ea1-4ff9-8079-ef67cbe92d10",
+      "authority": "missing",
+      "candidateArtifactDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.artifact.v1",
+        "value": "e3f4d7489371b8f96ca338640137a786c581e3224be4e01aec7042df939ad75c"
+      },
+      "candidateContentBytes": 6639,
+      "candidateContentDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.raw.v1",
+        "value": "ae295607eff229a99a0a2eca6dedad3592face6f1c592fabda961890de15926e"
+      },
+      "eligibility": "not_measured",
+      "evidence": [
+        {
+          "byteCount": 221,
+          "kind": "candidate_artifact",
+          "recordIdentity": "e3f4d7489371b8f96ca338640137a786c581e3224be4e01aec7042df939ad75c",
+          "sha256": "e3f4d7489371b8f96ca338640137a786c581e3224be4e01aec7042df939ad75c"
+        },
+        {
+          "byteCount": 6639,
+          "kind": "candidate_content",
+          "recordIdentity": "ae295607eff229a99a0a2eca6dedad3592face6f1c592fabda961890de15926e",
+          "sha256": "ae295607eff229a99a0a2eca6dedad3592face6f1c592fabda961890de15926e"
+        },
+        {
+          "byteCount": 254,
+          "kind": "completion",
+          "recordIdentity": "d76bceb153b2178a1a1b27002909ca582fdbcc059eeb08b8849f4102de03b2fa",
+          "sha256": "d76bceb153b2178a1a1b27002909ca582fdbcc059eeb08b8849f4102de03b2fa"
+        },
+        {
+          "byteCount": 961,
+          "kind": "manifest",
+          "recordIdentity": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6",
+          "sha256": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6"
+        },
+        {
+          "byteCount": 681,
+          "kind": "mission",
+          "recordIdentity": "0e926967-c54d-410c-98f4-46e0d04d67b6",
+          "sha256": "4f228000788439a652841ef18b6063626b013e0832f6c0dc874258a4cc0c5bfe"
+        },
+        {
+          "byteCount": 166,
+          "kind": "policy",
+          "recordIdentity": "31599867977838f16519e2276f3dcdf26f02a6452f10efe77ea71f204162eb69",
+          "sha256": "31599867977838f16519e2276f3dcdf26f02a6452f10efe77ea71f204162eb69"
+        }
+      ],
+      "evidenceDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.review_preview.v1",
+        "value": "735726864dc222040c89b4cc65bd3b61a89a4f83440410dbe68a84e40e839c2b"
+      },
+      "manifestDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.outcome.manifest.v2",
+        "value": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6"
+      },
+      "manifestId": "a6c3c940-a42a-c949-a781-4132dba1448b",
+      "missionId": "0e926967-c54d-410c-98f4-46e0d04d67b6",
+      "prospectiveReviewerId": null,
+      "remotePacket": "withheld",
+      "reviewers": [
+        {
+          "admittedConfigurationId": "4ab317ad-fd20-4205-bcbe-6d7bf19c1fbe",
+          "currentConfigurationId": "4ab317ad-fd20-4205-bcbe-6d7bf19c1fbe",
+          "gaps": [
+            "missing_artifact_evaluate"
+          ],
+          "name": "reviewer · Second Reader",
+          "residentId": "5ac07987-63fb-4b41-831d-1327d86968a2"
+        }
+      ],
+      "rubric": {
+        "digest": {
+          "algorithm": "sha256",
+          "canonicalizer": "beacon.raw.v1",
+          "value": "197ef3953c74199426346177b1996ee2cb3360bad599266577f5ef8dbd4559e0"
+        },
+        "id": "outcome-fidelity-draft",
+        "version": 1
+      }
+    }
+  },
+  "selected": {
+    "request": {
+      "manifestDigest": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6",
+      "missionId": "0e926967-c54d-410c-98f4-46e0d04d67b6",
+      "reviewerId": "5ac07987-63fb-4b41-831d-1327d86968a2"
+    },
+    "response": {
+      "authorResidentId": "30a84fae-5ea1-4ff9-8079-ef67cbe92d10",
+      "authority": "missing",
+      "candidateArtifactDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.artifact.v1",
+        "value": "e3f4d7489371b8f96ca338640137a786c581e3224be4e01aec7042df939ad75c"
+      },
+      "candidateContentBytes": 6639,
+      "candidateContentDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.raw.v1",
+        "value": "ae295607eff229a99a0a2eca6dedad3592face6f1c592fabda961890de15926e"
+      },
+      "eligibility": "not_measured",
+      "evidence": [
+        {
+          "byteCount": 221,
+          "kind": "candidate_artifact",
+          "recordIdentity": "e3f4d7489371b8f96ca338640137a786c581e3224be4e01aec7042df939ad75c",
+          "sha256": "e3f4d7489371b8f96ca338640137a786c581e3224be4e01aec7042df939ad75c"
+        },
+        {
+          "byteCount": 6639,
+          "kind": "candidate_content",
+          "recordIdentity": "ae295607eff229a99a0a2eca6dedad3592face6f1c592fabda961890de15926e",
+          "sha256": "ae295607eff229a99a0a2eca6dedad3592face6f1c592fabda961890de15926e"
+        },
+        {
+          "byteCount": 254,
+          "kind": "completion",
+          "recordIdentity": "d76bceb153b2178a1a1b27002909ca582fdbcc059eeb08b8849f4102de03b2fa",
+          "sha256": "d76bceb153b2178a1a1b27002909ca582fdbcc059eeb08b8849f4102de03b2fa"
+        },
+        {
+          "byteCount": 961,
+          "kind": "manifest",
+          "recordIdentity": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6",
+          "sha256": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6"
+        },
+        {
+          "byteCount": 681,
+          "kind": "mission",
+          "recordIdentity": "0e926967-c54d-410c-98f4-46e0d04d67b6",
+          "sha256": "4f228000788439a652841ef18b6063626b013e0832f6c0dc874258a4cc0c5bfe"
+        },
+        {
+          "byteCount": 166,
+          "kind": "policy",
+          "recordIdentity": "31599867977838f16519e2276f3dcdf26f02a6452f10efe77ea71f204162eb69",
+          "sha256": "31599867977838f16519e2276f3dcdf26f02a6452f10efe77ea71f204162eb69"
+        }
+      ],
+      "evidenceDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.review_preview.v1",
+        "value": "08c370e4deb6ace5f0e4a0debeca2d1c8d43f620c16e25c389880c30a5ab33a2"
+      },
+      "manifestDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.outcome.manifest.v2",
+        "value": "a6c3c940a42ac949a7814132dba1448b17e7a6f201d892df5cc5ec422d3a7fd6"
+      },
+      "manifestId": "a6c3c940-a42a-c949-a781-4132dba1448b",
+      "missionId": "0e926967-c54d-410c-98f4-46e0d04d67b6",
+      "prospectiveReviewerId": "5ac07987-63fb-4b41-831d-1327d86968a2",
+      "remotePacket": "withheld",
+      "reviewers": [
+        {
+          "admittedConfigurationId": "4ab317ad-fd20-4205-bcbe-6d7bf19c1fbe",
+          "currentConfigurationId": "4ab317ad-fd20-4205-bcbe-6d7bf19c1fbe",
+          "gaps": [
+            "missing_artifact_evaluate"
+          ],
+          "name": "reviewer · Second Reader",
+          "residentId": "5ac07987-63fb-4b41-831d-1327d86968a2"
+        }
+      ],
+      "rubric": {
+        "digest": {
+          "algorithm": "sha256",
+          "canonicalizer": "beacon.raw.v1",
+          "value": "197ef3953c74199426346177b1996ee2cb3360bad599266577f5ef8dbd4559e0"
+        },
+        "id": "outcome-fidelity-draft",
+        "version": 1
+      }
+    }
+  },
+  "sibling": {
+    "request": {
+      "manifestDigest": "b8b027d2825209fb6ebcc2631ad35564662ad2027670d912ad2d2185517a89db",
+      "missionId": "c0f1b78d-fef7-4af5-b889-521b87f82ecb",
+      "reviewerId": "5ac07987-63fb-4b41-831d-1327d86968a2"
+    },
+    "response": {
+      "authorResidentId": "30a84fae-5ea1-4ff9-8079-ef67cbe92d10",
+      "authority": "missing",
+      "candidateArtifactDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.artifact.v1",
+        "value": "843d8ac5d82ad4cadf82660bc30227a9f3357bfc2988b6e82ecc57919675e2c3"
+      },
+      "candidateContentBytes": 6619,
+      "candidateContentDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.raw.v1",
+        "value": "2b71f172d2d0861d54f810107cc20ee68b768946443b7341005431a02cf85815"
+      },
+      "eligibility": "not_measured",
+      "evidence": [
+        {
+          "byteCount": 221,
+          "kind": "candidate_artifact",
+          "recordIdentity": "843d8ac5d82ad4cadf82660bc30227a9f3357bfc2988b6e82ecc57919675e2c3",
+          "sha256": "843d8ac5d82ad4cadf82660bc30227a9f3357bfc2988b6e82ecc57919675e2c3"
+        },
+        {
+          "byteCount": 6619,
+          "kind": "candidate_content",
+          "recordIdentity": "2b71f172d2d0861d54f810107cc20ee68b768946443b7341005431a02cf85815",
+          "sha256": "2b71f172d2d0861d54f810107cc20ee68b768946443b7341005431a02cf85815"
+        },
+        {
+          "byteCount": 254,
+          "kind": "completion",
+          "recordIdentity": "54aaa2276334b0e21b64748d1b7b73a59dcbb0f451b08f94b578137bf81835c8",
+          "sha256": "54aaa2276334b0e21b64748d1b7b73a59dcbb0f451b08f94b578137bf81835c8"
+        },
+        {
+          "byteCount": 961,
+          "kind": "manifest",
+          "recordIdentity": "b8b027d2825209fb6ebcc2631ad35564662ad2027670d912ad2d2185517a89db",
+          "sha256": "b8b027d2825209fb6ebcc2631ad35564662ad2027670d912ad2d2185517a89db"
+        },
+        {
+          "byteCount": 681,
+          "kind": "mission",
+          "recordIdentity": "c0f1b78d-fef7-4af5-b889-521b87f82ecb",
+          "sha256": "89a28681336c50f63cfd01179caf0be166794a7fb13faa6af7f5fb4dae97c887"
+        },
+        {
+          "byteCount": 167,
+          "kind": "policy",
+          "recordIdentity": "5cd61304d36702a2ab04d80cfd78dd1ee87d092f74ecb718d3b43cb144f91a57",
+          "sha256": "5cd61304d36702a2ab04d80cfd78dd1ee87d092f74ecb718d3b43cb144f91a57"
+        }
+      ],
+      "evidenceDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.review_preview.v1",
+        "value": "c05a23225d51d3ab2ab60abe8daec2ab5c6aa7ad88e700a70d2cef4f160aa4be"
+      },
+      "manifestDigest": {
+        "algorithm": "sha256",
+        "canonicalizer": "beacon.outcome.manifest.v2",
+        "value": "b8b027d2825209fb6ebcc2631ad35564662ad2027670d912ad2d2185517a89db"
+      },
+      "manifestId": "b8b027d2-8252-09fb-6ebc-c2631ad35564",
+      "missionId": "c0f1b78d-fef7-4af5-b889-521b87f82ecb",
+      "prospectiveReviewerId": "5ac07987-63fb-4b41-831d-1327d86968a2",
+      "remotePacket": "withheld",
+      "reviewers": [
+        {
+          "admittedConfigurationId": "4ab317ad-fd20-4205-bcbe-6d7bf19c1fbe",
+          "currentConfigurationId": "4ab317ad-fd20-4205-bcbe-6d7bf19c1fbe",
+          "gaps": [
+            "missing_artifact_evaluate"
+          ],
+          "name": "reviewer · Second Reader",
+          "residentId": "5ac07987-63fb-4b41-831d-1327d86968a2"
+        }
+      ],
+      "rubric": {
+        "digest": {
+          "algorithm": "sha256",
+          "canonicalizer": "beacon.raw.v1",
+          "value": "197ef3953c74199426346177b1996ee2cb3360bad599266577f5ef8dbd4559e0"
+        },
+        "id": "outcome-fidelity-draft",
+        "version": 1
+      }
+    }
+  },
+  "wrongMission": {
+    "request": {
+      "manifestDigest": "b8b027d2825209fb6ebcc2631ad35564662ad2027670d912ad2d2185517a89db",
+      "missionId": "0e926967-c54d-410c-98f4-46e0d04d67b6",
+      "reviewerId": "5ac07987-63fb-4b41-831d-1327d86968a2"
+    },
+    "response": {
+      "code": "review_mission_mismatch",
+      "retry_after_ms": null
+    }
+  }
+}
