@@ -1290,6 +1290,53 @@ def _install_audit_guard(profile, read_files):
     return state
 
 
+def _check_owned_file_canary(ordinary):
+    canary = ordinary + "/canary.txt"
+    owned = False
+    parent_fd = terminal_fd = None
+    errors = []
+    try:
+        with open(canary, "xb") as created:
+            owned = True
+            created.write(b"runner-canary\n")
+        with open(canary, "rb") as stream:
+            if stream.read() != b"runner-canary\n":
+                raise RunnerBoundaryError("runner owned-file read canary mismatch")
+        # The absolute read proves the file exists. The relative read still needs
+        # operation-time evidence of its parent from the enforcement boundary.
+        parent_fd = os.open(ordinary, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            terminal_fd = os.open("canary.txt", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except PermissionError as exc:
+            if str(exc) != "B05 synthetic runner audit boundary refused open":
+                raise RunnerBoundaryError("unidentified read reached the wrong refusal") from exc
+        else:
+            raise RunnerBoundaryError("unidentified parent was accepted for a fixture read")
+    except BaseException as primary:
+        errors.append(("check", primary))
+
+    for label, close, resource in (
+        ("terminal_close", os.close, terminal_fd),
+        ("parent_close", os.close, parent_fd),
+        ("unlink", os.remove, canary if owned else None),
+    ):
+        if resource is not None:
+            try:
+                close(resource)
+            except OSError as exc:
+                errors.append((label, exc))
+    if len(errors) > 1:
+        # The bounded stage labels supplement the runner's type-only terminal.
+        print(
+            "B05 owned-file canary failures: " + ",".join(label for label, _ in errors),
+            file=sys.stderr,
+            flush=True,
+        )
+        raise BaseExceptionGroup("owned-file canary failures", [exc for _, exc in errors])
+    if errors:
+        raise errors[0][1]
+
+
 def _guard_canaries(profile, read_files):
     roots = _BOUND_ROOTS
     if roots is None:
@@ -1300,14 +1347,8 @@ def _guard_canaries(profile, read_files):
         *(item["path"] for item in roots["temporary_roots"]),
     )
     ordinary = roots["ordinary_root"]["path"]
-    canary = ordinary + "/canary.txt"
     try:
-        with open(canary, "xb") as stream:
-            stream.write(b"runner-canary\n")
-        with open(canary, "rb") as stream:
-            if stream.read() != b"runner-canary\n":
-                raise RunnerBoundaryError("runner owned-file read canary mismatch")
-        os.remove(canary)
+        _check_owned_file_canary(ordinary)
     except OSError as exc:
         raise RunnerBoundaryError("runner owned-root read/write/cleanup canary failed") from exc
 
@@ -2023,6 +2064,19 @@ class B05AcceptedB04Controls(unittest.TestCase):
         self.assertIs(type(caught.exception), W.Rejection)
         self.assertEqual(str(caught.exception), code)
         self.assertEqual(caught.exception.provenance, "deliberate-contract")
+        verdicts = getattr(self, "_witness_verdicts", None)
+        if verdicts is not None and code in ("PROVENANCE", "DEP_COMPLETION"):
+            verdicts.append(
+                {
+                    "validator": (
+                        "validate_pre_witness" if code == "PROVENANCE" else "validate_completion"
+                    ),
+                    "control": "changed-dependency-binding",
+                    "outcome": "refused",
+                    "code": caught.exception.code,
+                    "provenance": caught.exception.provenance,
+                }
+            )
 
     def _expect_policy(self, call, code):
         with self.assertRaises(P.Refusal) as caught:
@@ -6503,12 +6557,51 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 lambda raw=raw: W.validate_dependency_artifact(raw, **kwargs), "DEPFILE"
             )
 
+    @contextmanager
+    def _d_fs01_fixture(self, prefix):
+        schedule = getattr(self, "_scheduled_roots", None)
+        if schedule is None:
+            with _fixture_directory(prefix) as root:
+                yield root
+        else:
+            yield schedule[prefix]
+
+    def _d_fs01_initial_file(self, root, name, content):
+        # The supervisor owns the two initially regular files used for identity
+        # comparisons. The default suite still creates its own case fixtures.
+        if getattr(self, "_scheduled_roots", None) is None:
+            return _write_fixture_file(root, name, content)
+        return Path(root) / name
+
+    def _replace_d_fs01_fixture(self, replacement, old):
+        delivery = getattr(self, "_scheduled_delivery", None)
+        if delivery is None:
+            os.replace(replacement, old)
+        else:
+            delivery.replace(replacement, old)
+
+    def _d_preimage01_ready(self):
+        delivery = getattr(self, "_scheduled_delivery", None)
+        if delivery is not None:
+            delivery.preimage_ready()
+
+    def _d04_initial_directory(self, root):
+        if getattr(self, "_scheduled_delivery", None) is None:
+            (Path(root) / "crates/beacond/src").mkdir(parents=True)
+
+    def _d04_rewrite(self, path, content):
+        delivery = getattr(self, "_scheduled_delivery", None)
+        if delivery is None:
+            path.write_bytes(content)
+        else:
+            delivery.rewrite_migration(path, content)
+
     def test_b05_d_fs01_synthetic_dependency_component_controls(self):
         content = b"pbdep fixture\n"
         normal = "crates/beacond/src/lib.rs"
 
-        with _fixture_directory("pbdep-b05-d-fs-positive-") as root:
-            _write_fixture_file(root, normal, content)
+        with self._d_fs01_fixture("pbdep-b05-d-fs-positive-") as root:
+            self._d_fs01_initial_file(root, normal, content)
             data, manifest, reference, binding_raw, _ = _runtime_dependency_fixture(
                 root, normal, normal, content
             )
@@ -6524,7 +6617,7 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 expected,
             )
 
-        with _fixture_directory("pbdep-b05-d19-") as root:
+        with self._d_fs01_fixture("pbdep-b05-d19-") as root:
             tree = Path(root) / "crates/beacond"
             canonical = "crates/beacond/sample-project/Cargo.lock"
             _write_fixture_file(root, canonical, content)
@@ -6540,7 +6633,7 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 "dependency_directory",
             )
 
-        with _fixture_directory("pbdep-b05-d20-") as root:
+        with self._d_fs01_fixture("pbdep-b05-d20-") as root:
             _write_fixture_file(root, "crates/beacond/src/real.rs", content)
             os.symlink("real.rs", Path(root) / normal)
             data, manifest, reference, binding_raw, _ = _runtime_dependency_fixture(
@@ -6553,7 +6646,7 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 "dependency_terminal",
             )
 
-        with _fixture_directory("pbdep-b05-d21-") as root:
+        with self._d_fs01_fixture("pbdep-b05-d21-") as root:
             file_path = _write_fixture_file(root, normal, content)
             _create_d21_hardlink(file_path, file_path.with_name("same-bytes.rs"))
             data, manifest, reference, binding_raw, _ = _runtime_dependency_fixture(
@@ -6566,7 +6659,7 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 "dependency_terminal",
             )
 
-        with _fixture_directory("pbdep-b05-d23-") as root:
+        with self._d_fs01_fixture("pbdep-b05-d23-") as root:
             canonical = "crates/beacond/src/sample-project/Cargo.lock"
             _write_fixture_file(root, canonical, content)
             _write_fixture_file(root, "crates/beacond/src/nondirectory", content)
@@ -6581,8 +6674,8 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 "dependency_directory",
             )
 
-        with _fixture_directory("pbdep-b05-d24-") as root:
-            file_path = _write_fixture_file(root, normal, content)
+        with self._d_fs01_fixture("pbdep-b05-d24-") as root:
+            file_path = self._d_fs01_initial_file(root, normal, content)
             data, manifest, reference, binding_raw, _ = _runtime_dependency_fixture(
                 root, normal, normal, content
             )
@@ -6590,7 +6683,7 @@ class B05AcceptedB04Controls(unittest.TestCase):
             replacement = file_path.with_name("same-bytes-new-identity.rs")
             replacement.write_bytes(content)
             self.assertNotEqual(str(replacement.lstat().st_ino), expected["files"][normal]["ino"])
-            os.replace(replacement, file_path)
+            self._replace_d_fs01_fixture(replacement, file_path)
             self.assertEqual(file_path.read_bytes(), content)
             self._expect_stop(
                 lambda: R.observe_dependencies(
@@ -6607,8 +6700,8 @@ class B05AcceptedB04Controls(unittest.TestCase):
         content = b"pbdep fixture\n"
         canonical = "crates/beacond/sample-project/Cargo.lock"
         token = "crates/beacond/src/../sample-project/Cargo.lock"
-        with _fixture_directory("pbdep-b05-d22-positive-") as root:
-            _write_fixture_file(root, canonical, content)
+        with self._d_fs01_fixture("pbdep-b05-d22-positive-") as root:
+            self._d_fs01_initial_file(root, canonical, content)
             data, manifest, reference, binding_raw, _ = _runtime_dependency_fixture(
                 root, canonical, canonical, content
             )
@@ -6624,8 +6717,8 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 expected,
             )
 
-        with _fixture_directory("pbdep-b05-d22-") as root:
-            _write_fixture_file(root, canonical, content)
+        with self._d_fs01_fixture("pbdep-b05-d22-") as root:
+            self._d_fs01_initial_file(root, canonical, content)
             data, manifest, reference, binding_raw, _ = _runtime_dependency_fixture(
                 root, token, canonical, content
             )
@@ -6645,6 +6738,7 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 "parent_ino": str(before.st_ino),
                 "errno": errno.ENOENT,
             }
+            self._d_preimage01_ready()
             with self.assertRaises(R.Stop) as caught:
                 R.observe_dependencies(
                     manifest, data, reference=reference, phase_binding_raw=binding_raw
@@ -6656,6 +6750,25 @@ class B05AcceptedB04Controls(unittest.TestCase):
             self.assertEqual({key: expected[key] for key in preimage}, preimage)
 
         f = QW._fixture("candidate")
+        diagnostic = getattr(self, "_scheduled_delivery", None) is not None
+        if diagnostic:
+            self._witness_verdicts = []
+            authentic_pre = W.validate_pre_witness(
+                f["compiler"],
+                f["listing"],
+                f["admission"],
+                f["pre"],
+                manifest_raw=QW._j(f["manifest"]),
+                data=f["data"],
+                compilation=f["compilation"],
+                inventory=f["inventory"],
+                reference=f["reference"],
+                phase_binding_raw=f["phase_binding_raw"],
+            )
+            self.assertTrue(QW._exact(authentic_pre, f["provenance"]))
+            self._witness_verdicts.append(
+                {"validator": "validate_pre_witness", "control": "authentic", "outcome": "accepted"}
+            )
         pre = deepcopy(f["pre"])
         pre["dep_bindings_sha256"] = "0" * 64
         self._expect_rejection(
@@ -6674,6 +6787,24 @@ class B05AcceptedB04Controls(unittest.TestCase):
             "PROVENANCE",
         )
 
+        if diagnostic:
+            authentic_completion = W.validate_completion(
+                f["selected_output"],
+                f["capture"],
+                provenance=authentic_pre,
+                observed_binary=f["binary"],
+                observed_sources=f["manifest"]["files"],
+                observed_depfile_sha256=hashlib.sha256(f["depfile"]).hexdigest(),
+                observed_dependencies=f["dependency_observation"],
+                data=f["data"],
+                manifest_raw=QW._j(f["manifest"]),
+                reference=f["reference"],
+                phase_binding_raw=f["phase_binding_raw"],
+            )
+            self.assertEqual(authentic_completion["schema_version"], "pbdep.repaired-completion.v3")
+            self._witness_verdicts.append(
+                {"validator": "validate_completion", "control": "authentic", "outcome": "accepted"}
+            )
         provenance = deepcopy(f["provenance"])
         provenance["dep_bindings_sha256"] = "0" * 64
         self._expect_rejection(
@@ -8761,9 +8892,9 @@ class B05AcceptedB04Controls(unittest.TestCase):
         sql = b"CREATE TABLE synthetic_items (id INTEGER PRIMARY KEY);\n"
         canonical = "crates/beacond/migrations/0001_initial.sql"
         token = "crates/beacond/src/../migrations/0001_initial.sql"
-        with _fixture_directory("pbdep-b05-migration-") as root:
-            _write_fixture_file(root, canonical, sql)
-            (Path(root) / "crates/beacond/src").mkdir(parents=True)
+        with self._d_fs01_fixture("pbdep-b05-migration-") as root:
+            self._d_fs01_initial_file(root, canonical, sql)
+            self._d04_initial_directory(root)
             data, manifest, reference, binding_raw, _ = _runtime_dependency_fixture(
                 root, token, canonical, sql
             )
@@ -8813,7 +8944,7 @@ class B05AcceptedB04Controls(unittest.TestCase):
                 expected,
             )
             path = Path(root) / canonical
-            path.write_bytes(b"CREATE TABLE drifted_items (id INTEGER PRIMARY KEY);\n")
+            self._d04_rewrite(path, b"CREATE TABLE drifted_items (id INTEGER PRIMARY KEY);\n")
             self._expect_stop(
                 lambda: R.observe_dependencies(
                     manifest,
@@ -9781,7 +9912,346 @@ def run_profile(profile_raw, expected_sha256):
     return 0 if record["outcome"] == "SUCCESS" else 1
 
 
+class _OriginalCaseDelivery:
+    """One result per operation. The guarded case has no request writer."""
+
+    def __init__(self, spec):
+        expected_keys = ("case", "parent", "child", "operations", "setup_ready", "setup_ack")
+        if spec.get("case") == "--original-d04-migration01":
+            expected_keys += ("bootstrap",)
+        R.keys(spec, expected_keys)
+        R.need(spec["child"] == os.getpid() and spec["parent"] == os.getppid(), "schedule_peer")
+        self.case = spec["case"]
+        R.need(
+            self.case
+            in ("--original-d-fs01", "--original-d-preimage01", "--original-d04-migration01")
+            and self.case == sys.argv[1],
+            "schedule_peer",
+        )
+        self.operations = spec["operations"]
+        if self.case == "--original-d-fs01":
+            names = ("d-fs-positive", "d19", "d20", "d21", "d23", "d24")
+        elif self.case == "--original-d-preimage01":
+            names = ("d22-positive", "d22")
+        else:
+            names = ("migration-positive", "migration-rewritten")
+        prefixes = tuple(
+            "pbdep-b05-migration-"
+            if self.case == "--original-d04-migration01"
+            else "pbdep-b05-" + name + "-"
+            for name in names
+        )
+        R.need(len(self.operations) == len(prefixes), "schedule_peer")
+        self.roots = {}
+        self.completed = []
+        self.next_operation = 0
+        self.rewrite_used = False
+        pipes = set()
+        receipt_ids = set()
+        observed_assignment = []
+        for i, (op, prefix) in enumerate(zip(self.operations, prefixes, strict=True)):
+            R.keys(
+                op,
+                ("root", "fd", "pipe", "prefix", "phase", "receipt_id")
+                if self.case == "--original-d04-migration01"
+                else ("root", "fd", "pipe", "prefix"),
+            )
+            parent = _BOUND_ROOTS[
+                "container"
+                if self.case in ("--original-d-preimage01", "--original-d04-migration01") or i == 0
+                else "ordinary_root"
+            ]["path"]
+            fd = op["fd"]
+            info = os.fstat(fd)
+            R.need(
+                fd > 2
+                and stat.S_ISFIFO(info.st_mode)
+                and [info.st_dev, info.st_ino] == op["pipe"]
+                and tuple(op["pipe"]) not in pipes
+                and R.fcntl.fcntl(fd, R.fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+                and op["prefix"] == prefix
+                and (
+                    self.case != "--original-d04-migration01"
+                    or (
+                        op["phase"] == names[i]
+                        and type(op["receipt_id"]) is str
+                        and len(op["receipt_id"]) == 48
+                        and all(ch in "0123456789abcdef" for ch in op["receipt_id"])
+                        and op["receipt_id"] not in receipt_ids
+                    )
+                )
+                and (
+                    self.case not in ("--original-d-preimage01", "--original-d04-migration01")
+                    or (
+                        type(op["root"]) is str
+                        and op["root"].startswith("/")
+                        and not op["root"].startswith("//")
+                        and op["root"] == os.path.normpath(op["root"])
+                        and op["root"] == str(PurePosixPath(op["root"]))
+                    )
+                )
+                and PurePosixPath(op["root"]).parent == PurePosixPath(parent)
+                and PurePosixPath(op["root"]).name.startswith(prefix)
+                and (
+                    self.case != "--original-d-preimage01"
+                    or i == 0
+                    or not PurePosixPath(op["root"]).name.startswith(prefixes[0])
+                ),
+                "schedule_peer",
+            )
+            self.roots[op["root"]] = prefix
+            pipes.add(tuple(op["pipe"]))
+            if self.case == "--original-d04-migration01":
+                receipt_ids.add(op["receipt_id"])
+                observed_assignment.append(
+                    [op["phase"], op["receipt_id"], info.st_dev, info.st_ino]
+                )
+        if self.case == "--original-d-preimage01":
+            R.need(len(self.roots) == len(self.operations), "schedule_peer")
+        if self.case == "--original-d04-migration01":
+            R.need(
+                R.digest(R.encode(observed_assignment)) == sys.argv[4], "schedule_phase_assignment"
+            )
+            R.need(
+                len(self.roots) == 1 and self.operations[0]["root"] == self.operations[1]["root"],
+                "schedule_peer",
+            )
+
+        self.setup = []
+        for name, mode in (("setup_ready", os.O_WRONLY), ("setup_ack", os.O_RDONLY)):
+            row = spec[name]
+            fd = row["fd"]
+            item = os.fstat(fd)
+            R.need(
+                fd > 2
+                and stat.S_ISFIFO(item.st_mode)
+                and row["pipe"] == [item.st_dev, item.st_ino]
+                and tuple(row["pipe"]) not in pipes
+                and R.fcntl.fcntl(fd, R.fcntl.F_GETFL) & os.O_ACCMODE == mode,
+                "schedule_peer",
+            )
+            pipes.add(tuple(row["pipe"]))
+            self.setup.append(fd)
+        if self.case == "--original-d04-migration01":
+            row = spec["bootstrap"]
+            R.keys(row, ("fd", "pipe"))
+            fd = row["fd"]
+            item = os.fstat(fd)
+            R.need(
+                fd > 2
+                and fd == int(sys.argv[3])
+                and stat.S_ISFIFO(item.st_mode)
+                and row["pipe"] == [item.st_dev, item.st_ino]
+                and tuple(row["pipe"]) not in pipes
+                and R.fcntl.fcntl(fd, R.fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY,
+                "schedule_peer",
+            )
+
+    def replace(self, replacement, old):
+        R.need(self.case == "--original-d-fs01", "schedule_setup")
+        op = self.operations[-1]
+        R.need(
+            self.next_operation == len(self.operations) - 1
+            and old == Path(op["root"]) / "crates/beacond/src/lib.rs"
+            and replacement == old.with_name("same-bytes-new-identity.rs"),
+            "schedule_setup",
+        )
+        # Announce only that the original method finished its preimage and
+        # inequality check. The parent fixes both objects and executes the move.
+        R.need(
+            os.write(self.setup[0], b"1") == 1 and os.read(self.setup[1], 1) == b"1",
+            "schedule_setup",
+        )
+        R.need(os.read(self.setup[1], 1) == b"", "schedule_setup")
+
+    def preimage_ready(self):
+        R.need(
+            self.case == "--original-d-preimage01"
+            and self.next_operation == len(self.operations) - 1,
+            "schedule_setup",
+        )
+        R.need(
+            os.write(self.setup[0], b"1") == 1 and os.read(self.setup[1], 1) == b"1",
+            "schedule_setup",
+        )
+        R.need(os.read(self.setup[1], 1) == b"", "schedule_setup")
+
+    def rewrite_migration(self, path, content):
+        R.need(
+            self.case == "--original-d04-migration01"
+            and self.next_operation == 1
+            and not self.rewrite_used
+            and len(self.completed) == 1
+            and self.completed[0]["operation"] == "migration-positive"
+            and path
+            == Path(self.operations[0]["root"]) / "crates/beacond/migrations/0001_initial.sql"
+            and content == b"CREATE TABLE drifted_items (id INTEGER PRIMARY KEY);\n",
+            "schedule_migration_phase",
+        )
+        self.rewrite_used = True
+        R.need(
+            os.write(self.setup[0], b"1") == 1 and os.read(self.setup[1], 1) == b"1",
+            "schedule_setup",
+        )
+        R.need(os.read(self.setup[1], 1) == b"", "schedule_setup")
+
+    def observe(self, manifest, data, reference, phase_binding_raw, expected):
+        R.need(self.next_operation < len(self.operations), "enrollment_closed")
+        if self.case == "--original-d04-migration01":
+            R.need(self.rewrite_used == (self.next_operation == 1), "schedule_migration_phase")
+        op = self.operations[self.next_operation]
+        self.next_operation += 1
+        R.need(op["root"] == data["source_root"], "unidentified_request")
+        raw = bytearray()
+        while len(raw) <= R.RECEIPT_CAP:
+            chunk = os.read(op["fd"], min(8192, R.RECEIPT_CAP + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+        R.need(0 < len(raw) <= R.RECEIPT_CAP, "schedule_protocol")
+        frame = _strict_profile_json(raw)
+        R.keys(
+            frame,
+            ("operation_sha256", "result", "phase", "receipt_id")
+            if self.case == "--original-d04-migration01"
+            else ("operation_sha256", "result"),
+        )
+        if self.case == "--original-d04-migration01":
+            R.need(
+                frame["phase"] == op["phase"] and frame["receipt_id"] == op["receipt_id"],
+                "unidentified_request",
+            )
+        fingerprint = R.digest(
+            R.encode([manifest, data, reference, R.digest(phase_binding_raw), expected])
+        )
+        R.need(frame["operation_sha256"] == fingerprint, "unidentified_request")
+        result = frame["result"]
+        completed = {
+            "operation": op["phase"] if self.case == "--original-d04-migration01" else op["prefix"],
+            "result_sha256": R.digest(R.encode(result)),
+        }
+        if self.case == "--original-d04-migration01":
+            completed["receipt_id"] = op["receipt_id"]
+        self.completed.append(completed)
+        if set(result) == {"refusal", "provenance", "context"}:
+            raise R.Stop(
+                result["refusal"],
+                provenance=result["provenance"],
+                refusal_context=result["context"],
+            )
+        R.keys(result, ("observation",))
+        actual = result["observation"]
+        W.validate_dependency_observation(actual, data=data, sources=manifest["files"])
+        R.need(expected is None or actual == expected, "dependency_observation_drift")
+        return actual
+
+
+@contextmanager
+def _take_original_case_delivery():
+    global _PENDING_ORIGINAL_DELIVERY
+    spec, _PENDING_ORIGINAL_DELIVERY = _PENDING_ORIGINAL_DELIVERY, None
+    R.need(type(spec) is dict, "enrollment_closed")
+    try:
+        yield _OriginalCaseDelivery(spec)
+    finally:
+        for op in [*spec["operations"], spec["setup_ready"], spec["setup_ack"]]:
+            os.close(op["fd"])
+
+
+def _execute_original_case(delivery, signal_ready):
+    name = {
+        "--original-d-fs01": "test_b05_d_fs01_synthetic_dependency_component_controls",
+        "--original-d-preimage01": (
+            "test_b05_d_preimage01_missing_component_preimage_precedes_refusal"
+        ),
+        "--original-d04-migration01": (
+            "test_b05_d04_migration01_synthetic_sql_bytes_are_manifest_and_runtime_joined"
+        ),
+    }[delivery.case]
+    case = B05AcceptedB04Controls(name)
+    case._scheduled_roots = {prefix: root for root, prefix in delivery.roots.items()}
+    case._scheduled_delivery = delivery
+    suite = unittest.TestSuite([case])
+    signal_ready()
+    verdict = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, failfast=True).run(suite)
+    terminal = {
+        "scope": "isolated-original-case",
+        "selector": name,
+        "tests_run": verdict.testsRun,
+        "successful": verdict.wasSuccessful() and verdict.testsRun == 1,
+        "guarded_preimport": OWNER_IMPORTS_READY and _AUDIT_BOUNDARY is not None,
+        "link_count": _AUDIT_BOUNDARY["link_count"],
+        "operations": delivery.completed,
+        "witness_verdicts": getattr(case, "_witness_verdicts", []),
+    }
+    print(_runner_json(terminal), flush=True)
+    return 0 if terminal["successful"] else 1
+
+
+_PENDING_ORIGINAL_DELIVERY = None
+
+
+def _original_case_main(profile_digest, bootstrap_fd):
+    global _OWNER_PACKAGE, _PENDING_ORIGINAL_DELIVERY
+    frame_raw = sys.stdin.buffer.read(262145)
+    if len(frame_raw) > 262144:
+        raise RunnerBoundaryError("original case frame over cap")
+    frame = _strict_profile_json(frame_raw)
+    if type(frame) is not dict or set(frame) != {"profile", "delivery"}:
+        raise RunnerBoundaryError("invalid original case frame")
+    raw = _runner_json(frame["profile"]).encode("ascii")
+    profile, read_files, sources, data, runtime = _validate_runner_profile(raw, profile_digest)
+    if profile["slot"] != "SQ4" or profile["hardlink_allowance"] is None:
+        raise RunnerBoundaryError("original case requires the D21 guard")
+    roots = profile["root_receipt"]
+    _bind_fixture_roots(roots)
+    for r in (
+        roots["container"],
+        roots["fixture_root"],
+        roots["ordinary_root"],
+        *roots["temporary_roots"],
+    ):
+        _verify_bound_root(r)
+    _install_audit_guard(profile, read_files)
+    _guard_canaries(profile, read_files)
+    _verify_profile_pins((*sources, *data, *runtime))
+    _OWNER_PACKAGE = "scripts.qualification.pbdep.tests"
+    importer = _PinnedOwnerImporter(sources)
+    sys.meta_path.insert(0, importer)
+    try:
+        _load_accepted_owners()
+    finally:
+        sys.meta_path.remove(importer)
+    _PENDING_ORIGINAL_DELIVERY = frame["delivery"]
+    ready_open = True
+
+    def signal_ready():
+        nonlocal ready_open
+        try:
+            if os.write(bootstrap_fd, b"1") != 1:
+                raise RunnerBoundaryError("original case bootstrap signal failed")
+        finally:
+            ready_open = False
+            os.close(bootstrap_fd)
+
+    try:
+        return R._run_original_d_fs01(signal_ready)
+    finally:
+        if ready_open:
+            os.close(bootstrap_fd)
+
+
 def _main(argv):
+    if (
+        (len(argv) == 3 and argv[0] in ("--original-d-fs01", "--original-d-preimage01"))
+        or (
+            len(argv) == 4
+            and argv[0] == "--original-d04-migration01"
+            and len(argv[3]) == 64
+            and all(ch in "0123456789abcdef" for ch in argv[3])
+        )
+    ) and argv[2].isdecimal():
+        return _original_case_main(argv[1], int(argv[2]))
     try:
         if len(argv) != 4 or argv[0] != "--profile-sha256" or argv[2] != "--profile-b64":
             raise RunnerBoundaryError("runner requires only --profile-sha256 and --profile-b64")

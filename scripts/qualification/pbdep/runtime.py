@@ -865,12 +865,67 @@ def source_inventory(source_root, *, excluded_target=None, entry_cap=4096, scan_
     return {"files": sorted(files), "git": git_record}
 
 
+def _d_fs01_child_entrypoints():
+    # Only this fixed program can install a session. Ordinary observers have
+    # no setter, transport argument, ambient descriptor or environment switch.
+    session = None
+
+    bound_roots = None
+
+    def current(root):
+        return session if bound_roots is None or root in bound_roots else None
+
+    def run_original(signal_ready):
+        import sys
+
+        import __main__ as case_runner
+
+        nonlocal session, bound_roots
+        need(
+            session is None
+            and Path(case_runner.__file__) == Path(__file__).parent / "tests/checks.py"
+            and sys.argv[1:2]
+            in (["--original-d-fs01"], ["--original-d-preimage01"], ["--original-d04-migration01"])
+            and case_runner.OWNER_IMPORTS_READY
+            and case_runner.R is sys.modules[__name__],
+            "schedule_program",
+        )
+        # This interpreter can only receive the result. The parent independently
+        # dispatches the fixed operation and holds all read authority.
+        with case_runner._take_original_case_delivery() as delivery:
+            bound_roots, session = delivery.roots, delivery
+            try:
+                return case_runner._execute_original_case(delivery, signal_ready)
+            finally:
+                bound_roots = session = None
+
+    def run():
+        from . import scheduled_observation
+
+        nonlocal session
+        need(session is None, "enrollment_closed")
+        with scheduled_observation._prepare_consumer() as (inputs, direct_denial, launched):
+            session = launched
+            try:
+                scheduled_observation._finish_consumer(inputs, direct_denial)
+            finally:
+                session = None
+
+    return run, run_original, current
+
+
+_run_d_fs01_consumer, _run_original_d_fs01, _d_fs01_child_session = _d_fs01_child_entrypoints()
+
+
 def observe_dependencies(manifest, data, *, reference, phase_binding_raw, expected=None):
     """Bounded no-follow raw component walk, including cancelled directories.
 
     Descriptor/path stability and repeated observations are trusted-local
     evidence, not hostile-host or atomic filesystem containment.
     """
+    session = _d_fs01_child_session(data.get("source_root") if isinstance(data, dict) else None)
+    if session is not None:
+        return session.observe(manifest, data, reference, phase_binding_raw, expected)
     whole_program.validate_phase_data(
         data.get("phase"), data, reference=reference, phase_binding_raw=phase_binding_raw
     )
