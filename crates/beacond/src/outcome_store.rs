@@ -91,8 +91,8 @@ const COMPLETION_SCHEMA_VERSION: u32 = 1;
 /// migration's CHECK repeats it so the two cannot drift apart in silence.
 pub const MAX_STORED_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
-/// A successful recall is complete, never a truncated list. This is a per-read engineering
-/// ceiling, not a store limit. The fixed-size summaries fit the ordinary local protocol frame.
+/// Maximum summaries in one recall page, not a store limit. The fixed-size
+/// summaries fit the ordinary local protocol frame.
 pub(crate) const MAX_MISSION_CANDIDATE_SUMMARIES: i64 = 64;
 
 /// The manifest's R15 reference identity, DERIVED from its content identity.
@@ -541,7 +541,13 @@ impl OutcomeCandidateSummary {
     }
 }
 
+pub(crate) struct CandidateRecallPage {
+    pub(crate) candidates: Vec<OutcomeCandidateSummary>,
+    pub(crate) next_after_manifest_digest: Option<String>,
+}
+
 pub(crate) enum CandidateRecallRefusal {
+    CursorNotFound,
     Account(OperatorAccountError),
     Mission(MissionError),
     Evidence(PrepareRefusal),
@@ -1160,13 +1166,14 @@ impl OutcomeService {
         })
     }
 
-    /// Recall every matching candidate in one authenticated read snapshot. No selected key or
-    /// database projection is evidence on its own. Missing and foreign Missions are both `None`;
-    /// only a verified Mission with no matching rows gets an empty list.
+    /// Recall one ordered page in one authenticated read snapshot. Missing and foreign Missions
+    /// are both `None`. A continuation is an exclusive digest of a verified candidate of this
+    /// Mission, not an offset or a snapshot carried from an earlier request.
     pub(crate) fn list_candidates_for_mission(
         &self,
         mission_id: Uuid,
-    ) -> Result<Option<Vec<OutcomeCandidateSummary>>, CandidateRecallRefusal> {
+        after_manifest_digest: Option<&str>,
+    ) -> Result<Option<CandidateRecallPage>, CandidateRecallRefusal> {
         self.accounts.with_authenticated_store(|connection, _now| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let workspace_id = self.workspace_id;
@@ -1182,59 +1189,75 @@ impl OutcomeService {
                 return Ok(None);
             }
 
-            // Use the existing Workspace/Mission index to enumerate at most cap+1 keys.
-            // Sort only that bounded set. An invalid key is a refusal, not a filtered-out row.
+            if let Some(after) = after_manifest_digest {
+                if !is_manifest_key(after) {
+                    return Err(CandidateRecallRefusal::CursorNotFound);
+                }
+                // Prove membership by scoped lookup before reading any evidence behind the cursor.
+                let in_mission: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM outcome_manifests
+                         WHERE workspace_id = ?1 AND mission_id = ?2 AND manifest_digest = ?3
+                     )",
+                    params![workspace_id.to_string(), mission_id.to_string(), after],
+                    |row| row.get(0),
+                )?;
+                if !in_mission {
+                    return Err(CandidateRecallRefusal::CursorNotFound);
+                }
+                recall_summary_within(&tx, workspace_id, mission_id, after)?;
+            }
+
+            // One extra key answers whether more rows follow, without loading that document.
+            // Sorting and the exclusive comparison use the exact same SQLite BINARY order.
             let mut statement = tx.prepare(
                 "SELECT CASE WHEN length(CAST(manifest_digest AS BLOB)) = 64
                              THEN manifest_digest END
-                 FROM outcome_manifests WHERE workspace_id = ?1 AND mission_id = ?2
-                 LIMIT ?3",
+                 FROM outcome_manifests
+                 WHERE workspace_id = ?1 AND mission_id = ?2
+                   AND (?3 IS NULL OR manifest_digest COLLATE BINARY > ?3)
+                 ORDER BY manifest_digest COLLATE BINARY
+                 LIMIT ?4",
             )?;
             let mut keys = statement
                 .query_map(
                     params![
                         workspace_id.to_string(),
                         mission_id.to_string(),
+                        after_manifest_digest,
                         MAX_MISSION_CANDIDATE_SUMMARIES + 1
                     ],
                     |row| row.get::<_, Option<String>>(0),
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(statement);
-            if keys.len() as i64 > MAX_MISSION_CANDIDATE_SUMMARIES {
-                return Err(CandidateRecallRefusal::ReadLimit);
+            let valid_key = |key: &Option<String>| key.as_deref().is_some_and(is_manifest_key);
+            if !keys.iter().all(valid_key) {
+                return Err(CandidateRecallRefusal::ScopeMismatch);
             }
-            keys.sort_unstable();
-
-            let mut summaries = Vec::with_capacity(keys.len());
-            for key in keys {
-                let key = key.ok_or(CandidateRecallRefusal::ScopeMismatch)?;
-                let CandidateContextReadPreflight::Keys {
-                    candidate_digest,
-                    mission_id: projected_mission,
-                } = candidate_context_read_preflight(&tx, workspace_id, &key)
-                    .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?
-                else {
-                    return Err(CandidateRecallRefusal::ReadLimit);
-                };
-                if projected_mission != mission_id {
-                    return Err(CandidateRecallRefusal::ScopeMismatch);
-                }
-                if !artifact_within_context_read_limits(&tx, workspace_id, &candidate_digest)
-                    .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?
-                {
-                    return Err(CandidateRecallRefusal::ReadLimit);
-                }
-                let (stored, record) =
-                    verified_candidate_context_within(&tx, workspace_id, &key)
-                        .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?;
-                if stored.manifest().mission_id != mission_id {
-                    return Err(CandidateRecallRefusal::ScopeMismatch);
-                }
-                summaries.push(OutcomeCandidateSummary::from_verified(&stored, &record));
+            let has_next = keys.len() as i64 > MAX_MISSION_CANDIDATE_SUMMARIES;
+            if has_next {
+                keys.pop();
             }
+            let candidates = keys
+                .into_iter()
+                .map(|key| {
+                    let key = key.ok_or(CandidateRecallRefusal::ScopeMismatch)?;
+                    recall_summary_within(&tx, workspace_id, mission_id, &key)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let next_after_manifest_digest = if has_next {
+                candidates
+                    .last()
+                    .map(|last| last.manifest_digest.value.clone())
+            } else {
+                None
+            };
             tx.commit()?;
-            Ok(Some(summaries))
+            Ok(Some(CandidateRecallPage {
+                candidates,
+                next_after_manifest_digest,
+            }))
         })
     }
 
@@ -1264,6 +1287,43 @@ impl OutcomeService {
             .ok_or(ArtifactError::NotFound)?)
         })
     }
+}
+
+fn is_manifest_key(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn recall_summary_within(
+    tx: &Transaction<'_>,
+    workspace_id: Uuid,
+    mission_id: Uuid,
+    key: &str,
+) -> Result<OutcomeCandidateSummary, CandidateRecallRefusal> {
+    let CandidateContextReadPreflight::Keys {
+        candidate_digest,
+        mission_id: projected_mission,
+    } = candidate_context_read_preflight(tx, workspace_id, key)
+        .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?
+    else {
+        return Err(CandidateRecallRefusal::ReadLimit);
+    };
+    if projected_mission != mission_id {
+        return Err(CandidateRecallRefusal::ScopeMismatch);
+    }
+    if !artifact_within_context_read_limits(tx, workspace_id, &candidate_digest)
+        .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?
+    {
+        return Err(CandidateRecallRefusal::ReadLimit);
+    }
+    let (stored, record) = verified_candidate_context_within(tx, workspace_id, key)
+        .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?;
+    if stored.manifest().mission_id != mission_id {
+        return Err(CandidateRecallRefusal::ScopeMismatch);
+    }
+    Ok(OutcomeCandidateSummary::from_verified(&stored, &record))
 }
 
 fn service_clock(now: i64) -> Result<u64, PrepareRefusal> {

@@ -2950,16 +2950,51 @@ fn mission_candidate_recall_returns_all_verified_summaries_without_writing() {
     // Alternate Missions, checking the exact full DTOs and the returned document bytes, not
     // merely that a digest of the right shape was rendered.
     assert_eq!(
-        client.list_outcome_candidates(b).unwrap().as_slice(),
+        client
+            .list_outcome_candidates(b, None)
+            .unwrap()
+            .candidates
+            .as_slice(),
         std::slice::from_ref(&sibling)
     );
-    let recalled = client.list_outcome_candidates(a.mission_id).unwrap();
+    let page = client.list_outcome_candidates(a.mission_id, None).unwrap();
+    assert!(page.next_after_manifest_digest.is_none());
+    let recalled = page.candidates;
     assert_eq!(recalled, expected);
     assert_eq!(recalled.iter().map(document).collect::<Vec<_>>(), originals);
     assert_eq!(document(&sibling), sibling_before);
-    assert!(client.list_outcome_candidates(empty).unwrap().is_empty());
+    let blank = client.list_outcome_candidates(empty, None).unwrap();
+    assert!(blank.candidates.is_empty());
+    assert!(blank.next_after_manifest_digest.is_none());
+    let a_cursor = expected[0].manifest_digest.value.clone();
+    let continuation = client
+        .list_outcome_candidates(a.mission_id, Some(a_cursor.clone()))
+        .unwrap();
+    assert_eq!(
+        continuation.candidates.as_slice(),
+        std::slice::from_ref(&expected[1])
+    );
+    assert!(continuation.next_after_manifest_digest.is_none());
     assert_remote_code(
-        client.list_outcome_candidates(Uuid::new_v4()),
+        client.list_outcome_candidates(b, Some(a_cursor)),
+        LocalErrorCode::OutcomeCandidateNotFound,
+    );
+    for invalid in ["not a digest".to_owned(), "A".repeat(64), "0".repeat(64)] {
+        assert_remote_code(
+            client.list_outcome_candidates(a.mission_id, Some(invalid)),
+            LocalErrorCode::OutcomeCandidateNotFound,
+        );
+    }
+    assert_eq!(
+        client
+            .list_outcome_candidates(b, None)
+            .unwrap()
+            .candidates
+            .as_slice(),
+        std::slice::from_ref(&sibling),
+    );
+    assert_remote_code(
+        client.list_outcome_candidates(Uuid::new_v4(), None),
         LocalErrorCode::MissionNotFound,
     );
     assert_eq!((domain_row_counts(&runtime.store), verify_counts()), before);
@@ -2967,7 +3002,7 @@ fn mission_candidate_recall_returns_all_verified_summaries_without_writing() {
     client.lock().unwrap();
     for id in [a.mission_id, empty, Uuid::new_v4()] {
         assert_remote_code(
-            client.list_outcome_candidates(id),
+            client.list_outcome_candidates(id, None),
             LocalErrorCode::NotAuthenticated,
         );
     }
@@ -2978,7 +3013,10 @@ fn mission_candidate_recall_returns_all_verified_summaries_without_writing() {
         )
         .unwrap();
     assert_eq!(
-        client.list_outcome_candidates(a.mission_id).unwrap(),
+        client
+            .list_outcome_candidates(a.mission_id, None)
+            .unwrap()
+            .candidates,
         expected
     );
 
@@ -3491,8 +3529,9 @@ fn the_command_journey_retains_completion_and_candidate_bytes_across_server_rest
     );
     assert_eq!(
         client
-            .list_outcome_candidates(fixture.mission_id)
+            .list_outcome_candidates(fixture.mission_id, None)
             .unwrap()
+            .candidates
             .as_slice(),
         std::slice::from_ref(&receipt_before),
         "B14.JOURNEY.RECALL_NEEDS_ONLY_THE_MISSION_AFTER_RESTART"
@@ -3704,7 +3743,7 @@ fn an_absent_manifest_and_a_foreign_manifest_answer_identical_bytes() {
     // It is opaque on the new list path as well as the pre-existing digest path.
     for id in [prepared_mission.mission_id, Uuid::new_v4()] {
         assert_remote_code(
-            client.list_outcome_candidates(id),
+            client.list_outcome_candidates(id, None),
             LocalErrorCode::MissionNotFound,
         );
     }
@@ -3846,8 +3885,9 @@ fn a_missing_candidate_artifact_is_unavailable_and_never_absence() {
         .unwrap();
     assert_eq!(
         client
-            .list_outcome_candidates(prepared_mission.mission_id)
+            .list_outcome_candidates(prepared_mission.mission_id, None)
             .unwrap()
+            .candidates
             .len(),
         2
     );
@@ -3960,7 +4000,7 @@ fn a_missing_candidate_artifact_is_unavailable_and_never_absence() {
         "C7T.BROKEN.NO_DOCUMENT_IS_RETURNED"
     );
     assert_remote_code(
-        client.list_outcome_candidates(prepared_mission.mission_id),
+        client.list_outcome_candidates(prepared_mission.mission_id, None),
         LocalErrorCode::OutcomeCandidateUnavailable,
     );
     // The intact sibling still verifies on its own, but a list must not return a partial success.
@@ -4338,6 +4378,12 @@ fn mission_candidate_recall_wire_requires_authentication_and_a_single_mission_ke
         serde_json::from_slice(&answer).unwrap()
     };
     let answer = ask(json!({"name":"list_outcome_candidates","mission_id":mission_id}));
+    let explicit_null = ask(json!({
+        "name":"list_outcome_candidates","mission_id":mission_id,"after_manifest_digest":null,
+    }));
+    let bad_type = ask(json!({
+        "name":"list_outcome_candidates","mission_id":mission_id,"after_manifest_digest":7,
+    }));
     let missing = ask(json!({"name":"list_outcome_candidates"}));
     let foreign_key = ask(json!({
         "name":"list_outcome_candidates","mission_id":mission_id,"workspace_id":Uuid::new_v4(),
@@ -4347,7 +4393,8 @@ fn mission_candidate_recall_wire_requires_authentication_and_a_single_mission_ke
 
     assert_eq!(answer["error"]["code"], "not_authenticated");
     assert!(answer["result"].is_null());
-    for refused in [missing, foreign_key] {
+    assert_eq!(answer, explicit_null);
+    for refused in [missing, foreign_key, bad_type] {
         assert_eq!(refused["error"]["code"], "protocol_error");
         assert!(refused["result"].is_null());
     }

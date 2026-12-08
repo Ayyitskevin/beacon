@@ -1156,6 +1156,15 @@ impl From<OutcomeCandidateSummary> for PreparedOutcomeCandidateDto {
     }
 }
 
+/// One verified Mission page. The continuation is the last displayed digest, and is absent on the
+/// final page. No page contains document bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutcomeCandidatePageDto {
+    pub candidates: Vec<PreparedOutcomeCandidateDto>,
+    pub next_after_manifest_digest: Option<String>,
+}
+
 /// Why a preparation failed AFTER `prepare_for_mission` returned.
 ///
 /// A phase marker, not a second owner. Both arms retain the real cause for `Debug` and `source`, and
@@ -1445,6 +1454,7 @@ enum LocalCommand {
     /// Verified metadata only, for one Mission in the authenticated Workspace.
     ListOutcomeCandidates {
         mission_id: uuid::Uuid,
+        after_manifest_digest: Option<String>,
     },
     AdmitMission {
         draft: MissionDraft,
@@ -1579,7 +1589,7 @@ enum LocalResult {
         document: OutcomeCandidateDocumentDto,
     },
     OutcomeCandidates {
-        candidates: Vec<PreparedOutcomeCandidateDto>,
+        page: OutcomeCandidatePageDto,
     },
     Mission {
         mission: MissionView,
@@ -2299,14 +2309,20 @@ impl LocalSupervisorServer {
                     document: self.read_outcome_candidate_document(&manifest_digest)?,
                 }
             }
-            LocalCommand::ListOutcomeCandidates { mission_id } => {
-                let summaries = self
+            LocalCommand::ListOutcomeCandidates {
+                mission_id,
+                after_manifest_digest,
+            } => {
+                let page = self
                     .outcomes
-                    .list_candidates_for_mission(mission_id)
+                    .list_candidates_for_mission(mission_id, after_manifest_digest.as_deref())
                     .map_err(candidate_recall_transport_error)?
                     .ok_or(LocalTransportError::Mission(MissionError::MissionNotFound))?;
                 LocalResult::OutcomeCandidates {
-                    candidates: summaries.into_iter().map(Into::into).collect(),
+                    page: OutcomeCandidatePageDto {
+                        candidates: page.candidates.into_iter().map(Into::into).collect(),
+                        next_after_manifest_digest: page.next_after_manifest_digest,
+                    },
                 }
             }
             LocalCommand::AdmitMission { draft } => LocalResult::Mission {
@@ -2815,9 +2831,13 @@ impl LocalSupervisorClient {
     pub fn list_outcome_candidates(
         &self,
         mission_id: uuid::Uuid,
-    ) -> Result<Vec<PreparedOutcomeCandidateDto>, LocalTransportError> {
-        match self.send(LocalCommand::ListOutcomeCandidates { mission_id })? {
-            LocalResult::OutcomeCandidates { candidates } => Ok(candidates),
+        after_manifest_digest: Option<String>,
+    ) -> Result<OutcomeCandidatePageDto, LocalTransportError> {
+        match self.send(LocalCommand::ListOutcomeCandidates {
+            mission_id,
+            after_manifest_digest,
+        })? {
+            LocalResult::OutcomeCandidates { page } => Ok(page),
             _ => Err(LocalTransportError::Protocol),
         }
     }
@@ -3842,6 +3862,10 @@ fn wire_error_from_post_preparation(_fault: PostPreparationFault) -> WireError {
 /// there is no post-write uncertainty to collapse them into.
 fn candidate_recall_transport_error(error: CandidateRecallRefusal) -> LocalTransportError {
     match error {
+        CandidateRecallRefusal::CursorNotFound => LocalTransportError::Remote {
+            code: LocalErrorCode::OutcomeCandidateNotFound,
+            retry_after_ms: None,
+        },
         CandidateRecallRefusal::Account(error) => LocalTransportError::Account(error),
         CandidateRecallRefusal::Mission(error) => LocalTransportError::Mission(error),
         // Once scoped enumeration selected a row, absence in the owning reader is a proof
@@ -9411,16 +9435,20 @@ mod tests {
             serde_json::from_value(receipt.clone()).expect("the nine-field receipt decodes");
         let command = LocalCommand::ListOutcomeCandidates {
             mission_id: decoded.mission_id,
+            after_manifest_digest: Some(decoded.manifest_digest.value.clone()),
         };
         let full_recall_frame = serde_json::to_vec(&ResponseEnvelope {
             protocol: PROTOCOL_VERSION,
             result: Some(LocalResult::OutcomeCandidates {
-                // Each value uses the maximum length for the closed metadata fields, including
-                // the owner's content-count ceiling and longest rendered appendix mode.
-                candidates: vec![
-                    decoded.clone();
-                    crate::outcome_store::MAX_MISSION_CANDIDATE_SUMMARIES as usize
-                ],
+                page: super::OutcomeCandidatePageDto {
+                    // Each value uses the maximum length for the closed metadata fields, including
+                    // the owner's content-count ceiling and longest rendered appendix mode.
+                    candidates: vec![
+                        decoded.clone();
+                        crate::outcome_store::MAX_MISSION_CANDIDATE_SUMMARIES as usize
+                    ],
+                    next_after_manifest_digest: Some(decoded.manifest_digest.value.clone()),
+                },
             }),
             error: None,
         })
