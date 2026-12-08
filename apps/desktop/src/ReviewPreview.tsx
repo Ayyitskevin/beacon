@@ -1,5 +1,5 @@
 import { Button, makeStyles, tokens } from "@fluentui/react-components";
-import { useEffect, useId, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
 import {
   type CandidateReviewPreview,
@@ -28,8 +28,18 @@ const REFUSALS: Record<string, string> = {
   review_evidence_unavailable: "Beacon could not verify the local evidence for this preview.",
 };
 
+const FORWARDED_CODES: ReadonlySet<string> = new Set([
+  "not_authenticated",
+  "authentication_failed",
+  "authentication_throttled",
+  "credential_disabled",
+  "invalid_session_timeout",
+  "account_service_unavailable",
+  "local_request_failed",
+]);
+
 const GAPS: Record<ReviewPreviewReviewer["gaps"][number], string> = {
-  resident_not_active: "The Resident is inactive.",
+  resident_not_active: "The Resident is not active.",
   configuration_cleared: "The Resident’s configuration was cleared.",
   configuration_changed: "The Resident’s current configuration differs from the admitted one.",
   missing_artifact_evaluate: "The current configuration lacks the Evaluation capability.",
@@ -37,10 +47,18 @@ const GAPS: Record<ReviewPreviewReviewer["gaps"][number], string> = {
   activation_inactive: "The recorded model activation is inactive.",
 };
 
+function codeOf(error: unknown): string | undefined {
+  const code =
+    typeof error === "object" && error !== null && !Array.isArray(error)
+      ? (error as Record<string, unknown>).code
+      : undefined;
+  return typeof code === "string" ? code : undefined;
+}
+
 function explainFailure(error: unknown): string {
-  const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-  if (typeof code === "string" && Object.hasOwn(REFUSALS, code)) return REFUSALS[code];
-  if (code === "not_authenticated" || code === "account_service_unavailable") {
+  const code = codeOf(error);
+  if (code !== undefined && Object.hasOwn(REFUSALS, code)) return REFUSALS[code];
+  if (code !== undefined && FORWARDED_CODES.has(code)) {
     return describeLocalAccountError(error);
   }
   return "Beacon could not verify the review preview.";
@@ -48,20 +66,31 @@ function explainFailure(error: unknown): string {
 
 type PreviewRead =
   | { status: "loading" }
-  | { status: "unavailable"; message: string }
+  | { status: "unavailable"; message: string; incompleteLocalRead: boolean }
   | { status: "verified"; preview: CandidateReviewPreview };
 
-function usePreview(candidate: PreparedOutcomeCandidate, reviewerId: string | null) {
+function usePreview(
+  candidate: PreparedOutcomeCandidate,
+  reviewerId: string | null,
+  onRetry: () => void,
+) {
   const [read, setRead] = useState<PreviewRead>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
+    setRead({ status: "loading" });
     loadCandidateReviewPreview(candidate, reviewerId).then(
       (preview) => {
         if (active) setRead({ status: "verified", preview });
       },
       (error: unknown) => {
-        if (active) setRead({ status: "unavailable", message: explainFailure(error) });
+        if (active) {
+          setRead({
+            status: "unavailable",
+            message: explainFailure(error),
+            incompleteLocalRead: codeOf(error) === "local_request_failed",
+          });
+        }
       },
     );
     return () => {
@@ -70,18 +99,33 @@ function usePreview(candidate: PreparedOutcomeCandidate, reviewerId: string | nu
   }, [candidate, reviewerId, attempt]);
 
   function retry() {
+    if (read.status === "loading") return;
+    onRetry();
     setRead({ status: "loading" });
     setAttempt((current) => current + 1);
   }
   return { read, retry };
 }
 
-function ReadStatus({ read, retry }: ReturnType<typeof usePreview>) {
+function ReadStatus({
+  read,
+  retry,
+  context,
+  targetScope,
+}: ReturnType<typeof usePreview> & {
+  context: ReactNode;
+  targetScope: string;
+}) {
   if (read.status === "loading") return <p role="status">Checking local review evidence…</p>;
   if (read.status === "verified") return null;
+  const guidance = read.incompleteLocalRead
+    ? `The local preview read did not finish; this is not an evidence verification failure, and no review was requested. Retry checks ${targetScope} locally.`
+    : `No review was requested. Retry checks ${targetScope} locally.`;
   return (
     <>
+      <p>{context}</p>
       <p role="alert">{read.message}</p>
+      <p>{guidance}</p>
       <Button onClick={retry}>Retry review preview</Button>
     </>
   );
@@ -89,16 +133,31 @@ function ReadStatus({ read, retry }: ReturnType<typeof usePreview>) {
 
 function SelectedPreview({
   candidate,
-  reviewerId,
+  selectedReviewer,
+  onRetry,
 }: {
   candidate: PreparedOutcomeCandidate;
-  reviewerId: string;
+  selectedReviewer: ReviewPreviewReviewer;
+  onRetry: () => void;
 }) {
   const styles = useStyles();
-  const result = usePreview(candidate, reviewerId);
-  if (result.read.status !== "verified") return <ReadStatus {...result} />;
+  const result = usePreview(candidate, selectedReviewer.residentId, onRetry);
+  if (result.read.status !== "verified") {
+    return (
+      <ReadStatus
+        {...result}
+        context={
+          <>
+            Preview failed for prospective reviewer {selectedReviewer.name} ·{" "}
+            <span className={styles.digest}>{selectedReviewer.residentId}</span>.
+          </>
+        }
+        targetScope="this same candidate and reviewer"
+      />
+    );
+  }
   const { preview } = result.read;
-  const reviewer = preview.reviewers.find((entry) => entry.residentId === reviewerId);
+  const reviewer = preview.reviewers.find((entry) => entry.residentId === selectedReviewer.residentId);
   if (reviewer === undefined) return null;
 
   return (
@@ -140,13 +199,33 @@ function SelectedPreview({
   );
 }
 
-function ReviewPreviewPicker({ candidate }: { candidate: PreparedOutcomeCandidate }) {
+function ReviewPreviewPicker({
+  candidate,
+  onRetry,
+}: {
+  candidate: PreparedOutcomeCandidate;
+  onRetry: () => void;
+}) {
   const styles = useStyles();
   const reviewerGroup = useId();
-  const result = usePreview(candidate, null);
+  const result = usePreview(candidate, null, onRetry);
   const [reviewerId, setReviewerId] = useState("");
-  if (result.read.status !== "verified") return <ReadStatus {...result} />;
+  if (result.read.status !== "verified") {
+    return (
+      <ReadStatus
+        {...result}
+        context={
+          <>
+            Preview failed for candidate manifest{" "}
+            <span className={styles.digest}>{candidate.manifestDigest.value}</span>.
+          </>
+        }
+        targetScope="this same candidate"
+      />
+    );
+  }
   const { preview } = result.read;
+  const selectedReviewer = preview.reviewers.find((entry) => entry.residentId === reviewerId) ?? null;
   return (
     <>
       <dl>
@@ -187,8 +266,13 @@ function ReviewPreviewPicker({ candidate }: { candidate: PreparedOutcomeCandidat
               </label>
             ))}
           </fieldset>
-          {reviewerId !== "" && (
-            <SelectedPreview key={reviewerId} candidate={candidate} reviewerId={reviewerId} />
+          {selectedReviewer !== null && (
+            <SelectedPreview
+              key={selectedReviewer.residentId}
+              candidate={candidate}
+              selectedReviewer={selectedReviewer}
+              onRetry={onRetry}
+            />
           )}
         </>
       )}
@@ -198,14 +282,28 @@ function ReviewPreviewPicker({ candidate }: { candidate: PreparedOutcomeCandidat
 
 export function ReviewPreview({ candidate }: { candidate: PreparedOutcomeCandidate }) {
   const headingId = useId();
-  const [open, setOpen] = useState(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const candidateKey = `${candidate.missionId}/${candidate.manifestDigest.value}`;
+  const [openedFor, setOpenedFor] = useState<string | null>(null);
+  const open = openedFor === candidateKey;
+
+  useEffect(() => {
+    setOpenedFor((current) => (current === candidateKey ? current : null));
+  }, [candidateKey]);
+
   return (
     <section aria-labelledby={headingId}>
-      <h6 id={headingId}>Independent review preview</h6>
+      <h6 ref={headingRef} id={headingId} tabIndex={-1}>
+        Independent review preview
+      </h6>
       {open ? (
-        <ReviewPreviewPicker candidate={candidate} />
+        <ReviewPreviewPicker
+          key={candidateKey}
+          candidate={candidate}
+          onRetry={() => headingRef.current?.focus()}
+        />
       ) : (
-        <Button onClick={() => setOpen(true)}>Preview independent review</Button>
+        <Button onClick={() => setOpenedFor(candidateKey)}>Preview independent review</Button>
       )}
     </section>
   );

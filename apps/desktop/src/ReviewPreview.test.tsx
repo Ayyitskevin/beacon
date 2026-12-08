@@ -135,3 +135,240 @@ it("displays a locked-session refusal without exposing stale evidence", async ()
   expect(await screen.findByRole("alert")).toHaveTextContent(/unlock Beacon/i);
   expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
 });
+
+it("explains a failed discovery read and retries the same candidate without losing focus", async () => {
+  const localFailure = {
+    code: "local_request_failed",
+    message: "Beacon could not complete that local request.",
+  };
+  native.mockRejectedValueOnce(localFailure).mockResolvedValueOnce(fixture.discovery.response);
+  const user = userEvent.setup();
+  const { container } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Beacon could not complete that local request.");
+  expect(screen.getByText(held.manifestDigest.value)).toBeVisible();
+  expect(
+    screen.getByText(
+      "The local preview read did not finish; this is not an evidence verification failure, and no review was requested. Retry checks this same candidate locally.",
+    ),
+  ).toBeVisible();
+  expect(
+    screen.queryByText("Beacon could not verify the local evidence for this preview."),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByRole("radio", { name: reviewerName })).not.toBeInTheDocument();
+  await expectNoWcag22Violations(container);
+
+  const retryButton = screen.getByRole("button", { name: "Retry review preview" });
+  retryButton.focus();
+  await user.keyboard("{Enter}");
+  expect(document.activeElement).not.toBe(document.body);
+  expect(await screen.findByRole("radio", { name: reviewerName })).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.discovery.request],
+  ]);
+  await expectNoWcag22Violations(container);
+});
+
+it("keeps the selected reviewer checked on failure and retries that exact candidate and reviewer", async () => {
+  const evidenceFailure = {
+    code: "review_evidence_unavailable",
+    message: "Beacon could not verify the local evidence for this preview.",
+  };
+  native
+    .mockResolvedValueOnce(fixture.discovery.response)
+    .mockRejectedValueOnce(evidenceFailure)
+    .mockResolvedValueOnce(fixture.selected.response);
+  const user = userEvent.setup();
+  const { container } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  const reviewer = await screen.findByRole("radio", { name: reviewerName });
+  await user.click(reviewer);
+
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Beacon could not verify the local evidence for this preview.");
+  expect(reviewer).toBeChecked();
+  expect(screen.getByText(/Preview failed for prospective reviewer/i)).toHaveTextContent(
+    fixture.discovery.response.reviewers[0].name,
+  );
+  expect(
+    screen.getByText("No review was requested. Retry checks this same candidate and reviewer locally."),
+  ).toBeVisible();
+  expect(screen.queryByText(/local preview read did not finish/i)).not.toBeInTheDocument();
+  expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
+  await expectNoWcag22Violations(container);
+
+  await user.click(screen.getByRole("button", { name: "Retry review preview" }));
+  expect(await screen.findByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
+  expect(screen.getByText("The current configuration lacks the Evaluation capability.")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.selected.request],
+    ["review_preview", fixture.selected.request],
+  ]);
+  await expectNoWcag22Violations(container);
+});
+
+it("distinguishes an incomplete local selected-reviewer read from evidence failure and retries cleanly", async () => {
+  const lostResponse = {
+    code: "local_request_failed",
+    message: "Beacon could not complete that local request.",
+  };
+  native
+    .mockResolvedValueOnce(fixture.discovery.response)
+    .mockRejectedValueOnce(lostResponse)
+    .mockResolvedValueOnce(fixture.selected.response);
+  const user = userEvent.setup();
+  const { container } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  const reviewer = await screen.findByRole("radio", { name: reviewerName });
+  await user.click(reviewer);
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Beacon could not complete that local request.",
+  );
+  expect(reviewer).toBeChecked();
+  expect(screen.getByText(held.manifestDigest.value)).toBeVisible();
+  expect(screen.getByText(/Preview failed for prospective reviewer/i)).toHaveTextContent(
+    fixture.discovery.response.reviewers[0].name,
+  );
+  expect(
+    screen.getByText(
+      "The local preview read did not finish; this is not an evidence verification failure, and no review was requested. Retry checks this same candidate and reviewer locally.",
+    ),
+  ).toBeVisible();
+  expect(
+    screen.queryByText("Beacon could not verify the local evidence for this preview."),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
+  await expectNoWcag22Violations(container);
+
+  await user.click(screen.getByRole("button", { name: "Retry review preview" }));
+  expect(await screen.findByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.selected.request],
+    ["review_preview", fixture.selected.request],
+  ]);
+  await expectNoWcag22Violations(container);
+});
+
+it("renders the real wrong-Mission sibling refusal in the alert region without leaking evidence", async () => {
+  const { request, response } = fixture.wrongMission;
+  native.mockRejectedValueOnce({
+    code: response.code,
+    message: "This candidate belongs to a different Mission.",
+  });
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={{ ...sibling, missionId: request.missionId }} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This candidate belongs to a different Mission.",
+  );
+  expect(screen.getByRole("button", { name: "Retry review preview" })).toBeVisible();
+  expect(screen.queryByText(fixture.sibling.response.evidenceDigest.value)).not.toBeInTheDocument();
+});
+
+it("drops a pending retry when switching to a sibling candidate and loads the sibling cleanly", async () => {
+  let fulfillHeldRetry!: (reply: unknown) => void;
+  const pendingRetry = new Promise((resolve) => {
+    fulfillHeldRetry = resolve;
+  });
+  const siblingDiscovery = {
+    ...fixture.sibling.response,
+    prospectiveReviewerId: null,
+  };
+  native
+    .mockRejectedValueOnce({
+      code: "local_request_failed",
+      message: "Beacon could not complete that local request.",
+    })
+    .mockReturnValueOnce(pendingRetry)
+    .mockResolvedValueOnce(siblingDiscovery)
+    .mockResolvedValueOnce(fixture.sibling.response);
+  const user = userEvent.setup();
+  const { rerender } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  await user.click(await screen.findByRole("button", { name: "Retry review preview" }));
+  expect(screen.getByRole("status")).toHaveTextContent("Checking local review evidence");
+
+  rerender(<ReviewPreview candidate={sibling} />);
+  await act(async () => fulfillHeldRetry(fixture.discovery.response));
+  expect(screen.queryByText(held.manifestDigest.value)).not.toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Preview independent review" })).toBeVisible();
+
+  rerender(<ReviewPreview candidate={held} />);
+  expect(screen.getByRole("button", { name: "Preview independent review" })).toBeVisible();
+  rerender(<ReviewPreview candidate={sibling} />);
+
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  const siblingReviewer = await screen.findByRole("radio", {
+    name: new RegExp(fixture.sibling.request.reviewerId),
+  });
+  await user.click(siblingReviewer);
+  expect(await screen.findByText(fixture.sibling.response.evidenceDigest.value)).toBeVisible();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", { ...fixture.sibling.request, reviewerId: null }],
+    ["review_preview", fixture.sibling.request],
+  ]);
+});
+
+it("drops a pending selected-reviewer retry when the operator clears the reviewer", async () => {
+  let fulfillRetry!: (reply: unknown) => void;
+  const pendingRetry = new Promise((resolve) => {
+    fulfillRetry = resolve;
+  });
+  native
+    .mockResolvedValueOnce(fixture.discovery.response)
+    .mockRejectedValueOnce({
+      code: "local_request_failed",
+      message: "Beacon could not complete that local request.",
+    })
+    .mockReturnValueOnce(pendingRetry)
+    .mockResolvedValueOnce(fixture.selected.response);
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  const reviewer = await screen.findByRole("radio", { name: reviewerName });
+  await user.click(reviewer);
+  await user.click(await screen.findByRole("button", { name: "Retry review preview" }));
+  expect(screen.getByRole("status")).toHaveTextContent("Checking local review evidence");
+
+  await user.click(screen.getByRole("radio", { name: "No reviewer selected" }));
+  await act(async () => fulfillRetry(fixture.selected.response));
+  expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  await user.click(reviewer);
+  expect(await screen.findByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.selected.request],
+    ["review_preview", fixture.selected.request],
+    ["review_preview", fixture.selected.request],
+  ]);
+});
+
+it("describes a non-active Resident gap without conflating suspended or retired with inactive", async () => {
+  const nonActiveSelected = {
+    ...fixture.selected.response,
+    reviewers: fixture.selected.response.reviewers.map((entry) => ({
+      ...entry,
+      gaps: ["resident_not_active"],
+    })),
+  };
+  native.mockResolvedValueOnce(fixture.discovery.response).mockResolvedValueOnce(nonActiveSelected);
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  await user.click(await screen.findByRole("radio", { name: reviewerName }));
+  expect(await screen.findByText("The Resident is not active.")).toBeVisible();
+});

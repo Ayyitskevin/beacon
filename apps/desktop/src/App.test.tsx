@@ -4282,6 +4282,101 @@ describe("Beacon desktop shell", () => {
     expect(screen.queryByText(reviewFixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
   });
 
+  it("recovers from a failed review preview on retry and drops a pending retry on lock", async () => {
+    const user = userEvent.setup();
+    const candidate = reviewFixture.candidates.primary;
+    const { appendixRequest: _request, appendixMode: _mode, ...identity } = candidate;
+    installC3(() => Promise.resolve(null), candidate.missionId);
+    const base = invokeMock.getMockImplementation()!;
+    let phase: Phase = "unlocked";
+    let selectedAttempts = 0;
+    let resolveLockedRetry!: (reply: unknown) => void;
+    const pendingLockedRetry = new Promise((resolve) => {
+      resolveLockedRetry = resolve;
+    });
+    const commandsAfterOpen: string[] = [];
+    let trackingPreview = false;
+    invokeMock.mockImplementation((command, args, options) => {
+      if (trackingPreview) commandsAfterOpen.push(command);
+      if (command === "session_status") return Promise.resolve(status(phase));
+      if (command === "list_mission_outcome_candidates") {
+        return Promise.resolve({ candidates: [candidate], nextAfterManifestDigest: null });
+      }
+      if (command === "read_outcome_candidate_document") {
+        return Promise.resolve({
+          ...identity,
+          candidateContentBase64: btoa("x".repeat(candidate.candidateContentBytes)),
+        });
+      }
+      if (command === "review_preview") {
+        if ((args as { reviewerId: string | null }).reviewerId === null) {
+          return Promise.resolve(reviewFixture.discovery.response);
+        }
+        selectedAttempts += 1;
+        if (selectedAttempts === 1) {
+          return Promise.reject({
+            code: "local_request_failed",
+            message: "Beacon could not complete that local request.",
+          });
+        }
+        if (selectedAttempts === 2) {
+          return Promise.resolve(reviewFixture.selected.response);
+        }
+        if (selectedAttempts === 3) {
+          return Promise.reject({
+            code: "review_evidence_unavailable",
+            message: "Beacon could not verify the local evidence for this preview.",
+          });
+        }
+        return pendingLockedRetry;
+      }
+      return base(command, args, options);
+    });
+
+    await openC3Mission(user);
+    await user.click(await screen.findByRole("button", { name: /Select candidate/ }));
+    await user.click(screen.getByRole("button", { name: "View candidate document" }));
+    trackingPreview = true;
+    await user.click(await screen.findByRole("button", { name: "Preview independent review" }));
+    const reviewer = await screen.findByRole("radio", {
+      name: new RegExp(reviewFixture.selected.request.reviewerId),
+    });
+    await user.click(reviewer);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Beacon could not complete that local request.",
+    );
+    expect(reviewer).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Retry review preview" }));
+    expect(await screen.findByText(reviewFixture.selected.response.evidenceDigest.value)).toBeVisible();
+
+    // Clear and reselect to reach a second failure + pending retry, then verify genuine lock drops it.
+    await user.click(screen.getByRole("radio", { name: "No reviewer selected" }));
+    await user.click(reviewer);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Beacon could not verify the local evidence for this preview.",
+    );
+    await user.click(screen.getByRole("button", { name: "Retry review preview" }));
+    expect(screen.getByText("Checking local review evidence…")).toBeVisible();
+
+    phase = "locked";
+    fireEvent.blur(window);
+    expect(screen.getByRole("heading", { name: "Beacon is concealed" })).toBeVisible();
+    await act(async () => resolveLockedRetry(reviewFixture.selected.response));
+    fireEvent.focus(window);
+    expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Independent review preview" })).not.toBeInTheDocument();
+    expect(screen.queryByText(reviewFixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
+    expect(commandsAfterOpen.filter((command) => command === "review_preview")).toHaveLength(5);
+    expect(
+      commandsAfterOpen.every((command) =>
+        command === "review_preview" ||
+        command === "session_status" ||
+        command === "record_operator_activity",
+      ),
+    ).toBe(true);
+  });
+
   it("shows a recorded Mission completion with every condition outcome distinct", async () => {
     const user = userEvent.setup();
     const { asked } = installC3(() => Promise.resolve(c3Completion()));
