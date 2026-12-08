@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import { APPENDIX_REQUEST_LABEL } from "./MissionOutcomePreparation";
 import { OutcomeCandidateDocument } from "./OutcomeCandidateDocument";
+import { ReviewPreview } from "./ReviewPreview";
 import {
   type OutcomeCandidatePage,
   type PreparedOutcomeCandidate,
@@ -150,7 +151,9 @@ export function MissionCandidateRecall({ missionId }: { missionId: string }): Re
             <dt>Recorded content size</dt>
             <dd>{selected.candidateContentBytes} bytes</dd>
           </dl>
-          <OutcomeCandidateDocument key={selected.manifestId} receipt={selected} />
+          <OutcomeCandidateDocument key={selected.manifestId} receipt={selected}>
+            <ReviewPreview candidate={selected} />
+          </OutcomeCandidateDocument>
         </>
       )}
     </section>

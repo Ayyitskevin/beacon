@@ -81,6 +81,7 @@ it("recalls both candidates and reads the exact choice through the existing veri
   expect(recall().getByText("11 bytes")).toBeVisible();
   await user.click(recall().getByRole("button", { name: "View candidate document" }));
   expect(await recall().findByText("Candidate B")).toBeVisible();
+  expect(recall().getByRole("button", { name: "Preview independent review" })).toBeVisible();
   await expectNoWcag22Violations(container);
   expect(native.mock.calls.filter(([command]) => command.includes("candidate"))).toEqual([
     ["list_mission_outcome_candidates", { missionId: missionA, afterManifestDigest: null }],

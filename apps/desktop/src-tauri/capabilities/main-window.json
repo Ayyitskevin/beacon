@@ -52,6 +52,7 @@
     "allow-get-mission-classification",
     "allow-prepare-outcome-candidate",
     "allow-read-outcome-candidate-document",
+    "allow-review-preview",
     "allow-list-mission-outcome-candidates",
         "allow-missions",
     "allow-mission",
