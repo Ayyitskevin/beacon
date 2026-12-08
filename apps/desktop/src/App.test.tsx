@@ -4187,6 +4187,51 @@ describe("Beacon desktop shell", () => {
     await screen.findByText(C3_OUTCOME);
   }
 
+  it("reloads candidate recall after the product locks and unlocks", async () => {
+    const user = userEvent.setup();
+    installC3(() => Promise.resolve(null));
+    const base = invokeMock.getMockImplementation()!;
+    let phase: Phase = "unlocked";
+    let resolveOld!: (reply: unknown) => void;
+    const oldReply = new Promise((resolve) => {
+      resolveOld = resolve;
+    });
+    let lists = 0;
+    invokeMock.mockImplementation((command, args, options) => {
+      if (command === "session_status") return Promise.resolve(status(phase));
+      if (command === "authenticate_password") {
+        phase = "unlocked";
+        return Promise.resolve(status(phase));
+      }
+      if (command === "list_mission_outcome_candidates") {
+        lists += 1;
+        if (lists === 1) return oldReply;
+        return Promise.resolve({ candidates: [], nextAfterManifestDigest: null });
+      }
+      return base(command, args, options);
+    });
+
+    await openC3Mission(user);
+    expect(await screen.findByText("Looking up prepared candidates…")).toBeVisible();
+    phase = "locked";
+    fireEvent.blur(window);
+    fireEvent.focus(window);
+    expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Prepared candidates" })).not.toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Password"), "a long local passphrase");
+    await user.click(screen.getByRole("button", { name: "Unlock Beacon" }));
+    expect(await screen.findByRole("heading", { name: "Briefing" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Projects" }));
+    await user.click(await screen.findByRole("button", { name: /Completion Project/i }));
+    expect(await screen.findByText("No candidates have been prepared for this Mission.")).toBeVisible();
+    await act(async () => resolveOld({ candidates: "invalid", nextAfterManifestDigest: null }));
+    expect(screen.queryByText("Beacon could not verify the prepared candidates for this Mission."))
+      .not.toBeInTheDocument();
+    expect(lists).toBe(2);
+    await expectNoWcagViolations(document.body);
+  });
+
   it("shows a recorded Mission completion with every condition outcome distinct", async () => {
     const user = userEvent.setup();
     const { asked } = installC3(() => Promise.resolve(c3Completion()));

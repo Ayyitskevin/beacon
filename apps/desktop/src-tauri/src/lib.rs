@@ -14,12 +14,13 @@ use beacond::{
     LiveDataEncryptionReport, LocalErrorCode, LocalModelActivation, LocalModelActivationReview,
     LocalModelDiscoveryReport, LocalSupervisorClient, LocalTransportError, MissionDraft,
     MissionView, OperatorSessionPolicy, OperatorSessionStatus, OutcomeCandidateDocumentDto,
-    PlatformSessionMonitorStatus, PreflightReceipt, PreparedOutcomeCandidateDto, ProjectCharter,
-    ProjectCharterDraft, ProjectDraft, ProjectPolicy, ProjectPolicyDraft, ProjectRepository,
-    ProjectSummary, ProjectView, ProviderFeature, PublicationSummary, RecentReceiptPage,
-    RepositoryDraft, ResidentAgentView, ResidentConfiguration, ReviewedIntent,
-    SampleProjectInstallResult, SampleProjectStatus, SecretString, StarterOrganizationView,
-    StarterResidentDraft, TeamDraft, TeamView, initialize_local_auth_token,
+    OutcomeCandidatePageDto, PlatformSessionMonitorStatus, PreflightReceipt,
+    PreparedOutcomeCandidateDto, ProjectCharter, ProjectCharterDraft, ProjectDraft, ProjectPolicy,
+    ProjectPolicyDraft, ProjectRepository, ProjectSummary, ProjectView, ProviderFeature,
+    PublicationSummary, RecentReceiptPage, RepositoryDraft, ResidentAgentView,
+    ResidentConfiguration, ReviewedIntent, SampleProjectInstallResult, SampleProjectStatus,
+    SecretString, StarterOrganizationView, StarterResidentDraft, TeamDraft, TeamView,
+    initialize_local_auth_token,
 };
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -1263,6 +1264,17 @@ fn prepare_outcome_candidate_value(
         .map_err(Into::into)
 }
 
+fn list_mission_outcome_candidates_value(
+    state: &DesktopState,
+    mission_id: uuid::Uuid,
+    after_manifest_digest: Option<String>,
+) -> Result<OutcomeCandidatePageDto, CommandError> {
+    state
+        .supervisor
+        .list_outcome_candidates(mission_id, after_manifest_digest)
+        .map_err(Into::into)
+}
+
 /// Read one prepared candidate's stored document.
 ///
 /// A READ. It writes nothing, prepares nothing and evaluates nothing, and the bytes it returns are the
@@ -1798,6 +1810,15 @@ fn prepare_outcome_candidate(
 }
 
 #[tauri::command]
+fn list_mission_outcome_candidates(
+    state: State<'_, DesktopState>,
+    mission_id: uuid::Uuid,
+    after_manifest_digest: Option<String>,
+) -> Result<OutcomeCandidatePageDto, CommandError> {
+    list_mission_outcome_candidates_value(&state, mission_id, after_manifest_digest)
+}
+
+#[tauri::command]
 fn read_outcome_candidate_document(
     state: State<'_, DesktopState>,
     manifest_digest: String,
@@ -2141,6 +2162,7 @@ pub fn run() {
             get_mission_classification,
             prepare_outcome_candidate,
             read_outcome_candidate_document,
+            list_mission_outcome_candidates,
             mission,
             admit_mission,
             mission_publications,
@@ -2493,6 +2515,7 @@ mod tests {
                 "allow-get-mission-classification",
                 "allow-prepare-outcome-candidate",
                 "allow-read-outcome-candidate-document",
+                "allow-list-mission-outcome-candidates",
                 "allow-missions",
                 "allow-mission",
                 "allow-admit-mission",
@@ -2506,6 +2529,28 @@ mod tests {
                 "allow-deactivate-local-model",
             ]
         );
+    }
+
+    #[test]
+    fn candidate_recall_keeps_missing_mission_and_locked_session_distinct() {
+        let state = TestState::new();
+        begin_password_setup_value(
+            &state.state,
+            SecretString::new("a long local passphrase".to_owned()),
+            SecretString::new("a long local passphrase".to_owned()),
+        )
+        .unwrap();
+        complete_operator_setup_value(&state.state, true).unwrap();
+
+        let mission_id = Uuid::new_v4();
+        let missing = super::list_mission_outcome_candidates_value(&state.state, mission_id, None)
+            .unwrap_err();
+        assert_eq!(missing.code, "mission_not_found");
+
+        state.state.supervisor.lock().unwrap();
+        let locked = super::list_mission_outcome_candidates_value(&state.state, mission_id, None)
+            .unwrap_err();
+        assert_eq!(locked.code, "not_authenticated");
     }
 
     #[test]

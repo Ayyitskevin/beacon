@@ -168,6 +168,7 @@ export function ProjectMissions({
             <article
               className={classes.mission}
               key={mission.id}
+              aria-label={`${mission.desiredOutcome}, Mission ${mission.id}`}
               aria-current={linkedMissionId === mission.id ? "true" : undefined}
             >
               <div className={classes.missionHeader}>
@@ -189,7 +190,7 @@ export function ProjectMissions({
                 </Button>
               </div>
               <p className={classes.meta}>
-                Operator admitted · Charter revision {mission.charterRevision}
+                Operator admitted · Charter revision {mission.charterRevision} · Mission {mission.id}
               </p>
               <p className={classes.body}>
                 {mission.successConditions.length}{" "}

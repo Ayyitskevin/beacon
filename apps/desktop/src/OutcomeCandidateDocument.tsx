@@ -153,7 +153,7 @@ export function OutcomeCandidateDocument({
       {!pending && text === null && failure === "" && (
         <p className={styles.body}>Candidate document is not loaded.</p>
       )}
-      {failure !== "" && <p className={styles.body}>{failure}</p>}
+      {failure !== "" && <p className={styles.body} role="alert">{failure}</p>}
       {text !== null && (
         <>
           <p className={styles.body} id={documentId}>

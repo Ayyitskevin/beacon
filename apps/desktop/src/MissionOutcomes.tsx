@@ -1,6 +1,7 @@
 import { makeStyles, shorthands, tokens } from "@fluentui/react-components";
 import { useEffect, useId, useRef, useState } from "react";
 
+import { MissionCandidateRecall } from "./MissionCandidateRecall";
 import { MissionOutcomePreparation } from "./MissionOutcomePreparation";
 import {
   type ExportedOutcome,
@@ -80,6 +81,7 @@ const CLIPBOARD_COPY_FAILED =
 export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX.Element {
   const styles = useStyles();
   const headingId = useId();
+  const [recallVersion, setRecallVersion] = useState(0);
   const [publications, setPublications] = useState<PublicationSummary[] | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const [document, setDocument] = useState<ExportedOutcome | null>(null);
@@ -302,7 +304,11 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
       {/* Preparation sits BESIDE the published history and never replaces it: a Mission can have a
           published Outcome and a candidate prepared under a different appendix request, which are
           different manifest identities. This panel runs nothing on mount. */}
-      <MissionOutcomePreparation missionId={missionId} />
+      <MissionOutcomePreparation
+        missionId={missionId}
+        onPrepared={() => setRecallVersion((version) => version + 1)}
+      />
+      <MissionCandidateRecall key={`${missionId}/${recallVersion}`} missionId={missionId} />
     </section>
   );
 }

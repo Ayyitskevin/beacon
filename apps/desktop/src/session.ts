@@ -1889,6 +1889,43 @@ function isPreparedOutcomeCandidate(value: unknown): value is PreparedOutcomeCan
   return value.mediaType === CANDIDATE_MEDIA_TYPE;
 }
 
+export type OutcomeCandidatePage = {
+  candidates: PreparedOutcomeCandidate[];
+  nextAfterManifestDigest: string | null;
+};
+
+/** Read one bounded page without selecting or preparing a candidate. */
+export function listOutcomeCandidates(
+  missionId: string,
+  afterManifestDigest: string | null,
+): Promise<OutcomeCandidatePage> {
+  return invokeAndValidate(
+    "list_mission_outcome_candidates",
+    { missionId, afterManifestDigest },
+    (value): value is OutcomeCandidatePage => {
+      if (!hasExactKeys(value, ["candidates", "nextAfterManifestDigest"])) return false;
+      const { candidates, nextAfterManifestDigest } = value;
+      if (!Array.isArray(candidates) || candidates.length > 64) return false;
+      let previous = afterManifestDigest;
+      const manifestIds = new Set<string>();
+      for (const candidate of candidates) {
+        if (!isPreparedOutcomeCandidate(candidate) || candidate.missionId !== missionId) return false;
+        const digest = candidate.manifestDigest.value;
+        if ((previous !== null && digest <= previous) || manifestIds.has(candidate.manifestId)) {
+          return false;
+        }
+        manifestIds.add(candidate.manifestId);
+        previous = digest;
+      }
+      return (
+        nextAfterManifestDigest === null ||
+        (candidates.length === 64 && nextAfterManifestDigest === previous)
+      );
+    },
+    "prepared candidate page",
+  );
+}
+
 /** Prepare one Outcome candidate from a Mission's recorded completion and evidence.
  *
  *  The Operator's two values go out unchanged and nothing else does: the owner derives the manifest,
