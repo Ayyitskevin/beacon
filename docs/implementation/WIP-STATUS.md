@@ -10,8 +10,8 @@ revisions on which those checks originally ran.
 The last official combined run completed 46 of 65 methods successfully, errored
 on method 47, and stopped with 18 methods unattempted. Three protected methods
 subsequently passed in isolated fixtures. The remaining acceptance work includes
-a full run on the integrated revision and interruption recovery on that same
-revision. The [proposed qualification boundary](../adr/0047-pr172-qualification-boundary.md)
+both supervised qualification stages and interruption recovery on the same
+revision. The PR verification summary records run-specific results. The [proposed qualification boundary](../adr/0047-pr172-qualification-boundary.md)
 documents what those results must establish. The pilot remains fixture-only.
 
 ## November 26 local candidate

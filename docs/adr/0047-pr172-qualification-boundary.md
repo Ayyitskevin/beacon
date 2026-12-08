@@ -17,12 +17,22 @@ authority requires its own approval.
 
 ## Proposed decision
 
-Use the original qualification roster, method bodies and assertions. Keep the
-guard and its canaries ahead of owner imports. SQ4 runs its 65 selectors in the
-original order in one guarded suite interpreter with the original resource bounds.
-After a failed method, stop and record both its outcome and the unattempted suffix.
-Bind the run to its own successful SQ0 and to the exact source, data and runtime
-identities used for that candidate.
+Use one trusted supervisor to run the original selectors in their declared order.
+SQ3 selects 28 methods and SQ4 selects 65. The supervisor dispatches contiguous
+ordinary methods to guarded suite processes. At each protected selector it
+dispatches a guarded case process assigned to that one method. The case runs the
+original assertions against observations from the supervisor's enrolled reader.
+Only the filesystem case may consume the slot's single D21 hard-link allowance.
+Install the guard and run its canaries before importing owners in each suite or
+case process.
+
+A slot has one schedule, elapsed-time limit and final result. A failed method or
+unsettled worker stops further dispatch. Record what ran, its physical exit and
+the unattempted suffix. A passing slot requires success from every selected
+method and all its required workers. Bind the result to fresh successful SQ0
+setup, the exact candidate, fixed inputs, execution environment and fixture
+identities. Preserve earlier single-interpreter receipts under their original
+qualification definition.
 
 For each protected operation the trusted supervisor owns the case, disposable
 fixture, expected phase and one-use enrollment. Verify the parent directory that
@@ -50,4 +60,5 @@ the qualification host. Publish the reviewed source and a verification summary
 identifying the exact candidate, method counts and recovery outcome. Before merge,
 an independent reviewer must verify the final commit and Kevin, Beacon's Product
 Steward, must explicitly sign off on that revision under
-[Beacon governance](../../GOVERNANCE.md). This proposal is awaiting that decision.
+[Beacon governance](../../GOVERNANCE.md). The Product Steward approved this supervisor-worker design for qualification.
+Merge sign-off applies separately to the verified revision.
