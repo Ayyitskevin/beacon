@@ -116,8 +116,10 @@ def run_slot(profile, *, on_read_started=None, on_event=None, profile_raw=None):
         "attempted_selectors": [],
         "returned_selectors": [],
         "unattempted_selectors": list(planned),
+        "unknown_selectors": [],
         "batches": [],
         "link_count": 0,
+        "link_count_known": True,
     }
     try:
         for ordinal, (mode, names) in enumerate(schedule):
@@ -126,6 +128,11 @@ def run_slot(profile, *, on_read_started=None, on_event=None, profile_raw=None):
             record["batches"].append(batch)
             if on_event is not None:
                 on_event({"index": ordinal, "mode": mode, "selectors": tuple(names)})
+            # Dispatch does not establish that unittest reached or returned from a method.
+            # Only a validated worker terminal resolves this provisional coverage.
+            record["unknown_selectors"] = names
+            if mode == "--original-d-fs01":
+                record["link_count_known"] = False
             if mode == "ordinary":
                 worker = _ordinary(
                     {**profile, "hardlink_allowance": None}, ordinal, names, deadline
@@ -170,6 +177,9 @@ def run_slot(profile, *, on_read_started=None, on_event=None, profile_raw=None):
                 attempted == names[: len(attempted)] and returned == attempted[: len(returned)],
                 "supervisor_coverage",
             )
+            runtime.need(type(count) is int and count >= 0, "supervisor_link_receipt")
+            record["unknown_selectors"] = []
+            record["link_count_known"] = True
             record["attempted_selectors"].extend(attempted)
             record["returned_selectors"].extend(returned)
             record["link_count"] += count
@@ -191,7 +201,8 @@ def run_slot(profile, *, on_read_started=None, on_event=None, profile_raw=None):
         TypeError,
     ) as error:
         record["error"] = {"type": type(error).__name__, "detail": str(error)[:1024]}
-    record["unattempted_selectors"] = planned[len(record["attempted_selectors"]) :]
+    covered = len(record["attempted_selectors"]) + len(record["unknown_selectors"])
+    record["unattempted_selectors"] = planned[covered:]
     return record
 
 
