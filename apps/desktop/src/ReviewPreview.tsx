@@ -11,6 +11,13 @@ import {
 
 const useStyles = makeStyles({
   digest: { fontFamily: tokens.fontFamilyMonospace, overflowWrap: "anywhere" },
+  reviewerOptions: { minWidth: 0 },
+  reviewerChoice: {
+    display: "flex",
+    alignItems: "baseline",
+    columnGap: tokens.spacingHorizontalS,
+    overflowWrap: "anywhere",
+  },
 });
 
 const REFUSALS: Record<string, string> = {
@@ -135,7 +142,7 @@ function SelectedPreview({
 
 function ReviewPreviewPicker({ candidate }: { candidate: PreparedOutcomeCandidate }) {
   const styles = useStyles();
-  const selectId = useId();
+  const reviewerGroup = useId();
   const result = usePreview(candidate, null);
   const [reviewerId, setReviewerId] = useState("");
   if (result.read.status !== "verified") return <ReadStatus {...result} />;
@@ -162,15 +169,24 @@ function ReviewPreviewPicker({ candidate }: { candidate: PreparedOutcomeCandidat
         <p>This Mission has no recorded non-author reviewers.</p>
       ) : (
         <>
-          <label htmlFor={selectId}>Prospective reviewer</label>{" "}
-          <select id={selectId} value={reviewerId} onChange={(event) => setReviewerId(event.target.value)}>
-            <option value="">Choose a Resident</option>
+          <fieldset className={styles.reviewerOptions}>
+            <legend>Prospective reviewer</legend>
+            <label className={styles.reviewerChoice}>
+              <input type="radio" name={reviewerGroup} checked={reviewerId === ""} onChange={() => setReviewerId("")} />
+              <span>No reviewer selected</span>
+            </label>
             {preview.reviewers.map((reviewer) => (
-              <option key={reviewer.residentId} value={reviewer.residentId}>
-                {reviewer.name} · {reviewer.residentId}
-              </option>
+              <label key={reviewer.residentId} className={styles.reviewerChoice}>
+                <input
+                  type="radio"
+                  name={reviewerGroup}
+                  checked={reviewerId === reviewer.residentId}
+                  onChange={() => setReviewerId(reviewer.residentId)}
+                />
+                <span>{reviewer.name} · {reviewer.residentId}</span>
+              </label>
             ))}
-          </select>
+          </fieldset>
           {reviewerId !== "" && (
             <SelectedPreview key={reviewerId} candidate={candidate} reviewerId={reviewerId} />
           )}

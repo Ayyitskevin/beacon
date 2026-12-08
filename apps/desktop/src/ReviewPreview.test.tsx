@@ -13,6 +13,7 @@ const native = vi.mocked(invoke);
 const held = fixture.candidates.primary as PreparedOutcomeCandidate;
 const sibling = fixture.candidates.sibling as PreparedOutcomeCandidate;
 const reviewerId = fixture.selected.request.reviewerId;
+const reviewerName = new RegExp(reviewerId);
 
 beforeEach(() => {
   native.mockReset();
@@ -23,11 +24,13 @@ it("renders the selected Rust store-backed preview and only issues reads", async
   const user = userEvent.setup();
   const { container } = render(<ReviewPreview candidate={held} />);
   await user.click(screen.getByRole("button", { name: "Preview independent review" }));
-  const picker = await screen.findByRole("combobox", { name: "Prospective reviewer" });
-  expect(picker).toHaveValue("");
+  const reviewer = await screen.findByRole("radio", { name: reviewerName });
+  expect(screen.getByRole("radio", { name: "No reviewer selected" })).toBeChecked();
+  expect(reviewer).not.toBeChecked();
   expect(screen.getByText(held.manifestDigest.value)).toBeVisible();
   expect(screen.getByText(held.candidateContentDigest.value)).toBeVisible();
-  await user.selectOptions(picker, reviewerId);
+  await user.click(screen.getByText(reviewerName));
+  expect(reviewer).toBeChecked();
   expect(await screen.findByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
   expect(screen.getByText("Request and disclosure authority")).toBeVisible();
   expect(screen.getByText("Current eligibility has not been measured.")).toBeVisible();
@@ -40,6 +43,32 @@ it("renders the selected Rust store-backed preview and only issues reads", async
     ["review_preview", fixture.selected.request],
   ]);
   await expectNoWcag22Violations(container);
+});
+
+it("selects and clears the reviewer using only the keyboard", async () => {
+  native.mockResolvedValueOnce(fixture.discovery.response).mockResolvedValueOnce(fixture.selected.response);
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.tab();
+  expect(screen.getByRole("button", { name: "Preview independent review" })).toHaveFocus();
+  await user.keyboard("{Enter}");
+
+  const noReviewer = await screen.findByRole("radio", { name: "No reviewer selected" });
+  const reviewer = screen.getByRole("radio", { name: reviewerName });
+  await user.tab();
+  expect(noReviewer).toHaveFocus();
+  await user.keyboard("{ArrowDown}");
+  expect(reviewer).toHaveFocus();
+  expect(reviewer).toBeChecked();
+  expect(await screen.findByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
+
+  await user.keyboard("{ArrowUp}");
+  expect(noReviewer).toBeChecked();
+  expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.selected.request],
+  ]);
 });
 
 it("surfaces the actual wrong-Mission socket refusal through the desktop error code", async () => {
@@ -82,13 +111,13 @@ it("drops a pending reviewer selection and re-reads it when selected again", asy
   const user = userEvent.setup();
   render(<ReviewPreview candidate={held} />);
   await user.click(screen.getByRole("button", { name: "Preview independent review" }));
-  const picker = await screen.findByRole("combobox", { name: "Prospective reviewer" });
-  await user.selectOptions(picker, reviewerId);
+  const reviewer = await screen.findByRole("radio", { name: reviewerName });
+  await user.click(reviewer);
   expect(screen.getByRole("status")).toHaveTextContent("Checking local review evidence");
-  await user.selectOptions(picker, "");
+  await user.click(screen.getByRole("radio", { name: "No reviewer selected" }));
   await act(async () => fulfill(fixture.selected.response));
   expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
-  await user.selectOptions(picker, reviewerId);
+  await user.click(reviewer);
   expect(await screen.findByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
   expect(native.mock.calls.slice(1)).toEqual([
     ["review_preview", fixture.selected.request],
@@ -102,7 +131,7 @@ it("displays a locked-session refusal without exposing stale evidence", async ()
   const user = userEvent.setup();
   render(<ReviewPreview candidate={held} />);
   await user.click(screen.getByRole("button", { name: "Preview independent review" }));
-  await user.selectOptions(await screen.findByRole("combobox", { name: "Prospective reviewer" }), reviewerId);
+  await user.click(await screen.findByRole("radio", { name: reviewerName }));
   expect(await screen.findByRole("alert")).toHaveTextContent(/unlock Beacon/i);
   expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
 });

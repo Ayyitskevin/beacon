@@ -4233,7 +4233,7 @@ describe("Beacon desktop shell", () => {
     await expectNoWcagViolations(document.body);
   });
 
-  it("discards a pending review preview when the Workspace locks", async () => {
+  it("keeps pointer selection in the Mission and conceals a pending preview on window blur", async () => {
     const user = userEvent.setup();
     const candidate = reviewFixture.candidates.primary;
     const { appendixRequest: _request, appendixMode: _mode, ...identity } = candidate;
@@ -4251,7 +4251,11 @@ describe("Beacon desktop shell", () => {
         // This shell test stubs document content; the review DTO is the Rust store-backed fixture.
         return Promise.resolve({ ...identity, candidateContentBase64: btoa("x".repeat(candidate.candidateContentBytes)) });
       }
-      if (command === "review_preview") return pending;
+      if (command === "review_preview") {
+        return (args as { reviewerId: string | null }).reviewerId === null
+          ? Promise.resolve(reviewFixture.discovery.response)
+          : pending;
+      }
       return base(command, args, options);
     });
 
@@ -4259,16 +4263,23 @@ describe("Beacon desktop shell", () => {
     await user.click(await screen.findByRole("button", { name: /Select candidate/ }));
     await user.click(screen.getByRole("button", { name: "View candidate document" }));
     await user.click(await screen.findByRole("button", { name: "Preview independent review" }));
-    expect(await screen.findByText("Checking local review evidence…")).toBeVisible();
-    expect(invokeMock).toHaveBeenCalledWith("review_preview", reviewFixture.discovery.request);
+    const reviewer = await screen.findByRole("radio", { name: new RegExp(reviewFixture.selected.request.reviewerId) });
+    await user.click(reviewer);
+    expect(reviewer).toBeChecked();
+    expect(screen.getByText(C3_OUTCOME)).toBeVisible();
+    expect(screen.getByText("Checking local review evidence…")).toBeVisible();
+    expect(invokeMock).toHaveBeenCalledWith("review_preview", reviewFixture.selected.request);
+
+    fireEvent.blur(window);
+    expect(screen.getByRole("heading", { name: "Beacon is concealed" })).toBeVisible();
+    await act(async () => resolvePreview(reviewFixture.selected.response));
+    expect(screen.queryByText(reviewFixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
 
     phase = "locked";
-    fireEvent.blur(window);
     fireEvent.focus(window);
     expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeVisible();
-    await act(async () => resolvePreview(reviewFixture.discovery.response));
     expect(screen.queryByRole("region", { name: "Independent review preview" })).not.toBeInTheDocument();
-    expect(screen.queryByText(reviewFixture.discovery.response.evidenceDigest.value)).not.toBeInTheDocument();
+    expect(screen.queryByText(reviewFixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
   });
 
   it("shows a recorded Mission completion with every condition outcome distinct", async () => {
