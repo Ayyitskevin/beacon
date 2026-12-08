@@ -16,6 +16,7 @@ use uuid::Uuid;
 mod artifact;
 mod candidate;
 mod candidate_evaluation;
+mod candidate_evaluation_adapter;
 mod candidate_evaluation_collector;
 mod candidate_evaluation_packet;
 mod candidate_evaluation_result;
@@ -116,6 +117,10 @@ pub use artifact::{
 pub use candidate::{
     Candidate, CandidateDigest, CandidateEntry, CandidateError, CandidateImages, CandidateService,
     CandidateV1, InconsistentCandidate, MalformedCandidate, enumerate_candidates,
+};
+pub use candidate_evaluation_adapter::reply::{
+    ContentRefusal, Extraction, NoteEvidence, NoteRefusal, ProviderCompletionNote,
+    extract_judgment, raw_digest,
 };
 pub use candidate_evaluation_collector::{Citation, collect_entry_within, collect_within};
 pub use candidate_evaluation_packet::{
