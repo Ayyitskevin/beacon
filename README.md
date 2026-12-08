@@ -48,6 +48,12 @@ To reopen a prepared Outcome candidate after restarting Beacon, unlock your Work
 and find the Mission. Under **Prepared candidates**, select the preparation you want and choose
 **View candidate document**. Opening the stored document is read-only.
 
+From that document, choose **Preview independent review**, then select a prospective reviewer.
+The preview identifies the selected candidate, the local records Beacon checked, and any gaps
+in the reviewer’s recorded configuration. The evidence fingerprint lets you compare two previews.
+Request authority and live reviewer eligibility are still unconfirmed. The preview stays in the
+Workspace and makes no model call.
+
 Some earlier checkpoint descriptions predate later implementation; read each record's scope
 and evidence before treating it as a current capability claim.
 
