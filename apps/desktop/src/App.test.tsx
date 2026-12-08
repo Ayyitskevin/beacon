@@ -4372,6 +4372,7 @@ describe("Beacon desktop shell", () => {
       commandsAfterOpen.every((command) =>
         command === "review_preview" ||
         command === "session_status" ||
+        command === "platform_session_monitor_status" ||
         command === "record_operator_activity",
       ),
     ).toBe(true);

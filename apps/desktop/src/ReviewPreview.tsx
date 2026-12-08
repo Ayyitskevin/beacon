@@ -119,7 +119,7 @@ function ReadStatus({
   if (read.status === "loading") return <p role="status">Checking local review evidence…</p>;
   if (read.status === "verified") return null;
   const guidance = read.incompleteLocalRead
-    ? `The local preview read did not finish; this is not an evidence verification failure, and no review was requested. Retry checks ${targetScope} locally.`
+    ? `The local preview read did not complete, so the verification outcome is unknown. No review was requested. Retry checks ${targetScope} locally.`
     : `No review was requested. Retry checks ${targetScope} locally.`;
   return (
     <>

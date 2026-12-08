@@ -151,7 +151,7 @@ it("explains a failed discovery read and retries the same candidate without losi
   expect(screen.getByText(held.manifestDigest.value)).toBeVisible();
   expect(
     screen.getByText(
-      "The local preview read did not finish; this is not an evidence verification failure, and no review was requested. Retry checks this same candidate locally.",
+      "The local preview read did not complete, so the verification outcome is unknown. No review was requested. Retry checks this same candidate locally.",
     ),
   ).toBeVisible();
   expect(
@@ -197,7 +197,7 @@ it("keeps the selected reviewer checked on failure and retries that exact candid
   expect(
     screen.getByText("No review was requested. Retry checks this same candidate and reviewer locally."),
   ).toBeVisible();
-  expect(screen.queryByText(/local preview read did not finish/i)).not.toBeInTheDocument();
+  expect(screen.queryByText(/local preview read did not complete/i)).not.toBeInTheDocument();
   expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
   await expectNoWcag22Violations(container);
 
@@ -238,7 +238,7 @@ it("distinguishes an incomplete local selected-reviewer read from evidence failu
   );
   expect(
     screen.getByText(
-      "The local preview read did not finish; this is not an evidence verification failure, and no review was requested. Retry checks this same candidate and reviewer locally.",
+      "The local preview read did not complete, so the verification outcome is unknown. No review was requested. Retry checks this same candidate and reviewer locally.",
     ),
   ).toBeVisible();
   expect(
