@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use crate::outcome_store::{CandidateRecallRefusal, OutcomeCandidateSummary};
 use crate::{
     AccessOrigin, BeaconCapability, BeaconCapabilityDescriptor, CheckPreflightError,
     CheckPreflightService, DiskEncryptionService, ExportedOutcome, LiveDataEncryptionReport,
@@ -1104,11 +1105,11 @@ pub struct DigestEnvelopeDto {
     pub value: String,
 }
 
-/// What ONE preparation produced, read back through the owner's own verified readers.
+/// Verified metadata for one prepared candidate, whether returned on preparation or recalled.
 ///
 /// Nine fields and nothing else: no bytes, no status, no evaluation or publication flag, no authority
-/// and no generated support. The result arm itself means "prepared"; preparing does not evaluate or
-/// publish, and this receipt says nothing about whether anything later did.
+/// and no generated support. These fields say nothing about whether anything later evaluated or
+/// published the candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreparedOutcomeCandidateDto {
@@ -1121,6 +1122,38 @@ pub struct PreparedOutcomeCandidateDto {
     pub candidate_content_digest: DigestEnvelopeDto,
     pub candidate_content_bytes: u64,
     pub media_type: String,
+}
+
+impl From<OutcomeCandidateSummary> for PreparedOutcomeCandidateDto {
+    fn from(summary: OutcomeCandidateSummary) -> Self {
+        let envelope = |algorithm, canonicalizer, value| DigestEnvelopeDto {
+            algorithm,
+            canonicalizer,
+            value,
+        };
+        let manifest = summary.manifest_digest;
+        let record = summary.candidate_artifact_digest;
+        let content = summary.candidate_content_digest;
+        Self {
+            mission_id: summary.mission_id,
+            appendix_request: AppendixRequestDto::from_owner(summary.appendix_request),
+            appendix_mode: AppendixModeDto::from_owner(summary.appendix_mode),
+            manifest_id: summary.manifest_id,
+            manifest_digest: envelope(manifest.algorithm, manifest.canonicalizer, manifest.value),
+            candidate_artifact_digest: envelope(
+                record.algorithm,
+                record.canonicalizer,
+                record.value,
+            ),
+            candidate_content_digest: envelope(
+                content.algorithm,
+                content.canonicalizer,
+                content.value,
+            ),
+            candidate_content_bytes: summary.candidate_content_bytes,
+            media_type: summary.media_type,
+        }
+    }
 }
 
 /// Why a preparation failed AFTER `prepare_for_mission` returned.
@@ -1405,10 +1438,13 @@ enum LocalCommand {
         appendix_request: AppendixRequestDto,
     },
     /// Read one prepared candidate's stored document. READ-ONLY: it writes nothing, prepares nothing
-    /// and evaluates nothing. Keyed by the manifest digest the caller already holds -- there is no
-    /// Mission-to-candidate reader to key it by.
+    /// and evaluates nothing. Keyed by the manifest digest the caller already holds.
     ReadOutcomeCandidateDocument {
         manifest_digest: String,
+    },
+    /// Verified metadata only, for one Mission in the authenticated Workspace.
+    ListOutcomeCandidates {
+        mission_id: uuid::Uuid,
     },
     AdmitMission {
         draft: MissionDraft,
@@ -1541,6 +1577,9 @@ enum LocalResult {
     },
     OutcomeCandidateDocument {
         document: OutcomeCandidateDocumentDto,
+    },
+    OutcomeCandidates {
+        candidates: Vec<PreparedOutcomeCandidateDto>,
     },
     Mission {
         mission: MissionView,
@@ -1972,39 +2011,7 @@ impl LocalSupervisorServer {
             ));
         }
 
-        let envelope = |algorithm: &str, canonicalizer: &str, value: &str| DigestEnvelopeDto {
-            algorithm: algorithm.to_owned(),
-            canonicalizer: canonicalizer.to_owned(),
-            value: value.to_owned(),
-        };
-        let payload = record.payload();
-        Ok(PreparedOutcomeCandidateDto {
-            mission_id: manifest.mission_id,
-            // From the VERIFIED manifest, not the request: the receipt reports what was stored.
-            appendix_request: AppendixRequestDto::from_owner(manifest.appendix_request),
-            appendix_mode: AppendixModeDto::from_owner(manifest.appendix_mode()),
-            manifest_id: stored.manifest_id(),
-            manifest_digest: envelope(
-                &stored.digest().algorithm,
-                &stored.digest().canonicalizer,
-                &stored.digest().value,
-            ),
-            // The Artifact RECORD's identity, under the record canonicalizer.
-            candidate_artifact_digest: envelope(
-                &record.digest().algorithm,
-                &record.digest().canonicalizer,
-                &record.digest().value,
-            ),
-            // And the CONTENT's digest, under the raw canonicalizer. Two different envelopes over two
-            // different things; confusing them would make a caller verify the wrong bytes.
-            candidate_content_digest: envelope(
-                &payload.content_digest.algorithm,
-                &payload.content_digest.canonicalizer,
-                &payload.content_digest.value,
-            ),
-            candidate_content_bytes: payload.content_bytes,
-            media_type: payload.media_type.clone(),
-        })
+        Ok(OutcomeCandidateSummary::from_verified(&stored, &record).into())
     }
 
     fn dispatch(&self, command: LocalCommand) -> Result<ResponseEnvelope, LocalTransportError> {
@@ -2290,6 +2297,16 @@ impl LocalSupervisorServer {
             LocalCommand::ReadOutcomeCandidateDocument { manifest_digest } => {
                 LocalResult::OutcomeCandidateDocument {
                     document: self.read_outcome_candidate_document(&manifest_digest)?,
+                }
+            }
+            LocalCommand::ListOutcomeCandidates { mission_id } => {
+                let summaries = self
+                    .outcomes
+                    .list_candidates_for_mission(mission_id)
+                    .map_err(candidate_recall_transport_error)?
+                    .ok_or(LocalTransportError::Mission(MissionError::MissionNotFound))?;
+                LocalResult::OutcomeCandidates {
+                    candidates: summaries.into_iter().map(Into::into).collect(),
                 }
             }
             LocalCommand::AdmitMission { draft } => LocalResult::Mission {
@@ -2794,6 +2811,17 @@ impl LocalSupervisorClient {
 
     /// Read one prepared candidate's stored document. A READ: it writes nothing and evaluates
     /// nothing, and the bytes it returns are the exact stored content, base64-encoded.
+    /// Recall verified existing candidate metadata from a Mission without preparing anything.
+    pub fn list_outcome_candidates(
+        &self,
+        mission_id: uuid::Uuid,
+    ) -> Result<Vec<PreparedOutcomeCandidateDto>, LocalTransportError> {
+        match self.send(LocalCommand::ListOutcomeCandidates { mission_id })? {
+            LocalResult::OutcomeCandidates { candidates } => Ok(candidates),
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
     pub fn read_outcome_candidate_document(
         &self,
         manifest_digest: &str,
@@ -2943,9 +2971,10 @@ fn response_max(command: &LocalCommand) -> u64 {
         // neither needs a larger frame and neither widens one.
         LocalCommand::ClassifyMissionImpact { .. }
         | LocalCommand::GetMissionClassification { .. }
-        // C6's receipt is fixed-size metadata -- nine fields, two digest envelopes, no bytes -- so it
-        // stays in the old domain. A 1 MiB candidate's CONTENT deliberately does not cross here.
+        // Fixed-size metadata (including three digest envelopes), no document bytes. Recall bounds
+        // the list in the owner so it, too, stays within the ordinary frame.
         | LocalCommand::PrepareOutcomeCandidate { .. }
+        | LocalCommand::ListOutcomeCandidates { .. }
         | LocalCommand::Status
         | LocalCommand::SessionPolicy
         | LocalCommand::SetSessionTimeout { .. }
@@ -3811,6 +3840,24 @@ fn wire_error_from_post_preparation(_fault: PostPreparationFault) -> WireError {
 ///
 /// Account refusals keep their own codes at EITHER stage. This is a read: nothing was written, so
 /// there is no post-write uncertainty to collapse them into.
+fn candidate_recall_transport_error(error: CandidateRecallRefusal) -> LocalTransportError {
+    match error {
+        CandidateRecallRefusal::Account(error) => LocalTransportError::Account(error),
+        CandidateRecallRefusal::Mission(error) => LocalTransportError::Mission(error),
+        // Once scoped enumeration selected a row, absence in the owning reader is a proof
+        // failure (unavailable), not a standalone manifest lookup that can answer not found.
+        CandidateRecallRefusal::Evidence(error) => {
+            LocalTransportError::OutcomeCandidateDocument(CandidateDocumentFault::Candidate(error))
+        }
+        CandidateRecallRefusal::ReadLimit | CandidateRecallRefusal::ScopeMismatch => {
+            LocalTransportError::Remote {
+                code: LocalErrorCode::OutcomeCandidateUnavailable,
+                retry_after_ms: None,
+            }
+        }
+    }
+}
+
 fn wire_error_from_candidate_document(fault: CandidateDocumentFault) -> WireError {
     let code = match fault {
         CandidateDocumentFault::Manifest(crate::PrepareRefusal::Account(error))
@@ -9362,6 +9409,25 @@ mod tests {
         });
         let decoded: PreparedOutcomeCandidateDto =
             serde_json::from_value(receipt.clone()).expect("the nine-field receipt decodes");
+        let command = LocalCommand::ListOutcomeCandidates {
+            mission_id: decoded.mission_id,
+        };
+        let full_recall_frame = serde_json::to_vec(&ResponseEnvelope {
+            protocol: PROTOCOL_VERSION,
+            result: Some(LocalResult::OutcomeCandidates {
+                // Each value uses the maximum length for the closed metadata fields, including
+                // the owner's content-count ceiling and longest rendered appendix mode.
+                candidates: vec![
+                    decoded.clone();
+                    crate::outcome_store::MAX_MISSION_CANDIDATE_SUMMARIES as usize
+                ],
+            }),
+            error: None,
+        })
+        .unwrap();
+        assert!(!accepts_completion_sized_request(&command));
+        assert_eq!(response_max(&command), MAX_MESSAGE_BYTES);
+        assert!(full_recall_frame.len() as u64 <= response_max(&command));
         assert_eq!(
             serde_json::to_value(&decoded).expect("it re-serializes"),
             receipt,

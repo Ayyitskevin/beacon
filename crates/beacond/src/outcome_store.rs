@@ -48,9 +48,12 @@ use uuid::Uuid;
 
 use crate::artifact::{
     ArtifactContext, ArtifactDigest, ArtifactError, ArtifactKind, VerifiedArtifactRecord,
-    record_artifact_within,
+    artifact_within_context_read_limits, record_artifact_within,
 };
 use crate::evaluation::EvaluationDigest;
+use crate::mission::{
+    MissionError, mission_within_context_read_limits, verified_mission_admission,
+};
 use crate::mission_completion::{COMPLETION_CANONICALIZER, MissionCompletionV1, SupportRef};
 use crate::mission_completion_store::{CompletionReadRefusal, verified_completion_within};
 use crate::mission_impact::{
@@ -59,8 +62,8 @@ use crate::mission_impact::{
 };
 use crate::operator_account::{OperatorAccountError, OperatorAccountService};
 use crate::outcome::{
-    AppendixRequest, MalformedOutcome, OutcomeManifestV1, OutcomeRefusal, OutcomeState,
-    SourceDigest, SourceKind, VerifiedSources, render,
+    AppendixMode, AppendixRequest, MalformedOutcome, OutcomeManifestV1, OutcomeRefusal,
+    OutcomeState, SourceDigest, SourceKind, VerifiedSources, render,
 };
 use crate::outcome_assembler::{AssemblyRefusal, SourcesRefusal, assemble, verified_sources_for};
 use crate::outcome_collector::{CollectionRequest, Collector, CollectorRefusal};
@@ -87,6 +90,10 @@ const COMPLETION_SCHEMA_VERSION: u32 = 1;
 /// `outcome`'s own `MAX_VERIFIED_SOURCE_BYTES` -- the one existing bound of this scale -- and the
 /// migration's CHECK repeats it so the two cannot drift apart in silence.
 pub const MAX_STORED_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A successful recall is complete, never a truncated list. This is a per-read engineering
+/// ceiling, not a store limit. The fixed-size summaries fit the ordinary local protocol frame.
+pub(crate) const MAX_MISSION_CANDIDATE_SUMMARIES: i64 = 64;
 
 /// The manifest's R15 reference identity, DERIVED from its content identity.
 ///
@@ -498,6 +505,60 @@ pub struct OutcomeCandidate {
     pub manifest_id: Uuid,
     pub manifest_digest: String,
     pub candidate_artifact_digest: String,
+}
+
+/// A verified metadata projection. Neither the manifest nor document bytes survive in the list.
+pub(crate) struct OutcomeCandidateSummary {
+    pub(crate) mission_id: Uuid,
+    pub(crate) appendix_request: AppendixRequest,
+    pub(crate) appendix_mode: AppendixMode,
+    pub(crate) manifest_id: Uuid,
+    pub(crate) manifest_digest: SourceDigest,
+    pub(crate) candidate_artifact_digest: ArtifactDigest,
+    pub(crate) candidate_content_digest: ArtifactDigest,
+    pub(crate) candidate_content_bytes: u64,
+    pub(crate) media_type: String,
+}
+
+impl OutcomeCandidateSummary {
+    pub(crate) fn from_verified(
+        stored: &StoredOutcomeManifest,
+        record: &VerifiedArtifactRecord,
+    ) -> Self {
+        let manifest = stored.manifest();
+        let payload = record.payload();
+        Self {
+            mission_id: manifest.mission_id,
+            appendix_request: manifest.appendix_request,
+            appendix_mode: manifest.appendix_mode(),
+            manifest_id: stored.manifest_id(),
+            manifest_digest: stored.digest().clone(),
+            candidate_artifact_digest: record.digest().clone(),
+            candidate_content_digest: payload.content_digest.clone(),
+            candidate_content_bytes: payload.content_bytes,
+            media_type: payload.media_type.clone(),
+        }
+    }
+}
+
+pub(crate) enum CandidateRecallRefusal {
+    Account(OperatorAccountError),
+    Mission(MissionError),
+    Evidence(PrepareRefusal),
+    ReadLimit,
+    ScopeMismatch,
+}
+
+impl From<OperatorAccountError> for CandidateRecallRefusal {
+    fn from(error: OperatorAccountError) -> Self {
+        Self::Account(error)
+    }
+}
+
+impl From<rusqlite::Error> for CandidateRecallRefusal {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Evidence(error.into())
+    }
 }
 
 struct StoredRow {
@@ -1096,6 +1157,84 @@ impl OutcomeService {
                 mission_id,
                 publication_version,
             )
+        })
+    }
+
+    /// Recall every matching candidate in one authenticated read snapshot. No selected key or
+    /// database projection is evidence on its own. Missing and foreign Missions are both `None`;
+    /// only a verified Mission with no matching rows gets an empty list.
+    pub(crate) fn list_candidates_for_mission(
+        &self,
+        mission_id: Uuid,
+    ) -> Result<Option<Vec<OutcomeCandidateSummary>>, CandidateRecallRefusal> {
+        self.accounts.with_authenticated_store(|connection, _now| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let workspace_id = self.workspace_id;
+            if !mission_within_context_read_limits(&tx, workspace_id, mission_id)
+                .map_err(CandidateRecallRefusal::Mission)?
+            {
+                return Err(CandidateRecallRefusal::ReadLimit);
+            }
+            if verified_mission_admission(&tx, workspace_id, mission_id)
+                .map_err(CandidateRecallRefusal::Mission)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+
+            // Use the existing Workspace/Mission index to enumerate at most cap+1 keys.
+            // Sort only that bounded set. An invalid key is a refusal, not a filtered-out row.
+            let mut statement = tx.prepare(
+                "SELECT CASE WHEN length(CAST(manifest_digest AS BLOB)) = 64
+                             THEN manifest_digest END
+                 FROM outcome_manifests WHERE workspace_id = ?1 AND mission_id = ?2
+                 LIMIT ?3",
+            )?;
+            let mut keys = statement
+                .query_map(
+                    params![
+                        workspace_id.to_string(),
+                        mission_id.to_string(),
+                        MAX_MISSION_CANDIDATE_SUMMARIES + 1
+                    ],
+                    |row| row.get::<_, Option<String>>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            if keys.len() as i64 > MAX_MISSION_CANDIDATE_SUMMARIES {
+                return Err(CandidateRecallRefusal::ReadLimit);
+            }
+            keys.sort_unstable();
+
+            let mut summaries = Vec::with_capacity(keys.len());
+            for key in keys {
+                let key = key.ok_or(CandidateRecallRefusal::ScopeMismatch)?;
+                let CandidateContextReadPreflight::Keys {
+                    candidate_digest,
+                    mission_id: projected_mission,
+                } = candidate_context_read_preflight(&tx, workspace_id, &key)
+                    .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?
+                else {
+                    return Err(CandidateRecallRefusal::ReadLimit);
+                };
+                if projected_mission != mission_id {
+                    return Err(CandidateRecallRefusal::ScopeMismatch);
+                }
+                if !artifact_within_context_read_limits(&tx, workspace_id, &candidate_digest)
+                    .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?
+                {
+                    return Err(CandidateRecallRefusal::ReadLimit);
+                }
+                let (stored, record) =
+                    verified_candidate_context_within(&tx, workspace_id, &key)
+                        .map_err(|error| CandidateRecallRefusal::Evidence(error.into()))?;
+                if stored.manifest().mission_id != mission_id {
+                    return Err(CandidateRecallRefusal::ScopeMismatch);
+                }
+                summaries.push(OutcomeCandidateSummary::from_verified(&stored, &record));
+            }
+            tx.commit()?;
+            Ok(Some(summaries))
         })
     }
 
