@@ -15,8 +15,9 @@ const invokeMock = vi.mocked(invoke);
 // `OutcomeService::candidate`. Every invoke below is still answered by a double;
 // native socket tests separately cover the owner path.
 const MISSION = "99999999-9999-4999-8999-9999999c7000";
-const MANIFEST = "66666666-6666-4666-8666-666666666666";
-const MANIFEST_HEX = "a".repeat(64);
+// Public synthetic trial receipt. Manifest references preserve the digest's raw variant bits.
+const MANIFEST = "7754ce5e-38d5-2773-2f1d-03adfcb07115";
+const MANIFEST_HEX = "7754ce5e38d527732f1d03adfcb07115c58fb9e08c6ee87e295bb24154af61a8";
 const ARTIFACT_HEX = "b".repeat(64);
 const CONTENT_HEX = "c".repeat(64);
 const TEXT = "# Outcome\n\nA line with <em>literal</em> markup.\n";
@@ -313,7 +314,7 @@ it("C7.VIEW.PENDING_BLOCKS_A_SECOND_READ", async () => {
 
 it("C7.VIEW.A_STALE_REPLY_NEVER_ATTACHES: identity A to B to A, and attempt 1 to 2", async () => {
   const user = userEvent.setup();
-  const otherReceipt = held({ manifestDigest: { algorithm: "sha256", canonicalizer: "beacon.outcome.manifest.v2", value: "e".repeat(64) } });
+  const otherReceipt = held({ manifestId: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", manifestDigest: { algorithm: "sha256", canonicalizer: "beacon.outcome.manifest.v2", value: "e".repeat(64) } });
   const releases: ((value: unknown) => void)[] = [];
   invokeMock.mockImplementation(() => new Promise((resolve) => { releases.push(resolve); }));
 

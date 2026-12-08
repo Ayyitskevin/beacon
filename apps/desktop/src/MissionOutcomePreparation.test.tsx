@@ -20,7 +20,7 @@ function receipt(overrides: Partial<Record<string, unknown>> = {}) {
     missionId: MISSION,
     appendixRequest: "include",
     appendixMode: "included",
-    manifestId: "66666666-6666-4666-8666-666666666666",
+    manifestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
     manifestDigest: { algorithm: "sha256", canonicalizer: "beacon.outcome.manifest.v2", value: "a".repeat(64) },
     candidateArtifactDigest: { algorithm: "sha256", canonicalizer: "beacon.artifact.v1", value: "b".repeat(64) },
     candidateContentDigest: { algorithm: "sha256", canonicalizer: "beacon.raw.v1", value: "c".repeat(64) },
@@ -87,7 +87,7 @@ it("C6.PREPARE.THE_RECEIPT_IS_HELD_IDENTITIES: nine fields, shown as identities 
   await chooseAndPrepare(user, /Include verification appendix/);
 
   expect(await screen.findByText(LIMIT_COPY), "C6.PREPARE.THE_RECEIPT_IS_HELD_IDENTITIES").toBeInTheDocument();
-  for (const shown of ["a".repeat(64), "b".repeat(64), "c".repeat(64), "66666666-6666-4666-8666-666666666666"]) {
+  for (const shown of ["a".repeat(64), "b".repeat(64), "c".repeat(64), "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]) {
     expect(screen.getByText(shown), `C6.PREPARE.THE_RECEIPT_IS_HELD_IDENTITIES: ${shown.slice(0, 8)}`).toBeInTheDocument();
   }
   expect(screen.getByText(/4096 bytes/), "C6.PREPARE.THE_RECEIPT_IS_HELD_IDENTITIES: the byte count").toBeInTheDocument();

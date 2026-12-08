@@ -1857,6 +1857,13 @@ function isOutcomeDigest(value: unknown, canonicalizer: string): value is Outcom
   );
 }
 
+/** The store uses the first sixteen manifest digest bytes verbatim, including the version and
+ *  variant positions that a minted UUID would reserve. See manifest_reference_id in outcome_store.rs. */
+function isManifestReference(value: unknown, digest: string): value is string {
+  return value ===
+    `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
+}
+
 function isPreparedOutcomeCandidate(value: unknown): value is PreparedOutcomeCandidate {
   if (
     !hasExactKeys(value, [
@@ -1873,7 +1880,7 @@ function isPreparedOutcomeCandidate(value: unknown): value is PreparedOutcomeCan
   ) {
     return false;
   }
-  if (!isUuid(value.missionId) || !isUuid(value.manifestId)) return false;
+  if (!isUuid(value.missionId)) return false;
   if (value.appendixRequest !== "policy_default" && value.appendixRequest !== "include") return false;
   if (value.appendixMode !== "included" && value.appendixMode !== "policy_state_not_high_impact") {
     return false;
@@ -1882,6 +1889,7 @@ function isPreparedOutcomeCandidate(value: unknown): value is PreparedOutcomeCan
   // a different identity wearing the right shape, and accepting it would let this screen show one
   // record's hex under another record's label.
   if (!isOutcomeDigest(value.manifestDigest, "beacon.outcome.manifest.v2")) return false;
+  if (!isManifestReference(value.manifestId, value.manifestDigest.value)) return false;
   if (!isOutcomeDigest(value.candidateArtifactDigest, "beacon.artifact.v1")) return false;
   if (!isOutcomeDigest(value.candidateContentDigest, "beacon.raw.v1")) return false;
   if (!isNonnegativeInteger(value.candidateContentBytes)) return false;
@@ -2019,8 +2027,9 @@ function isOutcomeCandidateDocument(value: unknown): value is OutcomeCandidateDo
   ) {
     return false;
   }
-  if (!isUuid(value.missionId) || !isUuid(value.manifestId)) return false;
+  if (!isUuid(value.missionId)) return false;
   if (!isOutcomeDigest(value.manifestDigest, "beacon.outcome.manifest.v2")) return false;
+  if (!isManifestReference(value.manifestId, value.manifestDigest.value)) return false;
   if (!isOutcomeDigest(value.candidateArtifactDigest, "beacon.artifact.v1")) return false;
   if (!isOutcomeDigest(value.candidateContentDigest, "beacon.raw.v1")) return false;
   if (!isNonnegativeInteger(value.candidateContentBytes)) return false;

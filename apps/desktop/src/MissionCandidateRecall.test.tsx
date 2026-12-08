@@ -4,29 +4,30 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { MissionOutcomes } from "./MissionOutcomes";
-import type { OutcomeCandidatePage, PreparedOutcomeCandidate } from "./session";
+import { type OutcomeCandidatePage, type PreparedOutcomeCandidate, listOutcomeCandidates } from "./session";
 import { expectNoWcag22Violations } from "./test/axe";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const native = vi.mocked(invoke);
 const missionA = "11111111-1111-4111-8111-111111111111";
 const missionB = "22222222-2222-4222-8222-222222222222";
-const first = candidate(missionA, "a", "33333333-3333-4333-8333-333333333333");
+// Public synthetic preparation receipt from the packaged trial. The variant nibble is 2.
+const first = candidate(missionA, "7754ce5e38d527732f1d03adfcb07115c58fb9e08c6ee87e295bb24154af61a8", "7754ce5e-38d5-2773-2f1d-03adfcb07115");
 const second: PreparedOutcomeCandidate = {
-  ...candidate(missionA, "b", "44444444-4444-4444-8444-444444444444"),
+  ...candidate(missionA, "b".repeat(64), "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
   appendixRequest: "include",
   appendixMode: "included",
 };
 
-function candidate(missionId: string, digit: string, manifestId: string): PreparedOutcomeCandidate {
+function candidate(missionId: string, digest: string, manifestId: string): PreparedOutcomeCandidate {
   return {
     missionId,
     manifestId,
     appendixRequest: "policy_default",
     appendixMode: "included",
-    manifestDigest: { algorithm: "sha256", canonicalizer: "beacon.outcome.manifest.v2", value: digit.repeat(64) },
-    candidateArtifactDigest: { algorithm: "sha256", canonicalizer: "beacon.artifact.v1", value: digit.repeat(64) },
-    candidateContentDigest: { algorithm: "sha256", canonicalizer: "beacon.raw.v1", value: digit.repeat(64) },
+    manifestDigest: { algorithm: "sha256", canonicalizer: "beacon.outcome.manifest.v2", value: digest },
+    candidateArtifactDigest: { algorithm: "sha256", canonicalizer: "beacon.artifact.v1", value: digest },
+    candidateContentDigest: { algorithm: "sha256", canonicalizer: "beacon.raw.v1", value: digest },
     candidateContentBytes: 11,
     mediaType: "text/markdown; charset=utf-8",
   };
@@ -89,6 +90,7 @@ it("recalls both candidates and reads the exact choice through the existing veri
 
 it.each([
   { result: [], expected: "No candidates have been prepared for this Mission." },
+  { result: [{ ...first, manifestId: second.manifestId }], expected: "Beacon could not verify the prepared candidates for this Mission." },
   { result: [first, first], expected: "Beacon could not verify the prepared candidates for this Mission." },
   { result: [first, { ...second, missionId: missionB }], expected: "Beacon could not verify the prepared candidates for this Mission." },
 ])("distinguishes verified absence from invalid evidence: $expected", async ({ result, expected }) => {
@@ -98,6 +100,14 @@ it.each([
   render(<MissionOutcomes missionId={missionA} />);
   expect(await recall().findByText(expected)).toBeVisible();
   expect(recall().queryByRole("button", { name: /Select candidate/ })).not.toBeInTheDocument();
+});
+
+it("still refuses a non-UUID Mission ID even when the reply repeats the requested ID", async () => {
+  const invalidMission = "11111111-1111-4111-2111-111111111111";
+  native.mockResolvedValue(page([{ ...first, missionId: invalidMission }]));
+  await expect(listOutcomeCandidates(invalidMission, null)).rejects.toThrow(
+    "Beacon received an invalid prepared candidate page.",
+  );
 });
 
 it("rejects a valid sibling document returned for the selected manifest", async () => {
@@ -225,8 +235,8 @@ it("refreshes the same Mission list after a preparation succeeds", async () => {
 it("requests a 65th candidate only on Next and returns to the first page", async () => {
   const entries = Array.from({ length: 65 }, (_, index) => {
     const ordinal = (index + 1).toString(16);
-    const entry = candidate(missionA, "a", `33333333-3333-4333-8333-${ordinal.padStart(12, "0")}`);
-    return { ...entry, manifestDigest: { ...entry.manifestDigest, value: ordinal.padStart(64, "0") } };
+    const suffix = ordinal.padStart(12, "0");
+    return candidate(missionA, `00000000000000000000${suffix}${"0".repeat(32)}`, `00000000-0000-0000-0000-${suffix}`);
   });
   const lastOnFirstPage = entries[63].manifestDigest.value;
   const late = deferredCandidates();

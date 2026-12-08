@@ -22,7 +22,7 @@ it("M2.UI.KEYBOARD_PREPARE_THEN_VIEW: normal traversal reaches both explicit act
   const manifestDigest = "a".repeat(64);
   const candidate = {
     missionId,
-    manifestId: "66666666-6666-4666-8666-666666666666",
+    manifestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
     manifestDigest: {
       algorithm: "sha256",
       canonicalizer: "beacon.outcome.manifest.v2",
