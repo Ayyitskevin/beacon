@@ -698,7 +698,7 @@
     }
   ],
   "producer_schema": {
-    "supervise_source_sha256": "add620d26bcb21b522e113904cea585c40009cce212100384aebe1ae70c64978",
+    "supervise_source_sha256": "08bff5ba07f3f74ac6b5b6f13d0c176e63b7aa12b32f825e471febf8e4351f5e",
     "schema_map_sha256": "71dfe7b4ddcd5737509fdd4168843c3cc658bdf7cacf6f2e4b0b164eac81d814",
     "projection": {
       "top_level_keys": [

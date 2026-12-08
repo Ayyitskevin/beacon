@@ -104,4 +104,3 @@ CREATE TABLE pilot_heads (
  scope TEXT PRIMARY KEY,
  digest BLOB NOT NULL REFERENCES pilot_records(digest)
 ) STRICT;
-
