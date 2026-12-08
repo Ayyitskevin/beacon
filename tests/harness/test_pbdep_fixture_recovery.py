@@ -1,8 +1,14 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.qualification.pbdep import fixture_recovery as recovery
+# Keep qualification's package namespace cold for the import-boundary suite.
+path = Path(__file__).resolve().parents[2] / "scripts/qualification/pbdep/fixture_recovery.py"
+spec = importlib.util.spec_from_file_location("_beacon_test_fixture_recovery", path)
+assert spec and spec.loader
+recovery = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(recovery)
 
 
 class FixtureRecoveryTests(unittest.TestCase):
@@ -15,7 +21,11 @@ class FixtureRecoveryTests(unittest.TestCase):
             parent = Path(self.temp.name) / group
             parent.mkdir(mode=0o700)
             st = parent.stat()
-            self.receipt[group] = {"path": str(parent), "dev": str(st.st_dev), "ino": str(st.st_ino)}
+            self.receipt[group] = {
+                "path": str(parent),
+                "dev": str(st.st_dev),
+                "ino": str(st.st_ino),
+            }
             for prefix in prefixes:
                 root = parent / ("pbdep-b05-" + prefix + "-1234abcd")
                 root.mkdir()

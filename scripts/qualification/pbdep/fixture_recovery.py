@@ -3,6 +3,7 @@
 The external owner authenticates the SQ0 receipt and snapshot, maintains exclusive
 custody, and reaps every writer before restore. SQ0 retains the parent directories.
 """
+
 import os
 import re
 import stat
@@ -28,8 +29,11 @@ def _parents(stack, receipt):
         fd = os.open(row["path"], _FLAGS)
         stack.callback(os.close, fd)
         st = os.fstat(fd)
-        _need((str(st.st_dev), str(st.st_ino)) == (row["dev"], row["ino"])
-              and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700)
+        _need(
+            (str(st.st_dev), str(st.st_ino)) == (row["dev"], row["ino"])
+            and st.st_uid == os.geteuid()
+            and stat.S_IMODE(st.st_mode) == 0o700
+        )
         parents[name] = fd
     return parents
 
@@ -103,8 +107,11 @@ def restore(receipt, custody):
     """Remove extant recorded objects. A retry accepts already removed objects."""
     with ExitStack() as stack:
         parents = _parents(stack, receipt)
-        _need(custody["version"] == 1 and set(custody["groups"]) == set(parents)
-              and type(custody["interrupted"]) is bool)
+        _need(
+            custody["version"] == 1
+            and set(custody["groups"]) == set(parents)
+            and type(custody["interrupted"]) is bool
+        )
         pending = []
         for group, fd in parents.items():
             observed = custody["groups"][group]
