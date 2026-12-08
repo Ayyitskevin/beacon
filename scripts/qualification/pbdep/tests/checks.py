@@ -9115,6 +9115,29 @@ _SLOT_SELECTORS = {
 _SLOT_SELECTORS["SQ4"] = _EXPLICIT_SELECTORS
 
 
+_PROTECTED_METHODS = {
+    "test_b05_d_fs01_synthetic_dependency_component_controls": "--original-d-fs01",
+    "test_b05_d_preimage01_missing_component_preimage_precedes_refusal": "--original-d-preimage01",
+    "test_b05_d04_migration01_synthetic_sql_bytes_are_manifest_and_runtime_joined": (
+        "--original-d04-migration01"
+    ),
+}
+
+
+def supervised_schedule(slot):
+    """Partition the frozen roster in order; a worker cannot select a successor."""
+    if slot not in ("SQ3", "SQ4"):
+        raise RunnerBoundaryError("unsupported supervised slot")
+    groups = []
+    for selector in _SLOT_SELECTORS[slot]:
+        mode = _PROTECTED_METHODS.get(selector, "ordinary")
+        if mode == "ordinary" and groups and groups[-1][0] == mode:
+            groups[-1][1].append(selector)
+        else:
+            groups.append((mode, [selector]))
+    return groups
+
+
 def _strict_profile_json(raw):
     def unique_pairs(pairs):
         value = {}
@@ -9809,7 +9832,7 @@ def _write_runner_terminal(record):
     # The serialized record never acknowledges its own delivery or physical exit.
 
 
-def run_profile(profile_raw, expected_sha256):
+def run_profile(profile_raw, expected_sha256, *, ordinary_batch=None):
     """Run one guarded synthetic qualification slot."""
     global _OWNER_PACKAGE
     record = _new_runner_record(profile_raw, expected_sha256)
@@ -9822,6 +9845,17 @@ def run_profile(profile_raw, expected_sha256):
         record["slot"] = profile["slot"]
         record["selectors_declared"] = list(profile["selectors"])
         planned = [] if profile["slot"] == "SQ0" else list(_SLOT_SELECTORS[profile["slot"]])
+        if ordinary_batch is not None:
+            schedule = supervised_schedule(profile["slot"])
+            if (
+                type(ordinary_batch) is not int
+                or not 0 <= ordinary_batch < len(schedule)
+                or schedule[ordinary_batch][0] != "ordinary"
+                or profile["hardlink_allowance"] is not None
+            ):
+                raise RunnerBoundaryError("unauthorized ordinary worker assignment")
+            planned = schedule[ordinary_batch][1]
+            record["supervised_batch"] = ordinary_batch
         record["selectors_planned"] = planned
         record["selector_results"] = [
             {
@@ -9907,6 +9941,8 @@ def run_profile(profile_raw, expected_sha256):
         else:
             record["runner_exception_after_callback"] = observed
             record["reason"] = "ABNORMAL_CALLBACK_AND_RUNNER_ERROR"
+    if ordinary_batch is not None:
+        record["link_count"] = _AUDIT_BOUNDARY["link_count"] if _AUDIT_BOUNDARY else None
     _finish_runner_record(record, completed, successful)
     _write_runner_terminal(record)  # Outside recovery: failed delivery cannot return success.
     return 0 if record["outcome"] == "SUCCESS" else 1
@@ -10173,12 +10209,33 @@ def _execute_original_case(delivery, signal_ready):
     case._scheduled_delivery = delivery
     suite = unittest.TestSuite([case])
     signal_ready()
-    verdict = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, failfast=True).run(suite)
+    lifecycle = _new_runner_record(None, None)
+    lifecycle["selectors_planned"] = [name]
+    lifecycle["selector_results"] = [
+        {
+            "selector": name,
+            "attempted": False,
+            "returned": False,
+            "outcome": "UNATTEMPTED",
+            "events": [],
+        }
+    ]
+    verdict = unittest.TextTestRunner(
+        stream=sys.stderr,
+        verbosity=2,
+        failfast=True,
+        resultclass=partial(_RunnerResult, record=lifecycle),
+    ).run(suite)
     terminal = {
         "scope": "isolated-original-case",
         "selector": name,
         "tests_run": verdict.testsRun,
-        "successful": verdict.wasSuccessful() and verdict.testsRun == 1,
+        "successful": verdict.wasSuccessful()
+        and verdict.testsRun == 1
+        and lifecycle["selector_results"][0]["outcome"] == "SUCCESS",
+        "attempted_selectors": lifecycle["attempted_selectors"],
+        "returned_selectors": lifecycle["returned_selectors"],
+        "selector_results": lifecycle["selector_results"],
         "guarded_preimport": OWNER_IMPORTS_READY and _AUDIT_BOUNDARY is not None,
         "link_count": _AUDIT_BOUNDARY["link_count"],
         "operations": delivery.completed,
@@ -10201,8 +10258,13 @@ def _original_case_main(profile_digest, bootstrap_fd):
         raise RunnerBoundaryError("invalid original case frame")
     raw = _runner_json(frame["profile"]).encode("ascii")
     profile, read_files, sources, data, runtime = _validate_runner_profile(raw, profile_digest)
-    if profile["slot"] != "SQ4" or profile["hardlink_allowance"] is None:
-        raise RunnerBoundaryError("original case requires the D21 guard")
+    if profile["slot"] not in ("SQ3", "SQ4"):
+        raise RunnerBoundaryError("original case requires a governed slot")
+    if sys.argv[1] == "--original-d-fs01":
+        if profile["hardlink_allowance"] is None:
+            raise RunnerBoundaryError("D-FS01 requires the D21 guard")
+    else:
+        profile = {**profile, "hardlink_allowance": None}
     roots = profile["root_receipt"]
     _bind_fixture_roots(roots)
     for r in (
@@ -10252,7 +10314,13 @@ def _main(argv):
         )
     ) and argv[2].isdecimal():
         return _original_case_main(argv[1], int(argv[2]))
+    ordinary_batch = None
     try:
+        if len(argv) == 6 and argv[0] == "--ordinary-batch":
+            if len(argv[1]) != 1 or argv[1] not in "0123456789":
+                raise RunnerBoundaryError("invalid ordinary batch")
+            ordinary_batch = int(argv[1])
+            argv = argv[2:]
         if len(argv) != 4 or argv[0] != "--profile-sha256" or argv[2] != "--profile-b64":
             raise RunnerBoundaryError("runner requires only --profile-sha256 and --profile-b64")
         if type(argv[3]) is not str or len(argv[3]) > 349528:
@@ -10269,7 +10337,7 @@ def _main(argv):
         _finish_runner_record(record, False, False)
         _write_runner_terminal(record)
         return 1
-    return run_profile(profile_raw, argv[1])
+    return run_profile(profile_raw, argv[1], ordinary_batch=ordinary_batch)
 
 
 if __name__ == "__main__":

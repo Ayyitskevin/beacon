@@ -13,13 +13,17 @@ ROOT = Path(__file__).resolve().parents[2]
 PROBE = r"""
 import os
 import sys
+import subprocess
 import time
 sys.path.insert(0, sys.argv[1])
 from scripts.qualification.pbdep.original_case import _await_bootstrap
 
-class Case:
-    def communicate(self, timeout):
-        return b"", b"pinned source or runtime bytes drifted"
+def case():
+    return subprocess.Popen(
+        [sys.executable, "-I", "-S", "-B", "-c",
+         "import sys; sys.stderr.write('pinned source or runtime bytes drifted')"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
 
 read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
 try:
@@ -28,12 +32,13 @@ try:
         os.write(write_fd, b"1")
         os.close(write_fd)
         write_fd = None
-        _await_bootstrap(read_fd, Case(), time.monotonic_ns() + 100_000_000)
+        _await_bootstrap(read_fd, None, time.monotonic_ns() + 100_000_000)
     elif mode == "eof":
         os.close(write_fd)
         write_fd = None
         try:
-            _await_bootstrap(read_fd, Case(), time.monotonic_ns() + 100_000_000)
+            with case() as child:
+                _await_bootstrap(read_fd, child, time.monotonic_ns() + 2_000_000_000)
         except RuntimeError as error:
             assert "bootstrap failed" in str(error)
             assert "pinned source or runtime bytes drifted" in str(error)
@@ -41,7 +46,7 @@ try:
             raise AssertionError("EOF admitted a reader")
     elif mode == "timeout":
         try:
-            _await_bootstrap(read_fd, Case(), time.monotonic_ns() + 1_000_000)
+            _await_bootstrap(read_fd, None, time.monotonic_ns() + 1_000_000)
         except RuntimeError as error:
             assert "bootstrap timed out" in str(error)
         else:

@@ -1,9 +1,11 @@
 """Supervisor-owned diagnostics for fixed original dependency unittest methods."""
 
+import base64
 import hashlib
 import json
 import os
 import secrets
+import selectors
 import stat
 import subprocess
 import tempfile
@@ -350,12 +352,44 @@ def _stop(process):
                 stream.close()
 
 
+def _capture(process, deadline, limit=1_048_576):
+    """Drain both pipes through EOF before accepting a physical child return."""
+    buffers = [bytearray(), bytearray()]
+    with selectors.DefaultSelector() as poll:
+        for index, stream in enumerate((process.stdout, process.stderr)):
+            poll.register(stream, selectors.EVENT_READ, index)
+        while poll.get_map():
+            remaining = (deadline - time.monotonic_ns()) / 1e9
+            if remaining <= 0:
+                raise TimeoutError("worker output deadline")
+            for key, _ in poll.select(remaining):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    poll.unregister(key.fd)
+                    continue
+                target = buffers[key.data]
+                if len(target) + len(chunk) > limit:
+                    raise ValueError("worker output exceeds limit")
+                target.extend(chunk)
+    process.wait(timeout=max(0, (deadline - time.monotonic_ns()) / 1e9))
+    return tuple(bytes(buffer) for buffer in buffers)
+
+
+def _stream_receipt(raw):
+    return {
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "eof": True,
+        "base64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
 def _await_bootstrap(read_fd, case, deadline):
     """Admit fixture readers only after the guarded child confirms bootstrap."""
     try:
         marker = fixture_reader.pipe_read(read_fd, deadline, 1)
         if marker != b"1":
-            _, stderr = case.communicate(timeout=2)
+            _, stderr = _capture(case, deadline)
             raise RuntimeError("original case bootstrap failed: " + stderr.decode()[-3000:])
         runtime.need(
             fixture_reader.pipe_read(read_fd, deadline, 1) == b"",
@@ -471,7 +505,9 @@ def _read(op, callback):
     return result, first_byte, settlement[0]
 
 
-def _run_original_case(profile, case_flag, *, on_read_started=None):
+def _run_original_case(
+    profile, case_flag, *, on_read_started=None, slot_binding=None, slot_deadline=None
+):
     """Dispatch only the selected original method's fixed operations."""
     runtime.need(
         case_flag in ("--original-d-fs01", "--original-d-preimage01", "--original-d04-migration01"),
@@ -506,6 +542,22 @@ def _run_original_case(profile, case_flag, *, on_read_started=None):
             ops = _preimage_operations(owned, profile["root_receipt"], case_subject)
         else:
             ops = _migration_operations(owned, profile["root_receipt"], case_subject)
+        enrollment_nonces = {}
+        if slot_binding is not None:
+            runtime.need(
+                slot_binding["slot"] == profile["slot"] and slot_binding["case"] == case_flag,
+                "schedule_slot_binding",
+            )
+            for op in ops:
+                nonce = secrets.token_hex(24)
+                enrollment_nonces[op.code] = nonce
+                request_id = runtime.digest(runtime.encode([slot_binding, op.code, nonce]))[:48]
+                op.enrollment = replace(
+                    op.enrollment,
+                    request_id=request_id,
+                    slot=slot_binding["slot"],
+                    candidate_head=slot_binding["candidate_head"],
+                )
         deliveries, writers = [], []
         with ExitStack() as inherited:
             read_fds = []
@@ -574,6 +626,8 @@ def _run_original_case(profile, case_flag, *, on_read_started=None):
             )
             owned.callback(_stop, case)
         deadline = time.monotonic_ns() + 10_000_000_000
+        if slot_deadline is not None:
+            deadline = min(deadline, slot_deadline)
         delivery = {
             "case": case_flag,
             "parent": os.getpid(),
@@ -601,7 +655,7 @@ def _run_original_case(profile, case_flag, *, on_read_started=None):
             if op.code == "migration-rewritten":
                 signal = fixture_reader.pipe_read(ready_read, deadline, 1)
                 if signal != b"1":
-                    _, stderr = case.communicate(timeout=2)
+                    _, stderr = _capture(case, deadline)
                     raise RuntimeError(
                         "original migration phase rejected: " + stderr.decode()[-3000:]
                     )
@@ -686,6 +740,10 @@ def _run_original_case(profile, case_flag, *, on_read_started=None):
                     ),
                     "schedule_case_identity",
                 )
+            runtime.need(
+                settlement["subject"] == fixture_reader.subject(op.enrollment),
+                "schedule_settled_subject",
+            )
             key = op.fingerprint()
             record = {
                 "operation": op.code if case_flag == "--original-d04-migration01" else op.prefix,
@@ -696,6 +754,9 @@ def _run_original_case(profile, case_flag, *, on_read_started=None):
                 "fixture_root": str(op.root),
                 "ready_after_preimage_ns": ready_after_preimage_ns,
             }
+            if slot_binding is not None:
+                record["enrollment_nonce"] = enrollment_nonces[op.code]
+                record["operation_code"] = op.code
             if parent_binding is not None:
                 record["fixture_parent"] = parent_binding
                 runtime.need(
@@ -712,7 +773,7 @@ def _run_original_case(profile, case_flag, *, on_read_started=None):
             writer.close()
         for writer in writers:
             writer.close()
-        stdout, stderr = case.communicate(timeout=10)
+        stdout, stderr = _capture(case, deadline)
         if not stdout:
             raise RuntimeError("original case bootstrap failed: " + stderr.decode()[-3000:])
         terminal = json.loads(stdout)
@@ -760,6 +821,9 @@ def _run_original_case(profile, case_flag, *, on_read_started=None):
             "case_terminal": terminal,
             "case_stderr": stderr.decode(),
             "case_exit": case.returncode,
+            "stdout": _stream_receipt(stdout),
+            "stderr": _stream_receipt(stderr),
+            "slot_binding": slot_binding,
         }
     runtime.need(all(not os.path.lexists(op.root) for op in ops), "schedule_fixture_cleanup")
     return {**result, "fixtures_removed": True}
