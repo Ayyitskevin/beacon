@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# All raw observations and operator data stay on the container's temporary filesystem.
+set -euo pipefail
+umask 077
+export HOME=/tmp/operator
+mkdir "$HOME"
+trial=/opt/beacon/scripts/sample_project_trial
+install -m 0700 /opt/input.AppImage /tmp/Beacon.AppImage
+if [[ "$(sha256sum < /tmp/Beacon.AppImage)" != "$1  -" ]]; then
+    echo "disposable AppImage copy failed checksum verification" >&2
+    exit 2
+fi
+
+python3 -B "$trial/provider.py" --run-nonce trial --readiness-fd 3 --status-file /tmp/fixture-status \
+    3>/tmp/ready >/tmp/provider.log 2>&1 &
+provider=$!
+for ((attempt = 0; attempt < 50; attempt++)); do
+    [[ -s /tmp/ready ]] && break
+    kill -0 "$provider" 2>/dev/null || break
+    sleep 0.1
+done
+if [[ ! -s /tmp/ready ]]; then
+    echo "metadata fixture failed to start" >&2
+    exit 1
+fi
+
+journey_rc=0
+timeout -k 5 220 bash /opt/beacon/scripts/packaged-outcome-journey \
+    /tmp/Beacon.AppImage /tmp/observation >/tmp/driver.log 2>&1 || journey_rc=$?
+kill -TERM "$provider" 2>/dev/null || true
+fixture_rc=0
+wait "$provider" || fixture_rc=$?
+if ! python3 -B "$trial/grade.py" /tmp/observation /tmp/fixture-status "$journey_rc" "$fixture_rc" 2>/tmp/grader.log; then
+    echo "trial stopped or its evidence failed verification" >&2
+    exit 1
+fi

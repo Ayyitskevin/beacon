@@ -71,14 +71,16 @@ scripts/gate all > gate.log 2>&1; echo "exit=$?" >> gate.log; grep '^exit=' gate
 `cargo clippy` runs with `-D warnings`, so speculative helpers written for a future change will fail
 the build. Write what this change uses.
 
+## Replaying the packaged Sample Project
+
+The [offline Linux trial](docs/implementation/offline-sample-project-trial.md) exercises a checksum-pinned AppImage through candidate byte readback and produces a verification receipt.
+
 ## Downloading the CI AppImage
 
-Packaging is conditional; not every CI run produces an AppImage:
-
-- A pull request with the `package` label requests the GitHub-hosted `package` job after
-  the product job passes. An unlabeled pull request skips packaging.
-- Pushes to `main` and explicit `workflow_dispatch` runs select the separate
-  `package-self-hosted` job on the maintainer's node-a runner, when that runner is available.
+A push to `main`, a manual CI run with an explicit `ref`, or a pull request with the
+`package` label builds the AppImage on GitHub-hosted Ubuntu 22.04. Packaging starts after
+the product checks pass and uses the exact commit they checked out. For a repeatable manual
+run, supply a full commit SHA. Other branch pushes and unlabeled pull requests skip packaging.
 
 The [workflow](.github/workflows/ci.yml) is the source of truth for these conditions.
 A successful packaging job uploads a `beacon-linux-appimage` artifact with a 14-day retention
