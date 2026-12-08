@@ -8,7 +8,7 @@
 # those bytes is true.
 #
 # Every decision lives in scripts/packaged_outcome_journey.py behind functions with tests. This
-# file owns argument refusal and the disposable environment, and nothing else.
+# file owns argument refusal, startup readiness and the disposable environment.
 
 set -euo pipefail
 
@@ -72,12 +72,56 @@ cleanup() {
 }
 trap cleanup EXIT
 
+require_startup_process() {
+    local pid="$1" name="$2" child_status=0
+    if ! kill -0 "$pid" 2>/dev/null; then
+        # A nonzero child status must not bypass the diagnostic under errexit.
+        wait "$pid" || child_status=$?
+        echo "packaged-outcome-journey: $name exited before startup was ready (exit $child_status)" >&2
+        exit 1
+    fi
+}
+
 Xvfb "$display" -screen 0 1280x800x24 -nolisten tcp > "$work/xvfb.log" 2>&1 &
 xvfb_pid=$!
+
+# The driver can refuse immediately if there is no mapped window. Establish the same
+# bounded startup prerequisites as clean-host-first-run-container before invoking it.
+display_ready=""
+for ((attempt = 0; attempt < 50; attempt++)); do
+    require_startup_process "$xvfb_pid" Xvfb
+    if xdpyinfo -display "$display" >/dev/null 2>&1; then
+        display_ready=1
+        break
+    fi
+    sleep 0.1
+done
+require_startup_process "$xvfb_pid" Xvfb
+if [ -z "$display_ready" ]; then
+    echo "packaged-outcome-journey: X display readiness timed out" >&2
+    exit 1
+fi
 
 DISPLAY="$display" XDG_DATA_HOME="$data" HOME="$work" \
     "$appimage" --appimage-extract-and-run > "$work/app.stdout" 2> "$work/app.stderr" &
 app_pid=$!
+
+window=""
+for ((attempt = 0; attempt < 200; attempt++)); do
+    require_startup_process "$xvfb_pid" Xvfb
+    require_startup_process "$app_pid" AppImage
+    window="$(DISPLAY="$display" xdotool search --onlyvisible --name '^Beacon$' 2>/dev/null || true)"
+    if [ -n "$window" ]; then
+        break
+    fi
+    sleep 0.1
+done
+require_startup_process "$xvfb_pid" Xvfb
+require_startup_process "$app_pid" AppImage
+if [ -z "$window" ]; then
+    echo "packaged-outcome-journey: Beacon window readiness timed out" >&2
+    exit 1
+fi
 
 # The passphrase is a fixture for a store that is deleted at the end of this run. It is typed
 # into the UI and never written to evidence; the summary carries exits, never bodies of the two

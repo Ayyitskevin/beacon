@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Replay the retained Linux package inside a previously prepared diagnostic image.
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+    echo "usage: scripts/run-sample-project-trial APPIMAGE DIAGNOSTIC_IMAGE_ID" >&2
+    exit 2
+fi
+if [[ ! -f "$1" || ! -r "$1" || ! -x "$1" ]]; then
+    echo "trial requires a readable, executable AppImage file" >&2
+    exit 2
+fi
+if [[ ! "$2" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "trial requires the prepared Docker image's full sha256 ID" >&2
+    exit 2
+fi
+expected=a791cfd15a84f3b99c3d4f44255ba980b5315079b5693d73af10cb1d821b4149
+package="$(realpath -- "$1")"
+if [[ "$(sha256sum < "$package")" != "$expected  -" ]]; then
+    echo "AppImage SHA-256 differs from the retained package" >&2
+    exit 2
+fi
+scripts="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+exec docker run --rm --pull never --network none --platform linux/amd64 --read-only \
+    --pids-limit 400 --memory 4g --shm-size=256m \
+    --tmpfs /tmp:exec,size=2g,mode=1777 --tmpfs /run:size=16m --tmpfs /root:size=64m \
+    -v "$scripts:/opt/beacon/scripts:ro" -v "$package:/opt/input.AppImage:ro" \
+    --entrypoint bash "$2" /opt/beacon/scripts/sample_project_trial/replay "$expected"

@@ -26,7 +26,9 @@ caller made a mistake before the journey existed.
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
+import io
 import json
 import re
 import sys
@@ -39,6 +41,7 @@ from typing import Protocol
 # the retained bytes themselves, under this canonicalizer -- not over any rendering of them.
 DIGEST_ALGORITHM = "sha256"
 RAW_CONTENT_CANONICALIZER = "beacon.raw.v1"
+STARTER_SCREEN = "Build your starter organization"
 
 _HEX_DIGEST = re.compile(r"\A[0-9a-f]{64}\Z")
 
@@ -151,7 +154,7 @@ class JourneyDriver(Protocol):
 
 
 # The closed set of UI actions. An action outside it is a programming error, not a runtime choice.
-UI_ACTIONS = ("enter_passphrase", "confirm_recovery_saved")
+UI_ACTIONS = ("enter_passphrase", "confirm_recovery_saved", "admit_selected_residents")
 
 
 @dataclass
@@ -169,7 +172,7 @@ class JourneyPlan:
     impact: str = "ordinary"
     classification_reason: str = "A disposable journey Mission with no external effect."
     disposition: str = "concluded"
-    summary: str = "Completed on the journey harness."
+    summary: str = "Candidate preparation and readback are pending."
     spend_not_measured: str = "no meter on this disposable Mission"
     appendix_request: str = "policy_default"
     author_capabilities: tuple[str, ...] = ("artifact.produce",)
@@ -462,7 +465,6 @@ def select_author_and_reviewer(residents: Iterable[dict]) -> tuple[dict, dict]:
 COMMAND_RESULT_KIND = {
     "status": "session_status",
     "starter_organization": "starter_organization",
-    "accept_starter_organization": "starter_organization",
     "residents": "residents",
     "discover_local_models": "local_model_discovery",
     "inspect_local_model": "local_model_activation_review",
@@ -598,7 +600,7 @@ class _Journey:
             "Save this one-time Recovery Key", "recovery-redacted", redact_recovery_key=True
         )
         self._act("confirm_recovery_saved")
-        self._observe("Build your starter organization", "unlocked")
+        self._observe(STARTER_SCREEN, "unlocked")
         status = self._request("session", "status")
         phase = self._field(status, "status", "phase")
         access = self._field(status, "status", "workspaceAccess")
@@ -610,17 +612,9 @@ class _Journey:
 
     def starter_organization_with_author_and_reviewer(self) -> None:
         self._begin(STEPS[1])
-        proposal = self._request("proposal", "starter_organization")
-        version = self._field(proposal, "organization", "proposalVersion")
-        accepted = self._request(
-            "accepted",
-            "accept_starter_organization",
-            proposal_version=version,
-            residents=[
-                {"role": "builder", "displayName": "Journey author"},
-                {"role": "reviewer", "displayName": "Journey reviewer"},
-            ],
-        )
+        self._act("admit_selected_residents")
+        self._observe("Residents in this Workspace", "briefing")
+        accepted = self._request("accepted", "starter_organization")
         decision = self._field(accepted, "organization", "decision")
         if decision != "accepted":
             raise self._refuse("broken", f"the starter organization is {decision!r}")
@@ -632,7 +626,6 @@ class _Journey:
         self.activation_id = self._activate_local_model()
         self.author = self._enable(author, self.plan.author_capabilities, "author")
         self.reviewer = self._enable(reviewer, self.plan.reviewer_capabilities, "reviewer")
-        self._observe("Residents in this Workspace", "briefing")
         self._finish(
             f"two distinct Residents: author {self.author['resident_id']} produces, "
             f"reviewer {self.reviewer['resident_id']} evaluates"
@@ -745,7 +738,9 @@ class _Journey:
                 "teamLeadSelection": {
                     "requiredCapabilities": ["work.coordinate_mission"],
                     "availabilityRule": "current_team_eligibility",
-                    "trackRecordRequirements": [],
+                    "trackRecordRequirements": [
+                        {"evidenceKind": "mission_outcome", "minimumCount": 1}
+                    ],
                     "conflictRule": "require_no_declared_conflict",
                     "ambiguityRule": "require_operator_decision",
                 }
@@ -815,7 +810,7 @@ class _Journey:
             "accountableResidentId": self.author["resident_id"],
             "disposition": self.plan.disposition,
             "conditionResults": [
-                {"ordinal": ordinal, "outcome": "met", "support": [], "note": None}
+                {"ordinal": ordinal, "outcome": "not_assessed", "support": [], "note": None}
                 for ordinal, _ in enumerate(self.plan.success_conditions)
             ],
             "deliveredArtifacts": [],
@@ -934,8 +929,8 @@ def run_journey(
 class AppImageDriver:
     """Drive the running packaged application over its own local socket and X display.
 
-    NOT EXERCISED YET: no AppImage existed when this was written, and building one needs the
-    compiler slot. Every method here is I/O; the first live run is what proves it.
+    Fixture tests cover control selection and refusals. The packaged run checks that the UI
+    transitions and supervisor responses agree.
     """
 
     def __init__(self, data_dir: Path, display: str, passphrase: str, work_dir: Path) -> None:
@@ -1005,12 +1000,15 @@ class AppImageDriver:
         return windows[0]
 
     def capture(self, target: Path) -> CommandOutcome:
-        import subprocess
-
         try:
             window = self._window()
         except JourneyRefusal as refusal:
             return CommandOutcome("capture", 1, None, refusal.detail)
+        return self._capture_window(window, target)
+
+    def _capture_window(self, window: str, target: Path) -> CommandOutcome:
+        import subprocess
+
         result = subprocess.run(
             ["import", "-display", self.display, "-window", window, str(target)],
             capture_output=True,
@@ -1050,7 +1048,8 @@ class AppImageDriver:
                 ["convert", str(raw), "-crop", "1280x300+0+0", "+repage", str(target)],
                 check=False,
             )
-        elif raw.is_file():
+        # A failed transition to Starter Organization can still show the recovery key.
+        elif needle != STARTER_SCREEN and raw.is_file():
             target.write_bytes(raw.read_bytes())
         return CommandOutcome(f"observe:{needle}", 1, None, "timed out")
 
@@ -1100,19 +1099,62 @@ class AppImageDriver:
                 ["xdotool", "type", "--clearmodifiers", "--delay", "25", "--", self.passphrase],
                 ["xdotool", "key", "--clearmodifiers", "Return"],
             ]
-        elif action == "confirm_recovery_saved":
+        elif action in ("confirm_recovery_saved", "admit_selected_residents"):
+            label = "saved" if action == "confirm_recovery_saved" else "admit"
+            try:
+                window = self._window()
+            except JourneyRefusal as refusal:
+                return CommandOutcome(f"act:{action}", 1, None, refusal.detail)
+            raw = self.work_dir / f"{action}.png"
+            if self._capture_window(window, raw).exit != 0:
+                return CommandOutcome(f"act:{action}", 1, None, "could not capture form")
+            ocr = subprocess.run(
+                ["tesseract", str(raw), "stdout", "--psm", "6", "tsv"],
+                capture_output=True,
+                check=False,
+            )
+            if ocr.returncode != 0:
+                return CommandOutcome(f"act:{action}", 1, None, f"could not read {label} label")
+            rows = csv.DictReader(io.StringIO(ocr.stdout.decode(errors="replace")), delimiter="\t")
+            matches = [r for r in rows if (r.get("text") or "").strip().casefold() == label]
+            if len(matches) != 1:
+                return CommandOutcome(f"act:{action}", 1, None, f"expected one {label} label")
+            try:
+                left, top, width, height = (
+                    int(matches[0][k]) for k in ("left", "top", "width", "height")
+                )
+            except (KeyError, ValueError, TypeError):
+                return CommandOutcome(f"act:{action}", 1, None, f"invalid {label} label bounds")
+            if left < 0 or top < 0 or width <= 0 or height <= 0:
+                return CommandOutcome(f"act:{action}", 1, None, f"invalid {label} label bounds")
             script = [
-                ["xdotool", "key", "--clearmodifiers", "Tab"],
-                ["xdotool", "key", "--clearmodifiers", "Return"],
+                [
+                    "xdotool",
+                    "mousemove",
+                    "--sync",
+                    "--window",
+                    window,
+                    str(left + width // 2),
+                    str(top + height // 2),
+                    "click",
+                    "1",
+                    "sleep",
+                    "0.2",
+                ],
             ]
+            if action == "confirm_recovery_saved":
+                script.extend(
+                    [
+                        ["xdotool", "key", "--clearmodifiers", "Tab"],
+                        ["xdotool", "key", "--clearmodifiers", "Return"],
+                    ]
+                )
         else:
             raise ValueError(f"UI action outside the closed set: {action!r}")
         for command in script:
             result = subprocess.run(command, capture_output=True, check=False, env=environment)
             if result.returncode != 0:
-                return CommandOutcome(
-                    f"act:{action}", result.returncode, None, result.stderr.decode()[:200]
-                )
+                return CommandOutcome(f"act:{action}", result.returncode, None, "UI input failed")
         return CommandOutcome(f"act:{action}", 0)
 
 
