@@ -248,6 +248,15 @@ impl OperatorAccountService {
         Self::from_connection(connection, crate::SYNTHETIC_REVIEW_SCHEMA_VERSION)
     }
 
+    // Test-only assembly of a valid account on an unsupported VFS, to verify the
+    // request check independently of the real open-time attestation.
+    #[cfg(all(test, feature = "synthetic-evaluation-trial", target_os = "linux"))]
+    pub(crate) fn from_synthetic_test_connection(
+        connection: Connection,
+    ) -> Result<Self, OperatorAccountError> {
+        Self::from_connection(connection, crate::SYNTHETIC_REVIEW_SCHEMA_VERSION)
+    }
+
     fn from_connection(
         connection: Connection,
         schema_version: i64,

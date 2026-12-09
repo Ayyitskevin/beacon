@@ -114,44 +114,86 @@ fn mismatched_authenticated_account_refuses_request_before_admission() {
     start(&target);
     let sibling_workspace = start(&sibling).workspace.id;
     let account = Arc::new(crate::OperatorAccountService::open_synthetic_trial(&sibling).unwrap());
+    authenticate(&account);
+
+    let snapshot =
+        |store: &SyntheticReviewStore| counts(&store.open_store_connection().unwrap()).unwrap();
+    let before = (snapshot(&target), snapshot(&sibling));
+    let service = CandidateEvaluationService::new(account, sibling_workspace);
+    assert_request_refused(&service, &target);
+    assert_eq!((snapshot(&target), snapshot(&sibling)), before);
+    assert_eq!(target.receipt.metadata().unwrap().len(), 0);
+    assert_eq!(sibling.receipt.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn unavailable_identity_refuses_authenticated_request_on_the_correct_file() {
+    let fixture = Fixture::new();
+    let store = SyntheticReviewStore::open(&fixture.0.join("trial"), None).unwrap();
+    let workspace = start(&store).workspace.id;
+    // unix-excl can use WAL on this same main file, but it is not the attested unix VFS.
+    let connection = Connection::open_with_flags_and_vfs(
+        store.path(),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        "unix-excl",
+    )
+    .unwrap();
+    crate::configure_store_connection(&connection).unwrap();
+    let account = Arc::new(
+        crate::OperatorAccountService::from_synthetic_test_connection(connection).unwrap(),
+    );
+    authenticate(&account);
+    let before = account
+        .with_authenticated_store(|connection, _| -> Result<_, Error> {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            assert_eq!(tx.path().map(Path::new), Some(store.path()));
+            store.verify_inode().unwrap();
+            assert_eq!(
+                store.verify_connection_identity(&tx).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            let observed = (counts(&tx)?, tx.total_changes());
+            tx.rollback()?;
+            Ok(observed)
+        })
+        .unwrap();
+    let service = CandidateEvaluationService::new(Arc::clone(&account), workspace);
+    assert_request_refused(&service, &store);
+    let after = account
+        .with_authenticated_store(|connection, _| -> Result<_, Error> {
+            Ok((counts(connection)?, connection.total_changes()))
+        })
+        .unwrap();
+    assert_eq!(after, before);
+    assert_eq!(store.receipt.metadata().unwrap().len(), 0);
+}
+
+fn authenticate(account: &crate::OperatorAccountService) {
     let password = || crate::SecretString::new("disposable identity test password".into());
     account
         .begin_password_setup(password(), password())
         .unwrap();
     account.complete_operator_setup(true).unwrap();
+}
 
-    let counts = |store: &SyntheticReviewStore| {
-        store
-            .open_store_connection()
-            .unwrap()
-            .query_row(
-                "SELECT (SELECT count(*) FROM evaluation_attempts), (SELECT count(*) FROM runs),
-                    (SELECT count(*) FROM model_invocations), (SELECT count(*) FROM events)",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .unwrap()
-    };
-    let before = (counts(&target), counts(&sibling));
-    let service = CandidateEvaluationService::new(account, sibling_workspace);
+fn counts(connection: &Connection) -> rusqlite::Result<(i64, i64, i64, i64)> {
+    connection.query_row(
+        "SELECT (SELECT count(*) FROM evaluation_attempts), (SELECT count(*) FROM runs),
+                (SELECT count(*) FROM model_invocations), (SELECT count(*) FROM events)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+}
+
+fn assert_request_refused(service: &CandidateEvaluationService, target: &SyntheticReviewStore) {
     assert!(matches!(
         service.request_evaluation(
             &"1".repeat(64),
             Uuid::new_v4(),
             Uuid::new_v4(),
             &"2".repeat(64),
-            Some(&target),
+            Some(target),
         ),
         Err(Error::EvidenceUnavailable)
     ));
-    assert_eq!((counts(&target), counts(&sibling)), before);
-    assert_eq!(target.receipt.metadata().unwrap().len(), 0);
-    assert_eq!(sibling.receipt.metadata().unwrap().len(), 0);
 }
