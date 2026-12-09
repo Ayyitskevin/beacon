@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beacon_trial_review_cli::{
     ClientConfig, RequestErrorClass, SubmitSocketMode, SupervisorGateway, TrialGateway,
-    classify_request_error,
+    classify_prepare_error, classify_submit_error,
 };
 use beacond::{
     AccessOrigin, EvaluationAttemptStateDto, LocalErrorCode, LocalModelEndpoint, LocalServerConfig,
@@ -159,7 +159,7 @@ fn first_submit_socket_routes_only_first_request_and_retry_hits_primary_socket()
         .request_candidate_evaluation(&manifest_hex, reviewer_id, config_id, &request_key)
         .expect_err("observer suppressed reply must error");
     assert!(matches!(
-        classify_request_error(&first_err),
+        classify_submit_error(&first_err),
         RequestErrorClass::UnknownOutcome { .. }
     ));
 
@@ -258,7 +258,7 @@ fn ordinary_default_supervisor_refuses_prepare_and_request_with_policy_unresolve
         }
     ));
     assert!(matches!(
-        classify_request_error(&prep_err),
+        classify_prepare_error(&prep_err),
         RequestErrorClass::DefiniteRefusal {
             code: "evaluation_request_policy_unresolved",
             ..

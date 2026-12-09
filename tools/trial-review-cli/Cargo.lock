@@ -96,7 +96,6 @@ version = "0.1.0"
 dependencies = [
  "beacond",
  "data-encoding",
- "dirs",
  "serde",
  "serde_json",
  "uuid",

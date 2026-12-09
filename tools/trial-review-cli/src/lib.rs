@@ -11,12 +11,11 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use beacond::{
-    AccessOrigin, AppendixRequestDto, AutonomyProfile, EvaluationAttemptDto,
-    EvaluationAttemptStateDto, EvaluationAttemptSummaryDto, LocalErrorCode, LocalSupervisorClient,
-    LocalTransportError, MissionLifecycle, MissionView, OperatorSessionPhase,
-    OperatorSessionStatus, OutcomeCandidateDocumentDto, OutcomeCandidatePageDto,
-    PreparedOutcomeCandidateDto, ProjectSummary, ResidentAgentView, ReviewPreviewDto, SecretString,
-    StarterRole,
+    AppendixRequestDto, AutonomyProfile, EvaluationAttemptDto, EvaluationAttemptStateDto,
+    EvaluationAttemptSummaryDto, LocalErrorCode, LocalSupervisorClient, LocalTransportError,
+    MissionLifecycle, MissionView, OperatorSessionPhase, OperatorSessionStatus,
+    OutcomeCandidateDocumentDto, OutcomeCandidatePageDto, PreparedOutcomeCandidateDto,
+    ProjectSummary, ResidentAgentView, ReviewPreviewDto, StarterRole,
 };
 use uuid::Uuid;
 
@@ -43,16 +42,18 @@ pub struct ClientConfig {
 
 pub const USAGE: &str = "\
 Usage:
-  beacon-trial-review-cli [OPTIONS]
+  beacon-trial-review-cli (--runtime-dir PATH | --socket PATH --auth-token PATH) [OPTIONS]
 
 Disposable interactive operator CLI for the offline synthetic review request trial.
-Connects only to an authenticated Beacon local supervisor over its Unix socket.
+Connects only to a pre-unlocked, authenticated Beacon local supervisor at an explicit
+disposable route (never defaults to the normal XDG Beacon runtime).
 
-Options:
-  --runtime-dir PATH          Runtime directory containing beacond.sock and client.token
-                              (default: $XDG_DATA_HOME/dev.beacon.phase0/runtime)
-  --socket PATH               Override the supervisor Unix socket path
-  --auth-token PATH           Override the supervisor client.token path
+Required route (pass --runtime-dir OR both --socket and --auth-token):
+  --runtime-dir PATH          Disposable runtime directory holding beacond.sock and client.token
+  --socket PATH               Explicit disposable supervisor Unix socket path
+  --auth-token PATH           Explicit disposable supervisor client.token path
+
+Optional fault-observer socket routing:
   --first-submit-socket PATH  Route ONLY the first request_candidate_evaluation call to PATH
                               (for one-shot external acknowledgment observers); retries and
                               reads use --socket. Fails loudly if PATH is missing.
@@ -98,13 +99,26 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Clien
         return Err("--first-submit-socket and --submit-socket are mutually exclusive".to_owned());
     }
 
-    let base_runtime = match runtime_dir {
-        Some(path) => path,
-        None => default_runtime_dir()?,
+    let resolved_socket = match (socket_path, &runtime_dir) {
+        (Some(path), _) => path,
+        (None, Some(dir)) => dir.join("beacond.sock"),
+        (None, None) => {
+            return Err(
+                "an explicit disposable route is required: pass --runtime-dir PATH or both --socket PATH and --auth-token PATH"
+                    .to_owned(),
+            );
+        }
     };
-
-    let resolved_socket = socket_path.unwrap_or_else(|| base_runtime.join("beacond.sock"));
-    let resolved_token = auth_token_path.unwrap_or_else(|| base_runtime.join("client.token"));
+    let resolved_token = match (auth_token_path, &runtime_dir) {
+        (Some(path), _) => path,
+        (None, Some(dir)) => dir.join("client.token"),
+        (None, None) => {
+            return Err(
+                "an explicit disposable auth token is required: pass --auth-token PATH or --runtime-dir PATH"
+                    .to_owned(),
+            );
+        }
+    };
 
     let submit_mode = match (first_submit_socket, submit_socket) {
         (Some(path), None) => SubmitSocketMode::FirstSubmitOnly(path),
@@ -127,22 +141,11 @@ fn required_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result
     }
 }
 
-fn default_runtime_dir() -> Result<PathBuf, String> {
-    let base = dirs::data_local_dir().ok_or_else(|| {
-        "cannot resolve local Beacon data directory (set XDG_DATA_HOME or --runtime-dir)".to_owned()
-    })?;
-    Ok(base.join("dev.beacon.phase0").join("runtime"))
-}
-
 /// Narrow gateway over the authenticated supervisor socket. Production uses
 /// `SupervisorGateway` (backed by `beacond::LocalSupervisorClient`); unit tests
 /// substitute a deterministic in-memory double.
 pub trait TrialGateway {
     fn status(&mut self) -> Result<OperatorSessionStatus, LocalTransportError>;
-    fn authenticate_password(
-        &mut self,
-        password: SecretString,
-    ) -> Result<OperatorSessionStatus, LocalTransportError>;
     fn projects(&mut self) -> Result<Vec<ProjectSummary>, LocalTransportError>;
     fn missions(&mut self, project_id: Uuid) -> Result<Vec<MissionView>, LocalTransportError>;
     fn residents(&mut self) -> Result<Vec<ResidentAgentView>, LocalTransportError>;
@@ -243,14 +246,6 @@ fn ensure_unix_socket(path: &Path) -> Result<(), LocalTransportError> {
 impl TrialGateway for SupervisorGateway {
     fn status(&mut self) -> Result<OperatorSessionStatus, LocalTransportError> {
         self.connect_primary()?.status()
-    }
-
-    fn authenticate_password(
-        &mut self,
-        password: SecretString,
-    ) -> Result<OperatorSessionStatus, LocalTransportError> {
-        self.connect_primary()?
-            .authenticate_password(password, AccessOrigin::SameMachine)
     }
 
     fn projects(&mut self) -> Result<Vec<ProjectSummary>, LocalTransportError> {
@@ -455,7 +450,27 @@ pub fn verify_submitted_attempt(
     Ok(())
 }
 
-pub fn classify_request_error(error: &LocalTransportError) -> RequestErrorClass {
+/// Classify errors from read-only `prepare_candidate_evaluation`. Because preparation performs
+/// zero durable writes, `review_evidence_unavailable` can honestly report that no review request
+/// was submitted.
+pub fn classify_prepare_error(error: &LocalTransportError) -> RequestErrorClass {
+    match error {
+        LocalTransportError::Remote {
+            code: LocalErrorCode::ReviewEvidenceUnavailable,
+            ..
+        } => RequestErrorClass::DefiniteRefusal {
+            code: "review_evidence_unavailable",
+            message: "Required local evidence for this review could not be verified. No review request was submitted.".to_owned(),
+        },
+        other => classify_submit_error(other),
+    }
+}
+
+/// Classify errors from mutating `request_candidate_evaluation`. Because the supervisor's
+/// response encoder (`ResponseEnvelope::encode`) also projects post-commit over-ceiling responses
+/// to `review_evidence_unavailable`, that code CANNOT prove no request committed and must be
+/// treated as `UnknownOutcome` on submit.
+pub fn classify_submit_error(error: &LocalTransportError) -> RequestErrorClass {
     match error {
         LocalTransportError::Remote { code, .. } => match code {
             LocalErrorCode::EvaluationRequestPolicyUnresolved => RequestErrorClass::DefiniteRefusal {
@@ -490,9 +505,8 @@ pub fn classify_request_error(error: &LocalTransportError) -> RequestErrorClass 
                 code: "review_mission_mismatch",
                 message: "This candidate does not belong to the selected Mission. No review request was created.".to_owned(),
             },
-            LocalErrorCode::ReviewEvidenceUnavailable => RequestErrorClass::DefiniteRefusal {
-                code: "review_evidence_unavailable",
-                message: "Required local evidence for this review could not be verified. No review request was created.".to_owned(),
+            LocalErrorCode::ReviewEvidenceUnavailable => RequestErrorClass::UnknownOutcome {
+                detail: "supervisor returned review_evidence_unavailable; because post-commit response encoding can also emit this code, Beacon cannot confirm whether the review request was recorded".to_owned(),
             },
             LocalErrorCode::OutcomeCandidateNotFound | LocalErrorCode::EvaluationAttemptNotFound => {
                 RequestErrorClass::DefiniteRefusal {
@@ -640,7 +654,7 @@ fn list_all_candidates(
 }
 
 fn format_read_error(action: &str, error: &LocalTransportError) -> String {
-    match classify_request_error(error) {
+    match classify_prepare_error(error) {
         RequestErrorClass::DefiniteRefusal { code, message } => {
             format!("Could not {action} [{code}]: {message}")
         }
@@ -840,53 +854,19 @@ fn read_prompt_line<R: BufRead, W: Write>(
     Ok(Some(line.trim().to_owned()))
 }
 
-fn ensure_authenticated<G: TrialGateway, R: BufRead, W: Write>(
-    gateway: &mut G,
-    input: &mut R,
-    out: &mut W,
-) -> Result<bool, RunError> {
-    loop {
-        let status = gateway.status().map_err(|error| {
-            RunError::Session(format_read_error("check session status", &error))
-        })?;
-        match status.phase {
-            OperatorSessionPhase::Unlocked => return Ok(true),
-            OperatorSessionPhase::Locked => {
-                writeln!(
-                    out,
-                    "Beacon session is locked (not_authenticated). Enter 'u' to unlock with password or 'q' to quit."
-                )?;
-                match read_prompt_line(input, out, "Session [u/q]: ")?.as_deref() {
-                    Some("u") | Some("U") => {
-                        let Some(password) = read_prompt_line(input, out, "Owner password: ")?
-                        else {
-                            return Ok(false);
-                        };
-                        match gateway.authenticate_password(SecretString::new(password)) {
-                            Ok(new_status)
-                                if new_status.phase == OperatorSessionPhase::Unlocked =>
-                            {
-                                writeln!(out, "Session unlocked.")?;
-                                return Ok(true);
-                            }
-                            Ok(_) => {
-                                writeln!(out, "Session remains locked.")?;
-                            }
-                            Err(error) => {
-                                writeln!(out, "{}", format_read_error("unlock session", &error))?;
-                            }
-                        }
-                    }
-                    Some("q") | Some("Q") | None => return Ok(false),
-                    Some(_) => writeln!(out, "Enter 'u' to unlock or 'q' to quit.")?,
-                }
-            }
-            other => {
-                return Err(RunError::Session(format!(
-                    "Beacon session is not ready ({other:?}). Complete Owner setup and unlock Beacon first."
-                )));
-            }
-        }
+fn ensure_authenticated<G: TrialGateway>(gateway: &mut G) -> Result<(), RunError> {
+    let status = gateway
+        .status()
+        .map_err(|error| RunError::Session(format_read_error("check session status", &error)))?;
+    match status.phase {
+        OperatorSessionPhase::Unlocked => Ok(()),
+        OperatorSessionPhase::Locked => Err(RunError::Session(
+            "Beacon session is locked (not_authenticated). Pre-unlock the disposable supervisor before running this CLI."
+                .to_owned(),
+        )),
+        other => Err(RunError::Session(format!(
+            "Beacon session is not ready ({other:?}). Complete Owner setup and pre-unlock the disposable supervisor first."
+        ))),
     }
 }
 
@@ -1183,7 +1163,7 @@ fn run_candidate_screen<G: TrialGateway, R: BufRead, W: Write>(
                             });
                         }
                         Err(error) => {
-                            match classify_request_error(&error) {
+                            match classify_prepare_error(&error) {
                                 RequestErrorClass::DefiniteRefusal { code, message } => {
                                     writeln!(out, "\nRefused [{code}]: {message}")?;
                                 }
@@ -1299,7 +1279,7 @@ fn submit_and_recover<G: TrialGateway, R: BufRead, W: Write>(
                 write_attempt_details(out, &attempt, reviewer_names, Some(&intent.request_key))?;
                 return Ok(true);
             }
-            Err(error) => match classify_request_error(&error) {
+            Err(error) => match classify_submit_error(&error) {
                 RequestErrorClass::DefiniteRefusal { code, message } => {
                     writeln!(out, "\nRefused [{code}]: {message}")?;
                     return Ok(true);
@@ -1333,13 +1313,16 @@ fn submit_and_recover<G: TrialGateway, R: BufRead, W: Write>(
                         writeln!(out, "\nRecovery actions:")?;
                         writeln!(
                             out,
-                            "  1. Check recorded requests (read-only lookup without writing)"
+                            "  1. Inspect candidate history (read-only; cannot uniquely prove frozen requestKey)"
                         )?;
                         writeln!(
                             out,
-                            "  2. Retry same review request (exact frozen request key)"
+                            "  2. Retry same review request (authoritative same-key recovery)"
                         )?;
-                        writeln!(out, "  b. Return to candidate menu")?;
+                        writeln!(
+                            out,
+                            "  b. Return to candidate menu (outcome remains unknown)"
+                        )?;
                         writeln!(out, "  q. Quit")?;
 
                         let Some(action) = read_prompt_line(input, out, "Recovery [1/2/b/q]: ")?
@@ -1355,11 +1338,31 @@ fn submit_and_recover<G: TrialGateway, R: BufRead, W: Write>(
                                     candidate,
                                     reviewer_names,
                                 )? {
-                                    Ok(attempts) if !attempts.is_empty() => return Ok(true),
-                                    Ok(_) => {
+                                    Ok(attempts) => {
+                                        let matching = attempts
+                                            .iter()
+                                            .filter(|attempt| {
+                                                attempt.evaluator_resident_id
+                                                    == intent.evaluator_resident_id
+                                                    && attempt.evaluator_configuration_id
+                                                        == intent.evaluator_configuration_id
+                                            })
+                                            .count();
+                                        let unrelated = attempts.len().saturating_sub(matching);
+                                        if matching == 0 {
+                                            writeln!(
+                                                out,
+                                                "\nCandidate history has 0 attempts matching the held reviewer and configuration ({unrelated} unrelated history attempt(s) shown above)."
+                                            )?;
+                                        } else {
+                                            writeln!(
+                                                out,
+                                                "\nCandidate history shows {matching} attempt(s) matching the held reviewer and configuration ({unrelated} unrelated), but candidate readback does not carry requestKey and cannot uniquely prove the frozen request."
+                                            )?;
+                                        }
                                         writeln!(
                                             out,
-                                            "No recorded attempt found yet. You may retry the exact same request key or return."
+                                            "Outcome remains UNKNOWN. Choose 2 to resubmit the exact frozen request key for authoritative recovery, or 'b'/'q' to leave."
                                         )?;
                                     }
                                     Err(err) => {
@@ -1394,9 +1397,7 @@ pub fn run_interactive<G: TrialGateway, R: BufRead, W: Write>(
     writeln!(out, "{TRIAL_BANNER}")?;
     writeln!(out, "{NON_JUDGMENT_NOTICE}\n")?;
 
-    if !ensure_authenticated(gateway, input, out)? {
-        return Ok(());
-    }
+    ensure_authenticated(gateway)?;
 
     loop {
         let projects = match gateway.projects() {

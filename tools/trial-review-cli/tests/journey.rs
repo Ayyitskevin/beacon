@@ -4,17 +4,16 @@ use std::path::PathBuf;
 
 use beacon_trial_review_cli::{
     ClientConfig, NON_JUDGMENT_NOTICE, RequestErrorClass, SYNTHETIC_ATTEMPT_NOTICE,
-    SubmitSocketMode, SupervisorGateway, TRIAL_BANNER, TrialGateway, classify_request_error,
-    format_attempt_state, parse_args, run_interactive, verify_attempt_for_candidate,
-    verify_document_for_candidate, verify_request_key,
+    SubmitSocketMode, SupervisorGateway, TRIAL_BANNER, TrialGateway, classify_prepare_error,
+    classify_submit_error, format_attempt_state, parse_args, run_interactive,
+    verify_attempt_for_candidate, verify_document_for_candidate, verify_request_key,
 };
 use beacond::{
     AutonomyProfile, EvaluationAttemptDto, EvaluationAttemptStateDto, EvaluationAttemptSummaryDto,
     LocalErrorCode, LocalTransportError, MissionAdmissionActor, MissionLifecycle,
     MissionMemberView, MissionView, OperatorSessionPhase, OperatorSessionStatus,
     OutcomeCandidateDocumentDto, OutcomeCandidatePageDto, PreparedOutcomeCandidateDto,
-    ProjectSummary, ResidentAgentView, ResidentLifecycle, ReviewPreviewDto, SecretString,
-    StarterRole,
+    ProjectSummary, ResidentAgentView, ResidentLifecycle, ReviewPreviewDto, StarterRole,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -298,14 +297,6 @@ impl TrialGateway for FakeGateway {
         })
     }
 
-    fn authenticate_password(
-        &mut self,
-        _password: SecretString,
-    ) -> Result<OperatorSessionStatus, LocalTransportError> {
-        self.status_phase = OperatorSessionPhase::Unlocked;
-        self.status()
-    }
-
     fn projects(&mut self) -> Result<Vec<ProjectSummary>, LocalTransportError> {
         Ok(self.projects.clone())
     }
@@ -517,17 +508,77 @@ fn lost_ack_renders_unknown_zero_auto_retry_and_same_key_retry_recovers_attempt(
 }
 
 #[test]
-fn lost_ack_recovery_via_read_only_lookup_recovers_without_second_write() {
+fn lost_ack_read_only_history_with_other_reviewer_keeps_outcome_unknown_until_same_key_retry() {
     let (mut gw, _, _, reviewer_id, reviewer_config_id, _, candidate) = FakeGateway::sample();
-    let attempt_id = Uuid::from_u128(300);
+    let unrelated_attempt_id = Uuid::from_u128(301);
+    let other_resident_id = Uuid::from_u128(888);
+    let other_config_id = Uuid::from_u128(889);
+    // Pre-existing valid attempt on the SAME candidate, but for a DIFFERENT reviewer and config.
+    gw.attempts.push(make_attempt(
+        unrelated_attempt_id,
+        &candidate,
+        other_resident_id,
+        other_config_id,
+        EvaluationAttemptStateDto::ResponseRetained,
+        false,
+    ));
+
+    let true_attempt_id = Uuid::from_u128(302);
     let key = digest_hex('5');
+    gw.prepare_results.push_back(Ok(key.clone()));
+    gw.request_results
+        .push_back(Err(LocalTransportError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "suppressed ack",
+        ))));
+    gw.request_results.push_back(Ok(make_attempt(
+        true_attempt_id,
+        &candidate,
+        reviewer_id,
+        reviewer_config_id,
+        EvaluationAttemptStateDto::ResponseRetained,
+        false,
+    )));
+
+    // Project 1 -> Mission 1 -> Candidate 1 -> Request (2) -> Reviewer 1 -> Confirm y ->
+    // Lost ack -> Recovery 1 (read-only history must NOT end recovery!) ->
+    // Recovery 2 (authoritative same-key retry) -> Quit
+    let mut input = Cursor::new(b"1\n1\n1\n2\n1\ny\n1\n2\nq\n".as_slice());
+    let mut output = Vec::new();
+    run_interactive(&mut gw, &mut input, &mut output).expect("recovery completes cleanly");
+    let text = String::from_utf8(output).expect("utf8 output");
+
+    assert!(text.contains("OUTCOME UNKNOWN — INCOMPLETE LOCAL REPLY"));
+    assert!(text.contains(&unrelated_attempt_id.to_string()));
+    assert!(
+        text.contains(
+            "Candidate history has 0 attempts matching the held reviewer and configuration (1 unrelated history attempt(s) shown above)."
+        )
+    );
+    assert!(text.contains("Outcome remains UNKNOWN."));
+    assert_eq!(
+        text.matches("Recovery [1/2/b/q]:").count(),
+        2,
+        "unrelated history attempt must not dismiss the recovery prompt"
+    );
+    assert!(text.contains(&true_attempt_id.to_string()));
+    assert_eq!(gw.prepare_calls.len(), 1);
+    assert_eq!(gw.request_calls.len(), 2);
+    assert_eq!(gw.request_calls[0].3, key);
+    assert_eq!(gw.request_calls[1].3, key);
+}
+
+#[test]
+fn lost_ack_read_only_history_with_matching_reviewer_still_stays_unknown_without_request_key() {
+    let (mut gw, _, _, reviewer_id, reviewer_config_id, _, candidate) = FakeGateway::sample();
+    let attempt_id = Uuid::from_u128(305);
+    let key = digest_hex('6');
     gw.prepare_results.push_back(Ok(key));
     gw.request_results
         .push_back(Err(LocalTransportError::Io(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "suppressed ack",
         ))));
-    // Simulate supervisor already having committed the attempt before the ack was dropped.
     gw.attempts.push(make_attempt(
         attempt_id,
         &candidate,
@@ -538,19 +589,75 @@ fn lost_ack_recovery_via_read_only_lookup_recovers_without_second_write() {
     ));
 
     // Project 1 -> Mission 1 -> Candidate 1 -> Request (2) -> Reviewer 1 -> Confirm y ->
-    // Lost ack -> Recovery 1 (Check recorded requests read-only) -> Quit
+    // Lost ack -> Recovery 1 (inspect history) -> second recovery prompt still shown -> Quit (q)
     let mut input = Cursor::new(b"1\n1\n1\n2\n1\ny\n1\nq\n".as_slice());
     let mut output = Vec::new();
-    run_interactive(&mut gw, &mut input, &mut output).expect("read-only recovery succeeds");
+    run_interactive(&mut gw, &mut input, &mut output).expect("inspection exits cleanly");
     let text = String::from_utf8(output).expect("utf8 output");
 
-    assert!(text.contains("OUTCOME UNKNOWN — INCOMPLETE LOCAL REPLY"));
     assert!(text.contains(&attempt_id.to_string()));
+    assert!(
+        text.contains("does not carry requestKey and cannot uniquely prove the frozen request")
+    );
+    assert_eq!(
+        text.matches("Recovery [1/2/b/q]:").count(),
+        2,
+        "candidate readback lacks requestKey so recovery prompt must remain active"
+    );
     assert_eq!(
         gw.request_calls.len(),
         1,
-        "read-only recovery must not issue a second write"
+        "read-only history inspection must not issue a second write"
     );
+}
+
+#[test]
+fn submit_review_evidence_unavailable_is_unknown_while_prepare_refuses_definitely() {
+    let (mut gw, _, _, reviewer_id, reviewer_config_id, _, candidate) = FakeGateway::sample();
+    let attempt_id = Uuid::from_u128(310);
+    let key = digest_hex('8');
+
+    // First attempt: prepare returns ReviewEvidenceUnavailable -> definite pre-submit refusal.
+    gw.prepare_results
+        .push_back(Err(LocalTransportError::Remote {
+            code: LocalErrorCode::ReviewEvidenceUnavailable,
+            retry_after_ms: None,
+        }));
+    // Second attempt: prepare succeeds, submit returns ReviewEvidenceUnavailable (which the
+    // supervisor response encoder can emit AFTER commit on over-ceiling projection) -> must be
+    // treated as UNKNOWN outcome with exact same-key retry recovery.
+    gw.prepare_results.push_back(Ok(key.clone()));
+    gw.request_results
+        .push_back(Err(LocalTransportError::Remote {
+            code: LocalErrorCode::ReviewEvidenceUnavailable,
+            retry_after_ms: None,
+        }));
+    gw.request_results.push_back(Ok(make_attempt(
+        attempt_id,
+        &candidate,
+        reviewer_id,
+        reviewer_config_id,
+        EvaluationAttemptStateDto::ResponseRetained,
+        false,
+    )));
+
+    // Project 1 -> Mission 1 -> Candidate 1 ->
+    // Action 2 -> Reviewer 1 (prepare fails definitely) ->
+    // Action 2 -> Reviewer 1 -> Confirm y (submit returns ReviewEvidenceUnavailable -> UNKNOWN) ->
+    // Recovery 2 (retry exact same key) -> Quit
+    let mut input = Cursor::new(b"1\n1\n1\n2\n1\n2\n1\ny\n2\nq\n".as_slice());
+    let mut output = Vec::new();
+    run_interactive(&mut gw, &mut input, &mut output).expect("ambiguous submit recovers");
+    let text = String::from_utf8(output).expect("utf8 output");
+
+    assert!(text.contains("Refused [review_evidence_unavailable]: Required local evidence for this review could not be verified. No review request was submitted."));
+    assert!(text.contains("OUTCOME UNKNOWN — INCOMPLETE LOCAL REPLY"));
+    assert!(text.contains("post-commit response encoding can also emit this code"));
+    assert!(!text.contains("No review request was created"));
+    assert!(text.contains(&attempt_id.to_string()));
+    assert_eq!(gw.request_calls.len(), 2);
+    assert_eq!(gw.request_calls[0].3, key);
+    assert_eq!(gw.request_calls[1].3, key);
 }
 
 #[test]
@@ -638,19 +745,20 @@ fn default_build_policy_unresolved_and_self_review_refuse_before_submit() {
 }
 
 #[test]
-fn locked_session_unlocks_through_supervisor_and_proceeds() {
+fn locked_session_refuses_without_prompting_for_password() {
     let (mut gw, _, _, _, _, _, _) = FakeGateway::sample();
     gw.status_phase = OperatorSessionPhase::Locked;
 
-    // Unlock (u) -> password -> Quit at Projects
-    let mut input = Cursor::new(b"u\ncorrect-horse-battery\nq\n".as_slice());
+    let mut input = Cursor::new(b"".as_slice());
     let mut output = Vec::new();
-    run_interactive(&mut gw, &mut input, &mut output).expect("unlock flow succeeds");
+    let err = run_interactive(&mut gw, &mut input, &mut output)
+        .expect_err("locked session must refuse and require pre-unlock");
     let text = String::from_utf8(output).expect("utf8 output");
 
-    assert!(text.contains("Beacon session is locked (not_authenticated)"));
-    assert!(text.contains("Session unlocked."));
-    assert!(text.contains("Sample Project"));
+    assert!(err.to_string().contains("not_authenticated"));
+    assert!(err.to_string().contains("Pre-unlock"));
+    assert!(!text.contains("Owner password:"));
+    assert!(!text.contains("Sample Project"));
 }
 
 #[test]
@@ -683,11 +791,11 @@ fn identity_validators_refuse_cross_mission_and_malformed_keys() {
 
 #[test]
 fn refusal_classifier_keeps_absent_opaque_and_unknown_neutral() {
-    let absent_candidate = classify_request_error(&LocalTransportError::Remote {
+    let absent_candidate = classify_submit_error(&LocalTransportError::Remote {
         code: LocalErrorCode::OutcomeCandidateNotFound,
         retry_after_ms: None,
     });
-    let absent_attempt = classify_request_error(&LocalTransportError::Remote {
+    let absent_attempt = classify_submit_error(&LocalTransportError::Remote {
         code: LocalErrorCode::EvaluationAttemptNotFound,
         retry_after_ms: None,
     });
@@ -702,11 +810,10 @@ fn refusal_classifier_keeps_absent_opaque_and_unknown_neutral() {
         LocalErrorCode::ReviewSelfRefused,
         LocalErrorCode::ReviewReviewerNotAdmitted,
         LocalErrorCode::ReviewMissionMismatch,
-        LocalErrorCode::ReviewEvidenceUnavailable,
         LocalErrorCode::NotAuthenticated,
     ] {
         assert!(matches!(
-            classify_request_error(&LocalTransportError::Remote {
+            classify_submit_error(&LocalTransportError::Remote {
                 code,
                 retry_after_ms: None
             }),
@@ -714,15 +821,34 @@ fn refusal_classifier_keeps_absent_opaque_and_unknown_neutral() {
         ));
     }
 
+    // ReviewEvidenceUnavailable is definite on read-only prepare, unknown on mutating submit.
     assert!(matches!(
-        classify_request_error(&LocalTransportError::Io(io::Error::new(
+        classify_prepare_error(&LocalTransportError::Remote {
+            code: LocalErrorCode::ReviewEvidenceUnavailable,
+            retry_after_ms: None,
+        }),
+        RequestErrorClass::DefiniteRefusal {
+            code: "review_evidence_unavailable",
+            ..
+        }
+    ));
+    assert!(matches!(
+        classify_submit_error(&LocalTransportError::Remote {
+            code: LocalErrorCode::ReviewEvidenceUnavailable,
+            retry_after_ms: None,
+        }),
+        RequestErrorClass::UnknownOutcome { .. }
+    ));
+
+    assert!(matches!(
+        classify_submit_error(&LocalTransportError::Io(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "eof"
         ))),
         RequestErrorClass::UnknownOutcome { .. }
     ));
     assert!(matches!(
-        classify_request_error(&LocalTransportError::Protocol),
+        classify_submit_error(&LocalTransportError::Protocol),
         RequestErrorClass::UnknownOutcome { .. }
     ));
 
@@ -734,7 +860,29 @@ fn refusal_classifier_keeps_absent_opaque_and_unknown_neutral() {
 }
 
 #[test]
-fn parse_args_and_missing_first_submit_socket_fail_loudly() {
+fn parse_args_requires_explicit_disposable_route_and_rejects_defaults() {
+    // No arguments must fail (never fall back to the normal XDG Beacon runtime).
+    assert!(parse_args(std::iter::empty::<String>()).is_err());
+
+    // Partial explicit routes must fail.
+    assert!(parse_args(["--socket".to_owned(), "/tmp/real.sock".to_owned()]).is_err());
+    assert!(parse_args(["--auth-token".to_owned(), "/tmp/client.token".to_owned()]).is_err());
+
+    // Explicit --runtime-dir succeeds and resolves both paths under it.
+    let from_dir = parse_args(["--runtime-dir".to_owned(), "/tmp/disposable".to_owned()])
+        .expect("runtime-dir valid")
+        .expect("config");
+    assert_eq!(
+        from_dir.socket_path,
+        PathBuf::from("/tmp/disposable/beacond.sock")
+    );
+    assert_eq!(
+        from_dir.auth_token_path,
+        PathBuf::from("/tmp/disposable/client.token")
+    );
+    assert_eq!(from_dir.submit_socket, SubmitSocketMode::Primary);
+
+    // Explicit --socket + --auth-token + --first-submit-socket succeeds.
     let parsed = parse_args([
         "--socket".to_owned(),
         "/tmp/real.sock".to_owned(),
@@ -753,6 +901,8 @@ fn parse_args_and_missing_first_submit_socket_fail_loudly() {
     );
 
     let conflict = parse_args([
+        "--runtime-dir".to_owned(),
+        "/tmp/disposable".to_owned(),
         "--first-submit-socket".to_owned(),
         "/tmp/a.sock".to_owned(),
         "--submit-socket".to_owned(),
