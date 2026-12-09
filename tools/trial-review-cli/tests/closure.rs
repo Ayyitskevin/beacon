@@ -912,9 +912,11 @@ fn real_unix_socket_closure_wire_and_first_close_socket_and_ordinary_refusal() {
         "acceptedReason": null
     });
     let mut closed_loss = base_loss.clone();
+    let seq2_acceptance_digest = digest_hex('c');
     closed_loss["state"] = json!("interrupted");
     closed_loss["acceptedUnclosed"] = json!(true);
     closed_loss["canAccept"] = json!(false);
+    closed_loss["acceptanceDigest"] = json!(seq2_acceptance_digest);
     closed_loss["acceptedAtMs"] = json!(1_765_200_010_000u64);
     closed_loss["acceptedReason"] = json!("Operator confirmed local loss");
 
@@ -980,6 +982,7 @@ fn real_unix_socket_closure_wire_and_first_close_socket_and_ordinary_refusal() {
         .expect("inspect succeeds");
     assert!(inspected.can_accept);
     assert_eq!(inspected.loss_cause, Some(LossCauseDto::SupervisorLost));
+    assert_eq!(inspected.acceptance_digest, None);
 
     let first_close_err = gw
         .close_candidate_evaluation_loss(
@@ -1006,6 +1009,10 @@ fn real_unix_socket_closure_wire_and_first_close_socket_and_ordinary_refusal() {
     assert_eq!(retried.state, EvaluationAttemptStateDto::Interrupted);
     assert!(retried.accepted_unclosed);
     assert!(!retried.can_accept);
+    assert_eq!(
+        retried.acceptance_digest.as_deref(),
+        Some(seq2_acceptance_digest.as_str())
+    );
     prim_thread.join().expect("primary done");
     let _ = fs::remove_dir_all(&dir);
 

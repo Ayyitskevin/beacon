@@ -705,6 +705,9 @@ fn displays_old_and_new_tuple_material_changes_duplicate_risk_and_requires_manua
     run_interactive(&mut gw, &mut input, &mut output).expect("successor flow succeeds");
     let text = String::from_utf8(output).expect("utf8");
 
+    // Uses server-emitted acceptanceDigest directly with zero manual digest prompt
+    assert!(!text.contains("Paste"));
+    assert!(!text.contains("acceptanceDigest ["));
     // Old tuple shown
     assert!(text.contains("Old (Accepted-Unclosed Predecessor) Tuple"));
     assert!(text.contains(&format!("Predecessor Attempt ID: {pred_id}")));
@@ -832,6 +835,9 @@ fn missing_reply_on_successor_dispatch_shows_unknown_zero_auto_retry_and_same_ke
 
     assert!(text.contains("SUCCESSOR OUTCOME UNKNOWN — INCOMPLETE LOCAL REPLY"));
     assert!(text.contains("No automatic retry was made."));
+    assert!(text.contains(
+        "recovers the existing successor if committed, or performs its first dispatch if the earlier call did not commit"
+    ));
     assert!(text.contains("remains UNKNOWN until retried with the same key"));
     assert!(text.contains("Linked Successor Review Request Recorded"));
     assert_eq!(gw.request_successor_calls.len(), 2);
@@ -839,15 +845,13 @@ fn missing_reply_on_successor_dispatch_shows_unknown_zero_auto_retry_and_same_ke
 }
 
 #[test]
-fn fallback_acceptance_digest_prompt_rejects_observed_loss_digest_and_accepts_seq2_digest() {
+fn missing_acceptance_digest_stops_cleanly_without_prompt_or_prepare_or_dispatch() {
     let pred_id = Uuid::from_u128(708);
     let pred_key = digest_hex('7');
-    let succ_key = digest_hex('8');
     let loss_digest = digest_hex('d');
-    let seq2_acceptance_digest = digest_hex('c');
     let (mut gw, ids) =
         SuccessorFakeGateway::new(pred_id, EvaluationAttemptStateDto::Interrupted, true);
-    // Simulate current owner view without acceptanceDigest field.
+    // Simulate older supervisor response (or ineligible successor attempt) without acceptanceDigest.
     let loss_without_digest = make_accepted_loss(
         ids.workspace_id,
         &ids.candidate,
@@ -859,32 +863,35 @@ fn fallback_acceptance_digest_prompt_rejects_observed_loss_digest_and_accepts_se
         None,
         "Accepted without wire acceptanceDigest",
     );
-    let successor_view = make_successor_view(
+    // Also check a malformed/aliased acceptanceDigest equal to observedLossDigest is refused.
+    let aliased_digest_loss = make_accepted_loss(
+        ids.workspace_id,
+        &ids.candidate,
         pred_id,
+        ids.reviewer_a_id,
+        ids.reviewer_a_cfg,
         &pred_key,
-        &seq2_acceptance_digest,
-        &succ_key,
-        &["evaluator"],
+        &loss_digest,
+        Some(&loss_digest),
+        "Accepted with aliased digest",
     );
 
-    gw.inspect_results
-        .push_back(Ok(loss_without_digest.clone()));
     gw.inspect_results.push_back(Ok(loss_without_digest));
-    gw.prepare_successor_results.push_back(Ok(successor_view));
+    gw.inspect_results.push_back(Ok(aliased_digest_loss));
 
-    // Attempt 1: paste observed_loss_digest (refused before prepare!).
-    // Attempt 2: paste seq-2 acceptanceDigest -> pick rev 2 -> cancel at confirm.
-    let script = format!("1\n1\n1\n6\n1\n{loss_digest}\n6\n1\n{seq2_acceptance_digest}\n2\n\nq\n");
-    let mut input = Cursor::new(script.into_bytes());
+    // Action 6 -> pred 1 (missing acceptanceDigest -> stops immediately)
+    // Action 6 -> pred 1 (aliased acceptanceDigest == observedLossDigest -> refused immediately) -> Quit
+    let mut input = Cursor::new(b"1\n1\n1\n6\n1\n6\n1\nq\n".as_slice());
     let mut output = Vec::new();
-    run_interactive(&mut gw, &mut input, &mut output).expect("fallback prompt handled");
+    run_interactive(&mut gw, &mut input, &mut output).expect("missing digest stops cleanly");
     let text = String::from_utf8(output).expect("utf8");
 
-    assert!(text.contains(
-        "matches observedLossDigest (seq-1 loss) rather than the sequence-2 acceptanceDigest"
-    ));
-    assert_eq!(gw.prepare_successor_calls.len(), 1);
-    assert_eq!(gw.prepare_successor_calls[0].1, seq2_acceptance_digest);
+    assert!(text.contains("Successor preparation is unavailable on this supervisor build"));
+    assert!(text.contains("No successor request was prepared or dispatched."));
+    assert!(text.contains("acceptanceDigest matched observedLossDigest"));
+    assert!(!text.contains("Paste"));
+    assert!(!text.contains(SUCCESSOR_CONFIRM_KEYWORD));
+    assert!(gw.prepare_successor_calls.is_empty());
     assert!(gw.request_successor_calls.is_empty());
 }
 

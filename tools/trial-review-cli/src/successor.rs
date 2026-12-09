@@ -816,41 +816,20 @@ pub fn run_successor_flow<G: TrialGateway, R: BufRead, W: Write>(
         return Ok(true);
     }
 
-    let acceptance_digest = match &pred_loss.acceptance_digest {
-        Some(digest) => digest.clone(),
-        None => {
-            writeln!(
-                out,
-                "\nNote: inspect_candidate_evaluation_loss did not expose acceptanceDigest on this supervisor revision."
-            )?;
-            writeln!(
-                out,
-                "Paste the verified 64-hex sequence-2 acceptance digest from the closure receipt (do NOT paste observedLossDigest; blank cancels):"
-            )?;
-            let Some(entered) =
-                read_prompt_line(input, out, "Predecessor acceptanceDigest [64-hex/blank]: ")?
-            else {
-                return Ok(false);
-            };
-            let trimmed = entered.trim();
-            if trimmed.is_empty() {
-                writeln!(out, "Successor flow cancelled (no write performed).")?;
-                return Ok(true);
-            }
-            if let Err(err) = verify_hex_sha256("predecessorAcceptanceDigest", trimmed) {
-                writeln!(out, "Refused: {err}. Successor dispatch is omitted.")?;
-                return Ok(true);
-            }
-            if pred_loss.observed_loss_digest.as_deref() == Some(trimmed) {
-                writeln!(
-                    out,
-                    "Refused: entered digest matches observedLossDigest (seq-1 loss) rather than the sequence-2 acceptanceDigest. Successor dispatch is omitted."
-                )?;
-                return Ok(true);
-            }
-            trimmed.to_owned()
-        }
+    let Some(acceptance_digest) = pred_loss.acceptance_digest.clone() else {
+        writeln!(
+            out,
+            "\nSuccessor preparation is unavailable on this supervisor build or predecessor record: inspect_candidate_evaluation_loss did not emit a verified acceptanceDigest (older supervisor builds or successor attempts are ineligible). No successor request was prepared or dispatched."
+        )?;
+        return Ok(true);
     };
+    if pred_loss.observed_loss_digest.as_deref() == Some(acceptance_digest.as_str()) {
+        writeln!(
+            out,
+            "\nRefused mismatched predecessor loss view: acceptanceDigest matched observedLossDigest (seq-1 loss). Successor dispatch is omitted."
+        )?;
+        return Ok(true);
+    }
 
     // Select target reviewer & configuration for the target candidate via read-only review preview.
     let preview = match gateway.review_preview(
@@ -1107,7 +1086,7 @@ fn dispatch_successor_and_recover<G: TrialGateway, R: BufRead, W: Write>(
                         writeln!(out, "\nSuccessor recovery actions:")?;
                         writeln!(
                             out,
-                            "  1. Retry the SAME successor request key (idempotent replay / readback)"
+                            "  1. Retry the SAME approved successor request key (recovers the existing successor if committed, or performs its first dispatch if the earlier call did not commit; single-key binding prevents a second admission)"
                         )?;
                         writeln!(
                             out,
