@@ -52,6 +52,7 @@ pub(super) struct VerifiedLoss {
 
 #[derive(Debug)]
 pub(super) struct VerifiedAcceptance {
+    pub(super) digest: String,
     pub(super) reason: String,
     pub(super) recorded_at_ms: i64,
 }
@@ -688,6 +689,7 @@ fn verify_loss_state(
             (
                 attempt,
                 Some(VerifiedAcceptance {
+                    digest: terminal_digest,
                     reason: evidence.reason,
                     recorded_at_ms: ended,
                 }),

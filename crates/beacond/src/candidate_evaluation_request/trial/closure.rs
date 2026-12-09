@@ -30,6 +30,8 @@ pub(crate) struct EvaluationLossView {
     lost_at_ms: Option<i64>,
     loss_cause: Option<LossCause>,
     observed_loss_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acceptance_digest: Option<String>,
     last_verified_observation: Option<LastObservation>,
     accepted_at_ms: Option<i64>,
     accepted_reason: Option<String>,
@@ -82,6 +84,9 @@ fn project(store: &SyntheticReviewStore, held: &Held) -> EvaluationLossView {
         lost_at_ms: loss.map(|local| local.recorded_at_ms),
         loss_cause: loss.and_then(|local| local.cause),
         observed_loss_digest: loss.map(|local| local.digest.clone()),
+        acceptance_digest: acceptance
+            .filter(|_| admission.successor.is_none())
+            .map(|decision| decision.digest.clone()),
         last_verified_observation: loss.map(|local| local.last_observation),
         accepted_at_ms: acceptance.map(|decision| decision.recorded_at_ms),
         accepted_reason: acceptance.map(|decision| decision.reason.clone()),

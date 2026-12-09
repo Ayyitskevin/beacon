@@ -3,6 +3,11 @@
 //! (`BEACON_SUCCESSOR_TEST_SELECTORS`); they are ignored in the ordinary feature suite.
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    io::{Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+};
 
 use super::successor::{SuccessorGrant, SuccessorLink, changed, verify_link};
 use super::*;
@@ -401,6 +406,7 @@ fn accepted_predecessor(fixture: &Fixture, dispatch: bool) -> Accepted {
             .unwrap();
     assert_eq!(loss["state"], "unconfirmed");
     assert_eq!(loss["canAccept"], true);
+    assert!(loss.get("acceptanceDigest").is_none());
     let closed = service
         .close_evaluation_loss(
             Some(&store),
@@ -410,7 +416,8 @@ fn accepted_predecessor(fixture: &Fixture, dispatch: bool) -> Accepted {
             true,
         )
         .unwrap();
-    assert_eq!(serde_json::to_value(closed).unwrap()["acceptedUnclosed"], true);
+    let closed = serde_json::to_value(closed).unwrap();
+    assert_eq!(closed["acceptedUnclosed"], true);
     let acceptance: String = store
         .open_store_connection()
         .unwrap()
@@ -421,6 +428,8 @@ fn accepted_predecessor(fixture: &Fixture, dispatch: bool) -> Accepted {
             |row| row.get(0),
         )
         .unwrap();
+    assert_eq!(closed["acceptanceDigest"], acceptance);
+    assert_ne!(closed["acceptanceDigest"], loss["observedLossDigest"]);
     assert_eq!(peer_attempts(&root).len(), usize::from(dispatch));
     Accepted {
         root,
@@ -650,6 +659,25 @@ fn remote_code<T: std::fmt::Debug>(result: Result<T, LocalTransportError>) -> Lo
     }
 }
 
+fn loss_over_socket(socket: &Path, token: &Path, kind: &str, command: Value) -> Value {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request =
+        json!({"protocol": 1, "token": fs::read_to_string(token).unwrap(), "command": command});
+    stream
+        .write_all(&serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["result"]["kind"], kind);
+    reply["result"]["loss"].clone()
+}
+
 /// Two tuples submitted at once over the real socket: the accepted predecessor's stable key and the
 /// separately granted successor, plus an identical-intent successor and the ordinary path for the
 /// successor tuple. The peer witness and owner rows must show exactly one new linked admission and
@@ -795,6 +823,34 @@ fn overlap_case(dispatched_before_loss: bool) {
         )
         .unwrap();
     assert_eq!((again.attempt_id, link), (successor_id, prepared.clone()));
+    let inspected = loss_over_socket(
+        &socket,
+        &token,
+        "inspect_candidate_evaluation_loss",
+        json!({"name": "inspect_candidate_evaluation_loss", "attemptId": a.predecessor}),
+    );
+    assert_eq!(inspected["attemptId"], json!(a.predecessor));
+    assert_eq!(inspected["acceptanceDigest"], a.acceptance);
+    assert_ne!(
+        inspected["acceptanceDigest"],
+        inspected["observedLossDigest"]
+    );
+    let closed = loss_over_socket(
+        &socket,
+        &token,
+        "close_candidate_evaluation_loss",
+        json!({"name": "close_candidate_evaluation_loss", "attemptId": a.predecessor,
+          "observedLossDigest": inspected["observedLossDigest"], "reason": REASON, "confirmed": true}),
+    );
+    assert_eq!(closed, inspected);
+    let other = loss_over_socket(
+        &socket,
+        &token,
+        "inspect_candidate_evaluation_loss",
+        json!({"name": "inspect_candidate_evaluation_loss", "attemptId": successor_id}),
+    );
+    assert_eq!(other["state"], "response_retained");
+    assert!(other.get("acceptanceDigest").is_none());
     assert_eq!(
         client
             .prepare_successor_candidate_evaluation(a.predecessor, &a.acceptance, &sibling, ev, cfg)
