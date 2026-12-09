@@ -15,11 +15,11 @@ use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::reader::{Held, by_key, load};
+use super::reader::{Held, by_key, load_original};
 use super::{
-    ADMISSION_CODEC, Admission, AdmittedTask, DEADLINE_MS, Error, FileIdentity, RequestIdentity, State,
-    SyntheticGrant, SyntheticReviewStore, admit_within, digest_bytes, invalid_io, raw_digest,
-    selected, start_task, started, to_bytes,
+    ADMISSION_CODEC, Admission, AdmittedTask, DEADLINE_MS, Error, FileIdentity, RequestIdentity,
+    State, SyntheticGrant, SyntheticReviewStore, admit_within, digest_bytes, invalid_io,
+    raw_digest, selected, start_task, started, to_bytes,
 };
 use crate::candidate_evaluation::{CandidateEvaluationService, ProvenCandidate};
 use crate::candidate_evaluation_request::{EvaluationAttempt, EvaluationSuccessor};
@@ -239,7 +239,8 @@ pub(super) fn verify_link(tx: &Transaction<'_>, admission: &Admission) -> Result
         return Ok(());
     };
     let workspace = admission.identity.workspace;
-    let predecessor = load(tx, workspace, link.predecessor_attempt)?.ok_or(Error::EvidenceUnavailable)?;
+    let predecessor = load_original(tx, workspace, link.predecessor_attempt)?
+        .ok_or(Error::EvidenceUnavailable)?;
     let (acceptance_digest, accepted_at) =
         acceptance(tx, &predecessor).map_err(|_| Error::EvidenceUnavailable)?;
     let prior = &predecessor.admission;
@@ -318,8 +319,8 @@ fn bind(
     if grant.store != store.identity {
         return Err(Error::PolicyUnresolved);
     }
-    let predecessor =
-        load(tx, service.workspace_id, predecessor_attempt)?.ok_or(Error::AttemptNotFound)?;
+    let predecessor = load_original(tx, service.workspace_id, predecessor_attempt)?
+        .ok_or(Error::AttemptNotFound)?;
     if predecessor.admission.grant.store != store.identity {
         return Err(Error::EvidenceUnavailable);
     }

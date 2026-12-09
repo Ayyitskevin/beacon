@@ -95,6 +95,8 @@ pub use disk_encryption::{
     SystemView, disk_encryption_detection_candidate_for_test, live_data_encryption_for_test,
     render_conclusion,
 };
+#[cfg(feature = "synthetic-evaluation-trial")]
+pub use local_transport::EvaluationSuccessorDto;
 pub use local_transport::{
     AppendixRequestDto, CandidateDocumentFault, EvaluationAttemptDto, EvaluationAttemptJudgmentDto,
     EvaluationAttemptStateDto, EvaluationAttemptSummaryDto, LocalErrorCode, LocalServerConfig,
@@ -102,8 +104,6 @@ pub use local_transport::{
     OutcomeCandidatePageDto, PostPreparationFault, PreparedOutcomeCandidateDto, ReviewPreviewDto,
     initialize_local_auth_token,
 };
-#[cfg(feature = "synthetic-evaluation-trial")]
-pub use local_transport::EvaluationSuccessorDto;
 #[cfg(unix)]
 pub use recent_receipts::{
     DEFAULT_RECENT_RUN_WINDOW, MAX_RECENT_RUN_WINDOW, RecentReceipt, RecentReceiptError,

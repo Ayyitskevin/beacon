@@ -95,11 +95,29 @@ struct AdmissionRow {
     event: i64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ADMISSION_READS: std::cell::RefCell<Option<Vec<Uuid>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn observe_admission_reads<T>(read: impl FnOnce() -> T) -> (T, Vec<Uuid>) {
+    ADMISSION_READS.with(|reads| assert!(reads.replace(Some(Vec::new())).is_none()));
+    let result = read();
+    (result, ADMISSION_READS.with(|reads| reads.take().unwrap()))
+}
+
 fn load_admission_row(
     transaction: &Transaction<'_>,
     workspace: Uuid,
     attempt: Uuid,
 ) -> Result<Option<AdmissionRow>, Error> {
+    #[cfg(test)]
+    ADMISSION_READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut() {
+            reads.push(attempt);
+        }
+    });
     let workspace = workspace.to_string();
     let attempt = attempt.to_string();
     // Read sizes before allocating any untrusted payload or projection. The second query shares
@@ -428,6 +446,38 @@ pub(super) fn load(
     workspace: Uuid,
     attempt: Uuid,
 ) -> Result<Option<Held>, Error> {
+    let held = load_local(transaction, workspace, attempt, AttemptRole::Selected)?;
+    if let Some(held) = &held {
+        super::successor::verify_link(transaction, &held.admission)?;
+    }
+    Ok(held)
+}
+
+/// Verify the predecessor's own admission and evidence, never its predecessor link.
+pub(super) fn load_original(
+    transaction: &Transaction<'_>,
+    workspace: Uuid,
+    attempt: Uuid,
+) -> Result<Option<Held>, Error> {
+    load_local(
+        transaction,
+        workspace,
+        attempt,
+        AttemptRole::OriginalPredecessor,
+    )
+}
+
+enum AttemptRole {
+    Selected,
+    OriginalPredecessor,
+}
+
+fn load_local(
+    transaction: &Transaction<'_>,
+    workspace: Uuid,
+    attempt: Uuid,
+    role: AttemptRole,
+) -> Result<Option<Held>, Error> {
     let Some(row) = load_admission_row(transaction, workspace, attempt)? else {
         let orphan: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE workspace_id=?1 AND kind IN
@@ -443,6 +493,9 @@ pub(super) fn load(
         };
     };
     let admission = verify_admission(&row, workspace, attempt)?;
+    if matches!(role, AttemptRole::OriginalPredecessor) && admission.successor.is_some() {
+        return Err(Error::EvidenceUnavailable);
+    }
     verify_event(
         transaction,
         &admission,
@@ -469,7 +522,6 @@ pub(super) fn load(
         &state,
         ended,
     )?;
-    super::successor::verify_link(transaction, &admission)?;
     Ok(Some(Held {
         admission,
         packet,

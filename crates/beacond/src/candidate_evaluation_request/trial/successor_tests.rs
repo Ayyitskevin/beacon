@@ -105,7 +105,10 @@ fn successor_grant_is_bound_to_one_store_and_a_distinct_grant() {
         (grant_text(store, id, json!({})), Some(&original)),
         (grant_text(store, Uuid::nil(), json!({})), None),
         (grant_text(store, id, json!({"version": 2})), None),
-        (grant_text(store, id, json!({"manifestDigest": "A".repeat(64)})), None),
+        (
+            grant_text(store, id, json!({"manifestDigest": "A".repeat(64)})),
+            None,
+        ),
         (
             grant_text(
                 store,
@@ -125,10 +128,17 @@ fn successor_grant_is_bound_to_one_store_and_a_distinct_grant() {
             None,
         ),
         (
-            grant_text(store, id, json!({"evaluatorResidentId": Uuid::from_u128(4)})),
+            grant_text(
+                store,
+                id,
+                json!({"evaluatorResidentId": Uuid::from_u128(4)}),
+            ),
             None,
         ),
-        (grant_text(store, id, json!({"acceptUnclosed": false})), None),
+        (
+            grant_text(store, id, json!({"acceptUnclosed": false})),
+            None,
+        ),
         (grant_text(store, id, json!({"activationId": null})), None),
     ];
     for (text, original) in refused {
@@ -288,7 +298,10 @@ fn unlocked(store: &SyntheticReviewStore) -> Arc<crate::OperatorAccountService> 
 
 fn unlock(account: &crate::OperatorAccountService) {
     account
-        .authenticate_password(SecretString::new(PASSWORD.into()), AccessOrigin::SameMachine)
+        .authenticate_password(
+            SecretString::new(PASSWORD.into()),
+            AccessOrigin::SameMachine,
+        )
         .unwrap();
 }
 
@@ -401,9 +414,12 @@ fn accepted_predecessor(fixture: &Fixture, dispatch: bool) -> Accepted {
     assert_eq!(bootstrap(&store), workspace);
     let account = unlocked(&store);
     let service = CandidateEvaluationService::new(Arc::clone(&account), workspace);
-    let loss =
-        serde_json::to_value(service.inspect_evaluation_loss(Some(&store), attempt.attempt_id).unwrap())
-            .unwrap();
+    let loss = serde_json::to_value(
+        service
+            .inspect_evaluation_loss(Some(&store), attempt.attempt_id)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(loss["state"], "unconfirmed");
     assert_eq!(loss["canAccept"], true);
     assert!(loss.get("acceptanceDigest").is_none());
@@ -481,7 +497,14 @@ fn successor_refusals_write_nothing_and_send_nothing() {
     let before = counts(&store);
     let peer = peer_attempts(&a.root);
     assert!(matches!(
-        service.prepare_successor_evaluation_request(a.predecessor, &a.acceptance, &sibling, ev, cfg, Some(&store)),
+        service.prepare_successor_evaluation_request(
+            a.predecessor,
+            &a.acceptance,
+            &sibling,
+            ev,
+            cfg,
+            Some(&store)
+        ),
         Err(Error::PolicyUnresolved)
     ));
     // The ordinary path never admits the successor tuple: the original grant does not name it.
@@ -492,12 +515,25 @@ fn successor_refusals_write_nothing_and_send_nothing() {
     drop((service, account, store));
 
     // A grant naming a different acceptance digest is not this consent.
-    let stale = successor_json(FileIdentity { ..reopen_identity(a) }, a, &"e".repeat(64));
+    let stale = successor_json(
+        FileIdentity {
+            ..reopen_identity(a)
+        },
+        a,
+        &"e".repeat(64),
+    );
     let store = reopen(a, Some(&stale));
     let account = unlocked(&store);
     let service = CandidateEvaluationService::new(Arc::clone(&account), a.workspace);
     assert!(matches!(
-        service.prepare_successor_evaluation_request(a.predecessor, &a.acceptance, &sibling, ev, cfg, Some(&store)),
+        service.prepare_successor_evaluation_request(
+            a.predecessor,
+            &a.acceptance,
+            &sibling,
+            ev,
+            cfg,
+            Some(&store)
+        ),
         Err(Error::PolicyUnresolved)
     ));
     drop((service, account, store));
@@ -507,29 +543,68 @@ fn successor_refusals_write_nothing_and_send_nothing() {
     let account = unlocked(&store);
     let service = CandidateEvaluationService::new(Arc::clone(&account), a.workspace);
     let prepared = service
-        .prepare_successor_evaluation_request(a.predecessor, &a.acceptance, &sibling, ev, cfg, Some(&store))
+        .prepare_successor_evaluation_request(
+            a.predecessor,
+            &a.acceptance,
+            &sibling,
+            ev,
+            cfg,
+            Some(&store),
+        )
         .unwrap();
     assert_eq!(prepared.changed, ["mission", "manifest", "artifact"]);
     assert_ne!(prepared.request_key, a.key);
     let key = prepared.request_key.clone();
-    let request = |predecessor: Uuid, acceptance: &str, manifest: &str, key: &str, confirmed: bool| {
-        service.request_successor_evaluation(
-            predecessor, acceptance, manifest, ev, cfg, key, confirmed, Some(&store),
-        )
-    };
+    let request =
+        |predecessor: Uuid, acceptance: &str, manifest: &str, key: &str, confirmed: bool| {
+            service.request_successor_evaluation(
+                predecessor,
+                acceptance,
+                manifest,
+                ev,
+                cfg,
+                key,
+                confirmed,
+                Some(&store),
+            )
+        };
     let refusals: [(&str, Result<_, Error>); 7] = [
-        ("no duplicate-risk consent", request(a.predecessor, &a.acceptance, &sibling, &key, false)),
-        ("stale acceptance digest", request(a.predecessor, &"f".repeat(64), &sibling, &key, true)),
-        ("unknown predecessor", request(Uuid::new_v4(), &a.acceptance, &sibling, &key, true)),
-        ("offered key differs", request(a.predecessor, &a.acceptance, &sibling, &a.key, true)),
-        ("identical intent", request(a.predecessor, &a.acceptance, &primary, &a.key, true)),
+        (
+            "no duplicate-risk consent",
+            request(a.predecessor, &a.acceptance, &sibling, &key, false),
+        ),
+        (
+            "stale acceptance digest",
+            request(a.predecessor, &"f".repeat(64), &sibling, &key, true),
+        ),
+        (
+            "unknown predecessor",
+            request(Uuid::new_v4(), &a.acceptance, &sibling, &key, true),
+        ),
+        (
+            "offered key differs",
+            request(a.predecessor, &a.acceptance, &sibling, &a.key, true),
+        ),
+        (
+            "identical intent",
+            request(a.predecessor, &a.acceptance, &primary, &a.key, true),
+        ),
         (
             "ordinary path without predecessor",
             service
                 .request_evaluation(&sibling, ev, cfg, &key, Some(&store))
                 .map(|attempt| (attempt, prepared.clone())),
         ),
-        ("forced different key", request(a.predecessor, &a.acceptance, &sibling, &"0".repeat(64), true)),
+        (
+            "forced different key",
+            request(
+                a.predecessor,
+                &a.acceptance,
+                &sibling,
+                &"0".repeat(64),
+                true,
+            ),
+        ),
     ];
     let expected = [
         "PolicyUnresolved",
@@ -564,7 +639,10 @@ fn successor_refusals_write_nothing_and_send_nothing() {
     assert_eq!(&after[..5], &before[..5]);
     assert_eq!(&after[6..], &[0, 0]);
     assert_eq!(peer_attempts(&a.root), peer);
-    println!("refusals: before={before:?} after={after:?} peer_lines={}", peer.len());
+    println!(
+        "refusals: before={before:?} after={after:?} peer_lines={}",
+        peer.len()
+    );
 }
 
 fn reopen_identity(accepted: &Accepted) -> FileIdentity {
@@ -594,7 +672,10 @@ fn successor_before_acceptance_is_an_unresolved_attempt() {
     let store = SyntheticReviewStore::open_with(&root, Some(&grant_json), true, None).unwrap();
     let account = unlocked(&store);
     let service = CandidateEvaluationService::new(Arc::clone(&account), workspace);
-    let (ev, cfg) = (grant.evaluator_resident_id, grant.evaluator_configuration_id);
+    let (ev, cfg) = (
+        grant.evaluator_resident_id,
+        grant.evaluator_configuration_id,
+    );
     let key = service
         .prepare_evaluation_request(&grant.manifest_digest, ev, cfg, Some(&store))
         .unwrap();
@@ -619,7 +700,14 @@ fn successor_before_acceptance_is_an_unresolved_attempt() {
     let service = CandidateEvaluationService::new(Arc::clone(&account), workspace);
     assert!(matches!(
         service.request_successor_evaluation(
-            attempt.attempt_id, &"d".repeat(64), sibling, ev, cfg, &"d".repeat(64), true, Some(&store)
+            attempt.attempt_id,
+            &"d".repeat(64),
+            sibling,
+            ev,
+            cfg,
+            &"d".repeat(64),
+            true,
+            Some(&store)
         ),
         Err(Error::UnresolvedAttempt)
     ));
@@ -627,7 +715,14 @@ fn successor_before_acceptance_is_an_unresolved_attempt() {
     assert!(peer_attempts(&root).is_empty());
 }
 
-fn serve(store: Arc<SyntheticReviewStore>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>, PathBuf, PathBuf) {
+fn serve(
+    store: Arc<SyntheticReviewStore>,
+) -> (
+    Arc<AtomicBool>,
+    std::thread::JoinHandle<()>,
+    PathBuf,
+    PathBuf,
+) {
     let root = store.path.parent().unwrap().to_owned();
     let (socket, token) = (root.join("beacond.sock"), root.join("client.token"));
     let config = crate::LocalServerConfig {
@@ -696,7 +791,10 @@ fn overlap_case(dispatched_before_loss: bool) {
     let (running, handle, socket, token) = serve(Arc::clone(&store));
     let client = crate::LocalSupervisorClient::connect(&socket, &token).unwrap();
     client
-        .authenticate_password(SecretString::new(PASSWORD.into()), AccessOrigin::SameMachine)
+        .authenticate_password(
+            SecretString::new(PASSWORD.into()),
+            AccessOrigin::SameMachine,
+        )
         .unwrap();
     let prepared = client
         .prepare_successor_candidate_evaluation(a.predecessor, &a.acceptance, &sibling, ev, cfg)
@@ -712,7 +810,13 @@ fn overlap_case(dispatched_before_loss: bool) {
                     let client = crate::LocalSupervisorClient::connect(&socket, &token).unwrap();
                     barrier.wait();
                     client.request_successor_candidate_evaluation(
-                        a.predecessor, &a.acceptance, &sibling, ev, cfg, &key, true,
+                        a.predecessor,
+                        &a.acceptance,
+                        &sibling,
+                        ev,
+                        cfg,
+                        &key,
+                        true,
                     )
                 })
             })
@@ -730,7 +834,13 @@ fn overlap_case(dispatched_before_loss: bool) {
             let client = crate::LocalSupervisorClient::connect(&socket, &token).unwrap();
             barrier.wait();
             client.request_successor_candidate_evaluation(
-                a.predecessor, &a.acceptance, &primary, ev, cfg, &a.key, true,
+                a.predecessor,
+                &a.acceptance,
+                &primary,
+                ev,
+                cfg,
+                &a.key,
+                true,
             )
         });
         let ordinary = scope.spawn(|| {
@@ -739,8 +849,14 @@ fn overlap_case(dispatched_before_loss: bool) {
             client.request_candidate_evaluation(&sibling, ev, cfg, &key)
         });
         (
-            successors.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>(),
-            replays.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>(),
+            successors
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>(),
+            replays
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>(),
             identical.join().unwrap(),
             ordinary.join().unwrap(),
         )
@@ -761,7 +877,10 @@ fn overlap_case(dispatched_before_loss: bool) {
         assert!(replay.accepted_unclosed);
         assert_eq!(replay.state, crate::EvaluationAttemptStateDto::Interrupted);
     }
-    assert_eq!(remote_code(identical), LocalErrorCode::EvaluationRequestKeyConflict);
+    assert_eq!(
+        remote_code(identical),
+        LocalErrorCode::EvaluationRequestKeyConflict
+    );
     match ordinary {
         Ok(replay) => assert_eq!(replay.attempt_id, successor_id),
         Err(error) => assert_eq!(
@@ -776,7 +895,10 @@ fn overlap_case(dispatched_before_loss: bool) {
         if read.state != crate::EvaluationAttemptStateDto::Requesting {
             break read;
         }
-        assert!(Instant::now() < deadline, "successor never reached a terminal state");
+        assert!(
+            Instant::now() < deadline,
+            "successor never reached a terminal state"
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(
@@ -785,7 +907,11 @@ fn overlap_case(dispatched_before_loss: bool) {
     );
     let after = counts(&store);
     let delta: Vec<i64> = (0..8).map(|i| after[i] - before[i]).collect();
-    assert_eq!(&delta[..5], &[1, 1, 1, 1, 1], "one linked attempt, Run, Invocation, finish, Receipt");
+    assert_eq!(
+        &delta[..5],
+        &[1, 1, 1, 1, 1],
+        "one linked attempt, Run, Invocation, finish, Receipt"
+    );
     assert_eq!(&after[6..], &[0, 0], "no Evaluation or producer link");
     let peer_after = peer_attempts(&a.root);
     assert_eq!(peer_after.len(), peer_before.len() + 1);
@@ -804,7 +930,11 @@ fn overlap_case(dispatched_before_loss: bool) {
         .unwrap();
     assert_eq!(
         frozen,
-        (a.predecessor.to_string(), a.acceptance.clone(), a.key.clone())
+        (
+            a.predecessor.to_string(),
+            a.acceptance.clone(),
+            a.key.clone()
+        )
     );
     stop(running, handle, &socket);
     drop(store);
@@ -815,11 +945,20 @@ fn overlap_case(dispatched_before_loss: bool) {
     let (running, handle, socket, token) = serve(Arc::clone(&store));
     let client = crate::LocalSupervisorClient::connect(&socket, &token).unwrap();
     client
-        .authenticate_password(SecretString::new(PASSWORD.into()), AccessOrigin::SameMachine)
+        .authenticate_password(
+            SecretString::new(PASSWORD.into()),
+            AccessOrigin::SameMachine,
+        )
         .unwrap();
     let (again, link) = client
         .request_successor_candidate_evaluation(
-            a.predecessor, &a.acceptance, &sibling, ev, cfg, &key, true,
+            a.predecessor,
+            &a.acceptance,
+            &sibling,
+            ev,
+            cfg,
+            &key,
+            true,
         )
         .unwrap();
     assert_eq!((again.attempt_id, link), (successor_id, prepared.clone()));
@@ -869,12 +1008,38 @@ fn overlap_case(dispatched_before_loss: bool) {
     assert_eq!(&final_counts[..5], &settled[..5]);
     assert_eq!(peer_attempts(&a.root), peer_after);
 
+    // The existing successor is a valid record, but not an original predecessor. Refusal must
+    // occur on that record, before another admission is read. No retained rows are fabricated.
+    let account = unlocked(&store);
+    let service = CandidateEvaluationService::new(account, a.workspace);
+    let (refused, reads) = super::reader::observe_admission_reads(|| {
+        service.prepare_successor_evaluation_request(
+            successor_id,
+            &a.acceptance,
+            &primary,
+            ev,
+            cfg,
+            Some(&store),
+        )
+    });
+    assert!(matches!(refused, Err(Error::EvidenceUnavailable)));
+    assert_eq!(
+        reads,
+        [successor_id],
+        "refusal followed another predecessor link"
+    );
+    assert_eq!(counts(&store), final_counts);
+    assert_eq!(peer_attempts(&a.root), peer_after);
+
     // The frozen link is re-proved on every load: any divergence from the predecessor refuses.
     let mut connection = store.open_store_connection().unwrap();
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .unwrap();
-    let held = load(&tx, a.workspace, successor_id).unwrap().unwrap();
+    let (held, reads) =
+        super::reader::observe_admission_reads(|| load(&tx, a.workspace, successor_id));
+    let held = held.unwrap().unwrap();
+    assert_eq!(reads, [successor_id, a.predecessor]);
     verify_link(&tx, &held.admission).unwrap();
     let link = held.admission.successor.clone().unwrap();
     for tampered in [

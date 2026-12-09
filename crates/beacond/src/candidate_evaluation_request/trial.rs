@@ -44,8 +44,8 @@ pub(crate) use closure::EvaluationLossView;
 pub(super) use closure::{close_loss, inspect_loss};
 use reader::{by_key, load, view};
 pub(super) use reader::{list, read};
-use terminal::LossCause;
 pub(super) use successor::{prepare as successor_prepare, request as successor_request};
+use terminal::LossCause;
 
 const PURPOSE: &str = "outcome_fidelity_evaluation";
 const RUN_KIND: &str = "model_evaluation";
@@ -286,7 +286,9 @@ impl SyntheticReviewStore {
         }
         // A successor needs an accepted predecessor, which only a closure-enrolled root can hold.
         if compiled_successor.is_some() && !closure_enrolled {
-            return Err(invalid_io("successor grant requires a closure-enrolled trial store").into());
+            return Err(
+                invalid_io("successor grant requires a closure-enrolled trial store").into(),
+            );
         }
         let successor = compiled_successor
             .map(|text| successor::SuccessorGrant::parse(text, identity, grant.as_ref()))
@@ -740,8 +742,8 @@ fn admit_within(
     successor: Option<successor::SuccessorLink>,
 ) -> Result<(Admission, Vec<u8>), Error> {
     let (evaluator, configuration) = (identity.evaluator, identity.configuration);
-    let (paused, pause_generation) = crate::dispatch::verified_pilot_pause(tx)
-        .map_err(|_| Error::EvidenceUnavailable)?;
+    let (paused, pause_generation) =
+        crate::dispatch::verified_pilot_pause(tx).map_err(|_| Error::EvidenceUnavailable)?;
     if paused {
         return Err(Error::Paused);
     }
@@ -791,17 +793,13 @@ fn admit_within(
         rubric_sha256: raw_digest(&identity.rubric.value)?,
         cap: PACKET_CAP,
     };
-    let packet =
-        packet::freeze(tx, &context, &scope).map_err(|_| Error::EvidenceUnavailable)?;
-    let request = packet::prepare_scripted_request(&packet)
-        .map_err(|_| Error::EvidenceUnavailable)?;
-    let charter = crate::project::current_charter_revision(
-        &tx,
-        service.workspace_id,
-        identity.project,
-    )
-    .map_err(|_| Error::EvidenceUnavailable)?
-    .ok_or(Error::EvidenceUnavailable)?;
+    let packet = packet::freeze(tx, &context, &scope).map_err(|_| Error::EvidenceUnavailable)?;
+    let request =
+        packet::prepare_scripted_request(&packet).map_err(|_| Error::EvidenceUnavailable)?;
+    let charter =
+        crate::project::current_charter_revision(tx, service.workspace_id, identity.project)
+            .map_err(|_| Error::EvidenceUnavailable)?
+            .ok_or(Error::EvidenceUnavailable)?;
     let admission = Admission {
         grant_kind: GRANT_LABEL.to_owned(),
         grant,
