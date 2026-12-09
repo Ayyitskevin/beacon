@@ -180,10 +180,11 @@ fn ordinary_bootstrap_refuses_an_actual_trial_schema_even_with_feature_compiled(
     let first = Supervisor::bootstrap(setup()).unwrap();
     assert_eq!(first.diagnostics.schema_version, 37);
     let before = prior_content(&connection);
-    let trial = Supervisor::bootstrap_version(setup(), 38, || Ok(())).unwrap();
+    let trial = Supervisor::bootstrap_version(setup(), 38, open_startup_store, |_| Ok(())).unwrap();
     assert_eq!(trial.diagnostics.schema_version, 38);
     assert_eq!(trial.workspace.id, first.workspace.id);
-    let reopened = Supervisor::bootstrap_version(setup(), 38, || Ok(())).unwrap();
+    let reopened =
+        Supervisor::bootstrap_version(setup(), 38, open_startup_store, |_| Ok(())).unwrap();
     assert_eq!(reopened.workspace.id, first.workspace.id);
     assert!(matches!(
         Supervisor::bootstrap(setup()),

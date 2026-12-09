@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Build and check the disposable review supervisor; never called by the release build.
+set -euo pipefail
+
+usage() {
+    echo 'usage: scripts/synthetic-review {build|test|test-no-filestat}'
+}
+
+if [[ $# != 1 ]]; then
+    usage >&2
+    exit 2
+fi
+if [[ $1 == --help ]]; then
+    usage
+    exit 0
+fi
+if [[ $(uname -s) != Linux ]]; then
+    echo 'synthetic-review: SQLite main-file identity requires the Linux unix VFS' >&2
+    exit 2
+fi
+
+cd "$(dirname "$0")/.."
+
+feature=(--locked -p beacond --features synthetic-evaluation-trial)
+unbound=(-u BEACON_SYNTHETIC_REVIEW_TRIAL_ROOT -u BEACON_SYNTHETIC_REVIEW_GRANT
+         -u BEACON_SYNTHETIC_REVIEW_SEED -u BEACON_SYNTHETIC_REVIEW_SEED_SHA256)
+case $1 in
+    build)
+        exec env LIBSQLITE3_FLAGS=-DSQLITE_ENABLE_FILESTAT cargo build --release \
+            "${feature[@]}" --bin beacond-synthetic-review-trial
+        ;;
+    test)
+        exec env "${unbound[@]}" LIBSQLITE3_FLAGS=-DSQLITE_ENABLE_FILESTAT cargo test \
+            "${feature[@]}" --all-targets
+        ;;
+    test-no-filestat)
+        exec env "${unbound[@]}" -u LIBSQLITE3_FLAGS cargo test "${feature[@]}" --lib \
+            candidate_evaluation_request::trial::identity_tests::missing_sqlite_identity_refuses_before_trial_initialization \
+            -- --exact --ignored
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

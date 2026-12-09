@@ -1779,11 +1779,16 @@ impl From<serde_json::Error> for SupervisorError {
 /// duplicate insert on thirty tables, a cost the hole it closed did not justify.
 pub fn open_store_connection(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
+    configure_store_connection(&connection)?;
+    Ok(connection)
+}
+
+fn configure_store_connection(connection: &Connection) -> rusqlite::Result<()> {
     connection.busy_timeout(Duration::from_millis(STORE_BUSY_TIMEOUT_MS.into()))?;
-    ensure_write_ahead_log(&connection)?;
+    ensure_write_ahead_log(connection)?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "recursive_triggers", "ON")?;
-    Ok(connection)
+    Ok(())
 }
 
 /// How long a store connection waits for another connection's write transaction before it gives up
@@ -1836,7 +1841,7 @@ pub struct Supervisor;
 
 impl Supervisor {
     pub fn bootstrap(config: StartupConfig) -> Result<StartupReport, SupervisorError> {
-        Self::bootstrap_version(config, SCHEMA_VERSION, || Ok(()))
+        Self::bootstrap_version(config, SCHEMA_VERSION, open_startup_store, |_| Ok(()))
     }
 
     #[cfg(feature = "synthetic-evaluation-trial")]
@@ -1851,30 +1856,29 @@ impl Supervisor {
             )
             .into());
         }
-        Self::bootstrap_version(config, SYNTHETIC_REVIEW_SCHEMA_VERSION, || {
-            trial.verify_inode()
-        })
+        Self::bootstrap_version(
+            config,
+            SYNTHETIC_REVIEW_SCHEMA_VERSION,
+            |_| trial.open_store_connection(),
+            |connection| trial.verify_connection_identity(connection),
+        )
     }
 
     fn bootstrap_version(
         config: StartupConfig,
         target_version: i64,
-        verify_store_identity: impl Fn() -> std::io::Result<()>,
+        open_connection: impl FnOnce(&Path) -> Result<Connection, SupervisorError>,
+        verify_store_identity: impl Fn(&Connection) -> std::io::Result<()>,
     ) -> Result<StartupReport, SupervisorError> {
         let workspace_name = validate_workspace_name(&config.initial_workspace_name)?;
 
-        verify_store_identity()?;
-        prepare_parent(&config.store_path)?;
-        prepare_store_file(&config.store_path)?;
-
-        let mut connection = open_store_connection(&config.store_path)?;
-        verify_store_identity()?;
+        let mut connection = open_connection(&config.store_path)?;
 
         // The immediate transaction prevents two starting supervisors from both creating the
         // first Workspace. Source:
         // https://docs.rs/rusqlite/0.40.2/rusqlite/struct.Connection.html#method.transaction_with_behavior
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_store_identity()?;
+        verify_store_identity(&transaction)?;
         // The ladder is applied from ONE list (`MIGRATION_LADDER`), for both an existing store and
         // a new one. It used to be stated three times -- twenty-four hand-written match arms, a
         // hand-written batch for a fresh store, and the test helper -- and the three could disagree
@@ -1970,7 +1974,7 @@ impl Supervisor {
             connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         #[cfg(feature = "synthetic-evaluation-trial")]
         if target_version == SYNTHETIC_REVIEW_SCHEMA_VERSION {
-            verify_store_identity()?;
+            verify_store_identity(&reconciliation)?;
             candidate_evaluation_request::reconcile_lost_within(&reconciliation, unix_time_ms()?)?;
         }
         dispatch::finish_prepared_dispatches(&reconciliation)
@@ -1986,7 +1990,7 @@ impl Supervisor {
         let verification = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         #[cfg(feature = "synthetic-evaluation-trial")]
         if target_version == SYNTHETIC_REVIEW_SCHEMA_VERSION {
-            verify_store_identity()?;
+            verify_store_identity(&verification)?;
             candidate_evaluation_request::verify_store_after_recovery(&verification)?;
         }
         let diagnostics = inspect_store(&verification, target_version)?;
@@ -2034,6 +2038,12 @@ fn validate_workspace_name(value: &str) -> Result<&str, SupervisorError> {
         return Err(SupervisorError::WorkspaceNameTooLong);
     }
     Ok(value)
+}
+
+fn open_startup_store(store_path: &Path) -> Result<Connection, SupervisorError> {
+    prepare_parent(store_path)?;
+    prepare_store_file(store_path)?;
+    Ok(open_store_connection(store_path)?)
 }
 
 fn prepare_parent(store_path: &Path) -> Result<(), std::io::Error> {

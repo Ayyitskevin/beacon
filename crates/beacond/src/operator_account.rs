@@ -238,12 +238,12 @@ impl OperatorAccountService {
     pub(crate) fn open_synthetic_trial(
         trial: &crate::candidate_evaluation_request::SyntheticReviewStore,
     ) -> Result<Self, OperatorAccountError> {
+        let connection = trial.open_store_connection().map_err(|error| match error {
+            crate::SupervisorError::Store(error) => OperatorAccountError::Store(error),
+            _ => OperatorAccountError::InvalidStore,
+        })?;
         trial
-            .verify_inode()
-            .map_err(|_| OperatorAccountError::InvalidStore)?;
-        let connection = crate::open_store_connection(trial.path())?;
-        trial
-            .verify_inode()
+            .verify_connection_identity(&connection)
             .map_err(|_| OperatorAccountError::InvalidStore)?;
         Self::from_connection(connection, crate::SYNTHETIC_REVIEW_SCHEMA_VERSION)
     }

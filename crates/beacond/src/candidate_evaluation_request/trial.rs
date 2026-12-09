@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use data_encoding::HEXLOWER;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -28,6 +28,9 @@ use crate::model_invocation_store::admit_invocation_within;
 use crate::outcome::SourceDigest;
 use crate::proposal::sha256;
 
+mod identity;
+#[cfg(all(test, target_os = "linux"))]
+mod identity_tests;
 mod provision;
 mod reader;
 mod terminal;
@@ -99,14 +102,28 @@ impl SyntheticReviewStore {
     }
 
     pub(crate) fn verify_inode(&self) -> io::Result<()> {
-        let meta = fs::symlink_metadata(&self.path)?;
-        if !meta.is_file() || FileIdentity::from_metadata(&meta) != self.identity {
-            return Err(invalid_io("disposable trial store identity changed"));
-        }
-        Ok(())
+        verify_held_inode(&self.path, self.identity, &self.inode_lock)
+    }
+
+    pub(crate) fn open_store_connection(&self) -> Result<Connection, crate::SupervisorError> {
+        let connection = open_bound_connection(
+            &self.path,
+            self.identity,
+            &self.inode_lock,
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        // journal_mode may write. Do not set any store pragmas until the live SQLite main
+        // file is bound to the custody descriptor by open_bound_connection.
+        crate::configure_store_connection(&connection)?;
+        Ok(connection)
+    }
+
+    pub(crate) fn verify_connection_identity(&self, connection: &Connection) -> io::Result<()> {
+        verify_bound_connection(connection, &self.path, self.identity, &self.inode_lock)
     }
 
     fn open(root: &Path, compiled_grant: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+        identity::require_build()?;
         let newly_created = match fs::DirBuilder::new().mode(0o700).create(root) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
@@ -153,7 +170,7 @@ impl SyntheticReviewStore {
                 return Err(invalid_io("trial store provenance mismatch").into());
             }
             let reader =
-                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                open_bound_connection(&path, identity, &file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let schema: i64 = reader.query_row(
                 "SELECT version FROM schema_meta WHERE singleton=1",
                 [],
@@ -204,13 +221,55 @@ impl SyntheticReviewStore {
     }
 
     fn verify_connection(&self, connection: &Connection) -> Result<(), Error> {
-        self.verify_inode()
-            .map_err(|_| Error::EvidenceUnavailable)?;
-        if connection.path().map(Path::new) != Some(self.path()) {
-            return Err(Error::PolicyUnresolved);
-        }
-        Ok(())
+        self.verify_connection_identity(connection)
+            .map_err(|_| Error::EvidenceUnavailable)
     }
+}
+
+fn verify_held_inode(path: &Path, expected: FileIdentity, lock: &File) -> io::Result<()> {
+    for metadata in [lock.metadata()?, fs::symlink_metadata(path)?] {
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o077 != 0
+            || FileIdentity::from_metadata(&metadata) != expected
+        {
+            return Err(invalid_io("disposable trial store identity changed"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_bound_connection(
+    connection: &Connection,
+    path: &Path,
+    expected: FileIdentity,
+    lock: &File,
+) -> io::Result<()> {
+    verify_held_inode(path, expected, lock)?;
+    identity::verify_main_file(connection, expected)?;
+    if connection.path().map(Path::new) != Some(path) {
+        return Err(invalid_io(
+            "SQLite main path does not match the trial store path",
+        ));
+    }
+    Ok(())
+}
+
+fn open_bound_connection(
+    path: &Path,
+    expected: FileIdentity,
+    lock: &File,
+    mode: OpenFlags,
+) -> Result<Connection, crate::SupervisorError> {
+    verify_held_inode(path, expected, lock)?;
+    // No create, URI, or alternative VFS. The locked regular file must already exist.
+    let connection = Connection::open_with_flags_and_vfs(
+        path,
+        mode | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        "unix",
+    )?;
+    verify_bound_connection(&connection, path, expected, lock)?;
+    Ok(connection)
 }
 
 pub(super) fn serve() -> Result<(), Box<dyn std::error::Error>> {
@@ -724,23 +783,11 @@ impl SyntheticTaskPermit {
         account: &crate::OperatorAccountService,
         tx: &Transaction<'_>,
     ) -> Result<reader::Held, Error> {
-        if !std::ptr::eq(account, self.account.as_ref())
-            || tx.path().map(Path::new) != Some(self.path.as_path())
-        {
+        if !std::ptr::eq(account, self.account.as_ref()) {
             return Err(Error::EvidenceUnavailable);
         }
-        let path = fs::symlink_metadata(&self.path).map_err(|_| Error::EvidenceUnavailable)?;
-        let locked = self
-            .inode_lock
-            .metadata()
+        verify_bound_connection(tx, &self.path, self.identity, &self.inode_lock)
             .map_err(|_| Error::EvidenceUnavailable)?;
-        if !path.is_file()
-            || path.nlink() != 1
-            || FileIdentity::from_metadata(&path) != self.identity
-            || FileIdentity::from_metadata(&locked) != self.identity
-        {
-            return Err(Error::EvidenceUnavailable);
-        }
         let held = load(
             tx,
             self.admission.identity.workspace,

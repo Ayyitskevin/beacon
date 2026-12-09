@@ -71,6 +71,18 @@ scripts/gate all > gate.log 2>&1; echo "exit=$?" >> gate.log; grep '^exit=' gate
 `cargo clippy` runs with `-D warnings`, so speculative helpers written for a future change will fail
 the build. Write what this change uses.
 
+### Disposable synthetic review supervisor (Linux only)
+
+`scripts/synthetic-review test` runs all beacond targets with the synthetic review feature and the
+bundled SQLite FILESTAT option. `scripts/synthetic-review test-no-filestat` explicitly leaves the
+SQLite option out and checks that trial initialization refuses. Both checks ignore inherited
+trial seed, grant, and root inputs. Set `CARGO_TARGET_DIR` to your isolated build directory.
+
+`scripts/synthetic-review build` builds only the separately named trial supervisor. Supply the
+approved private fixture's existing compile-time root, seed/hash and grant inputs as appropriate.
+The script enables FILESTAT only for the synthetic build. The ordinary release and desktop sidecar
+do not use it. Do not ship the trial executable or run it against live data.
+
 ## Replaying the packaged Sample Project
 
 The [offline Linux trial](docs/implementation/offline-sample-project-trial.md) exercises a checksum-pinned AppImage through candidate byte readback and produces a verification receipt.
