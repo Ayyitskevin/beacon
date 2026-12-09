@@ -197,6 +197,10 @@ fn verify_admission(
         || admission.requested_at_ms.checked_add(DEADLINE_MS) != Some(admission.deadline_at_ms)
         || admission.deadline_at_ms != row.deadline_at_ms
         || row.accept_unclosed != i64::from(admission.grant.accept_unclosed)
+        || admission
+            .successor
+            .as_ref()
+            .is_some_and(|link| !link.well_formed(attempt))
     {
         return Err(Error::EvidenceUnavailable);
     }
@@ -465,6 +469,7 @@ pub(super) fn load(
         &state,
         ended,
     )?;
+    super::successor::verify_link(transaction, &admission)?;
     Ok(Some(Held {
         admission,
         packet,
@@ -592,6 +597,7 @@ mod tests {
             pause_generation: 0,
             requested_at_ms: 42,
             deadline_at_ms: 42 + DEADLINE_MS,
+            successor: None,
         };
         let connection = Connection::open_in_memory().unwrap();
         connection

@@ -1201,6 +1201,50 @@ impl From<EvaluationAttempt> for EvaluationAttemptDto {
     }
 }
 
+/// Fixture only. `duplicateRisk` is always true: the predecessor's delivery is unknown, so the
+/// earlier call may have run and this one may repeat its work, disclosure and cost.
+#[cfg(feature = "synthetic-evaluation-trial")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluationSuccessorDto {
+    pub request_key: String,
+    pub predecessor_attempt_id: uuid::Uuid,
+    pub predecessor_request_key: String,
+    pub predecessor_acceptance_digest: String,
+    pub changed: Vec<String>,
+    pub duplicate_risk: bool,
+}
+
+#[cfg(feature = "synthetic-evaluation-trial")]
+impl From<crate::candidate_evaluation_request::EvaluationSuccessor> for EvaluationSuccessorDto {
+    fn from(value: crate::candidate_evaluation_request::EvaluationSuccessor) -> Self {
+        Self {
+            request_key: value.request_key,
+            predecessor_attempt_id: value.predecessor_attempt_id,
+            predecessor_request_key: value.predecessor_request_key,
+            predecessor_acceptance_digest: value.predecessor_acceptance_digest,
+            changed: value.changed,
+            duplicate_risk: true,
+        }
+    }
+}
+
+#[cfg(feature = "synthetic-evaluation-trial")]
+impl EvaluationSuccessorDto {
+    fn answers(&self, predecessor: uuid::Uuid, acceptance: &str) -> bool {
+        let hex = |value: &str| {
+            value.len() == 64 && data_encoding::HEXLOWER.decode(value.as_bytes()).is_ok()
+        };
+        self.predecessor_attempt_id == predecessor
+            && self.predecessor_acceptance_digest == acceptance
+            && self.duplicate_risk
+            && hex(&self.request_key)
+            && hex(&self.predecessor_request_key)
+            && self.request_key != self.predecessor_request_key
+            && (1..=6).contains(&self.changed.len())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvaluationAttemptSummaryDto {
@@ -1886,6 +1930,27 @@ enum LocalCommand {
     ListCandidateEvaluations {
         manifest_digest: String,
     },
+    /// Fixture only: a separately granted successor of one exact accepted predecessor.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[serde(rename_all = "camelCase")]
+    PrepareSuccessorCandidateEvaluation {
+        predecessor_attempt_id: uuid::Uuid,
+        predecessor_acceptance_digest: String,
+        manifest_digest: String,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[serde(rename_all = "camelCase")]
+    RequestSuccessorCandidateEvaluation {
+        predecessor_attempt_id: uuid::Uuid,
+        predecessor_acceptance_digest: String,
+        manifest_digest: String,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+        request_key: String,
+        duplicate_risk_confirmed: bool,
+    },
     /// Verified metadata only, for one Mission in the authenticated Workspace.
     ListOutcomeCandidates {
         mission_id: uuid::Uuid,
@@ -1926,6 +1991,12 @@ impl ResponseEnvelope {
             | Some(LocalResult::ReadCandidateEvaluation { .. }) => {
                 MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES
             }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Some(LocalResult::RequestSuccessorCandidateEvaluation { .. }) => {
+                MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES
+            }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Some(LocalResult::PrepareSuccessorCandidateEvaluation { .. }) => MAX_MESSAGE_BYTES,
             Some(LocalResult::ReviewPreview { .. })
             | Some(LocalResult::PrepareCandidateEvaluation { .. })
             | Some(LocalResult::ListCandidateEvaluations { .. }) => MAX_MESSAGE_BYTES,
@@ -2070,6 +2141,15 @@ enum LocalResult {
     },
     ListCandidateEvaluations {
         attempts: Vec<EvaluationAttemptSummaryDto>,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    PrepareSuccessorCandidateEvaluation {
+        successor: EvaluationSuccessorDto,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    RequestSuccessorCandidateEvaluation {
+        attempt: EvaluationAttemptDto,
+        successor: EvaluationSuccessorDto,
     },
     OutcomeCandidates {
         page: OutcomeCandidatePageDto,
@@ -2926,6 +3006,55 @@ impl LocalSupervisorServer {
                     )
                     .map_err(evaluation_request_error)?,
             },
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            LocalCommand::PrepareSuccessorCandidateEvaluation {
+                predecessor_attempt_id,
+                predecessor_acceptance_digest,
+                manifest_digest,
+                evaluator_resident_id,
+                evaluator_configuration_id,
+            } => LocalResult::PrepareSuccessorCandidateEvaluation {
+                successor: self
+                    .candidate_evaluations
+                    .prepare_successor_evaluation_request(
+                        predecessor_attempt_id,
+                        &predecessor_acceptance_digest,
+                        &manifest_digest,
+                        evaluator_resident_id,
+                        evaluator_configuration_id,
+                        self.synthetic_review_store.as_deref(),
+                    )
+                    .map_err(evaluation_request_error)?
+                    .into(),
+            },
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            LocalCommand::RequestSuccessorCandidateEvaluation {
+                predecessor_attempt_id,
+                predecessor_acceptance_digest,
+                manifest_digest,
+                evaluator_resident_id,
+                evaluator_configuration_id,
+                request_key,
+                duplicate_risk_confirmed,
+            } => {
+                let (attempt, successor) = self
+                    .candidate_evaluations
+                    .request_successor_evaluation(
+                        predecessor_attempt_id,
+                        &predecessor_acceptance_digest,
+                        &manifest_digest,
+                        evaluator_resident_id,
+                        evaluator_configuration_id,
+                        &request_key,
+                        duplicate_risk_confirmed,
+                        self.synthetic_review_store.as_deref(),
+                    )
+                    .map_err(evaluation_request_error)?;
+                LocalResult::RequestSuccessorCandidateEvaluation {
+                    attempt: attempt.into(),
+                    successor: successor.into(),
+                }
+            }
             LocalCommand::ListCandidateEvaluations { manifest_digest } => {
                 LocalResult::ListCandidateEvaluations {
                     attempts: self
@@ -3544,6 +3673,70 @@ impl LocalSupervisorClient {
         }
     }
 
+    /// Fixture only.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub fn prepare_successor_candidate_evaluation(
+        &self,
+        predecessor_attempt_id: uuid::Uuid,
+        predecessor_acceptance_digest: &str,
+        manifest_digest: &str,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+    ) -> Result<EvaluationSuccessorDto, LocalTransportError> {
+        match self.send(LocalCommand::PrepareSuccessorCandidateEvaluation {
+            predecessor_attempt_id,
+            predecessor_acceptance_digest: predecessor_acceptance_digest.to_owned(),
+            manifest_digest: manifest_digest.to_owned(),
+            evaluator_resident_id,
+            evaluator_configuration_id,
+        })? {
+            LocalResult::PrepareSuccessorCandidateEvaluation { successor }
+                if successor.answers(predecessor_attempt_id, predecessor_acceptance_digest) =>
+            {
+                Ok(successor)
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
+    /// Fixture only. A transport failure is not a refusal: re-read before deciding anything.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_successor_candidate_evaluation(
+        &self,
+        predecessor_attempt_id: uuid::Uuid,
+        predecessor_acceptance_digest: &str,
+        manifest_digest: &str,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+        request_key: &str,
+        duplicate_risk_confirmed: bool,
+    ) -> Result<(EvaluationAttemptDto, EvaluationSuccessorDto), LocalTransportError> {
+        match self.send(LocalCommand::RequestSuccessorCandidateEvaluation {
+            predecessor_attempt_id,
+            predecessor_acceptance_digest: predecessor_acceptance_digest.to_owned(),
+            manifest_digest: manifest_digest.to_owned(),
+            evaluator_resident_id,
+            evaluator_configuration_id,
+            request_key: request_key.to_owned(),
+            duplicate_risk_confirmed,
+        })? {
+            LocalResult::RequestSuccessorCandidateEvaluation { attempt, successor }
+                if successor.answers(predecessor_attempt_id, predecessor_acceptance_digest)
+                    && successor.request_key == request_key
+                    && attempt.attempt_id != predecessor_attempt_id
+                    && attempt.manifest_digest.value == manifest_digest
+                    && attempt.manifest_digest.algorithm == "sha256"
+                    && attempt.manifest_digest.canonicalizer == crate::outcome::CANONICALIZER
+                    && attempt.evaluator_resident_id == evaluator_resident_id
+                    && attempt.evaluator_configuration_id == evaluator_configuration_id =>
+            {
+                Ok((attempt, successor))
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
     pub fn read_candidate_evaluation(
         &self,
         attempt_id: uuid::Uuid,
@@ -3716,6 +3909,12 @@ fn response_max(command: &LocalCommand) -> u64 {
         #[cfg(feature = "synthetic-evaluation-trial")]
         LocalCommand::InspectCandidateEvaluationLoss { .. }
         | LocalCommand::CloseCandidateEvaluationLoss { .. } => MAX_MESSAGE_BYTES,
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        LocalCommand::RequestSuccessorCandidateEvaluation { .. } => {
+            MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES
+        }
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        LocalCommand::PrepareSuccessorCandidateEvaluation { .. } => MAX_MESSAGE_BYTES,
         // The ONE family that carries stored bytes, and the only reason this ceiling exists.
         LocalCommand::ReadOutcomeCandidateDocument { .. } => MAX_CANDIDATE_DOCUMENT_RESPONSE_BYTES,
         LocalCommand::OutcomeDocument { .. } => OUTCOME_DOCUMENT_RESPONSE_BYTES,

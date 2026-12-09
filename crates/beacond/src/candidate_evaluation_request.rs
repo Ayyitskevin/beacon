@@ -59,6 +59,18 @@ pub struct EvaluationAttempt {
     pub evaluation_digest: Option<SourceDigest>,
 }
 
+/// Fixture-only linkage of a separately granted successor to its accepted predecessor.
+#[cfg(feature = "synthetic-evaluation-trial")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluationSuccessor {
+    pub request_key: String,
+    pub predecessor_attempt_id: Uuid,
+    pub predecessor_request_key: String,
+    pub predecessor_acceptance_digest: String,
+    /// Key-tuple fields that differ from the predecessor, in a fixed order.
+    pub changed: Vec<String>,
+}
+
 #[derive(Debug)]
 pub enum EvaluationRequestError {
     Account(OperatorAccountError),
@@ -195,6 +207,66 @@ impl CandidateEvaluationService {
         );
         self.accounts
             .with_authenticated_store(|_, _| Err(EvaluationRequestError::PolicyUnresolved))
+    }
+
+    /// Fixture only: derive and check a successor tuple's key against its accepted predecessor.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_successor_evaluation_request(
+        &self,
+        predecessor_attempt_id: Uuid,
+        predecessor_acceptance_digest: &str,
+        manifest_digest: &str,
+        evaluator_resident_id: Uuid,
+        evaluator_configuration_id: Uuid,
+        store: Option<&SyntheticReviewStore>,
+    ) -> Result<EvaluationSuccessor, EvaluationRequestError> {
+        let Some(store) = store else {
+            return self
+                .accounts
+                .with_authenticated_store(|_, _| Err(EvaluationRequestError::PolicyUnresolved));
+        };
+        trial::successor_prepare(
+            self,
+            store,
+            predecessor_attempt_id,
+            predecessor_acceptance_digest,
+            manifest_digest,
+            evaluator_resident_id,
+            evaluator_configuration_id,
+        )
+    }
+
+    /// Fixture only: admit one separately granted successor after explicit duplicate-risk consent.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_successor_evaluation(
+        &self,
+        predecessor_attempt_id: Uuid,
+        predecessor_acceptance_digest: &str,
+        manifest_digest: &str,
+        evaluator_resident_id: Uuid,
+        evaluator_configuration_id: Uuid,
+        request_key: &str,
+        duplicate_risk_confirmed: bool,
+        store: Option<&SyntheticReviewStore>,
+    ) -> Result<(EvaluationAttempt, EvaluationSuccessor), EvaluationRequestError> {
+        let Some(store) = store else {
+            return self
+                .accounts
+                .with_authenticated_store(|_, _| Err(EvaluationRequestError::PolicyUnresolved));
+        };
+        trial::successor_request(
+            self,
+            store,
+            predecessor_attempt_id,
+            predecessor_acceptance_digest,
+            manifest_digest,
+            evaluator_resident_id,
+            evaluator_configuration_id,
+            request_key,
+            duplicate_risk_confirmed,
+        )
     }
 
     pub(crate) fn read_evaluation_attempt(

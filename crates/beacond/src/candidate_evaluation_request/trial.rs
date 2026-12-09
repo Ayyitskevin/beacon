@@ -36,12 +36,16 @@ mod identity;
 mod identity_tests;
 mod provision;
 mod reader;
+mod successor;
+#[cfg(all(test, target_os = "linux"))]
+mod successor_tests;
 mod terminal;
 pub(crate) use closure::EvaluationLossView;
 pub(super) use closure::{close_loss, inspect_loss};
 use reader::{by_key, load, view};
 pub(super) use reader::{list, read};
 use terminal::LossCause;
+pub(super) use successor::{prepare as successor_prepare, request as successor_request};
 
 const PURPOSE: &str = "outcome_fidelity_evaluation";
 const RUN_KIND: &str = "model_evaluation";
@@ -123,6 +127,7 @@ pub(crate) struct SyntheticReviewStore {
     receipt: Arc<File>,
     grant: Option<SyntheticGrant>,
     closure_enrolled: bool,
+    successor: Option<successor::SuccessorGrant>,
 }
 
 fn invalid_io(message: &'static str) -> io::Error {
@@ -155,6 +160,7 @@ impl SyntheticReviewStore {
         verify_bound_connection(connection, &self.path, self.identity, &self.inode_lock)
     }
 
+    #[cfg(test)]
     fn open(root: &Path, compiled_grant: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
         Self::open_enrollment(
             root,
@@ -163,10 +169,22 @@ impl SyntheticReviewStore {
         )
     }
 
+    #[cfg(test)]
     fn open_enrollment(
         root: &Path,
         compiled_grant: Option<&str>,
         closure_build: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with(root, compiled_grant, closure_build, None)
+    }
+
+    /// The successor grant is a second, separately compiled authority. Without it the store opens
+    /// exactly as before.
+    fn open_with(
+        root: &Path,
+        compiled_grant: Option<&str>,
+        closure_build: bool,
+        compiled_successor: Option<&str>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         identity::require_build()?;
         let newly_created = match fs::DirBuilder::new().mode(0o700).create(root) {
@@ -266,6 +284,13 @@ impl SyntheticReviewStore {
                 raw_digest(value).map_err(|_| invalid_io("invalid compiled grant digest"))?;
             }
         }
+        // A successor needs an accepted predecessor, which only a closure-enrolled root can hold.
+        if compiled_successor.is_some() && !closure_enrolled {
+            return Err(invalid_io("successor grant requires a closure-enrolled trial store").into());
+        }
+        let successor = compiled_successor
+            .map(|text| successor::SuccessorGrant::parse(text, identity, grant.as_ref()))
+            .transpose()?;
         let receipt = OpenOptions::new()
             .append(true)
             .create(true)
@@ -283,6 +308,7 @@ impl SyntheticReviewStore {
             receipt: Arc::new(receipt),
             grant,
             closure_enrolled,
+            successor,
         })
     }
 
@@ -346,9 +372,11 @@ pub(super) fn serve() -> Result<(), Box<dyn std::error::Error>> {
         option_env!("BEACON_SYNTHETIC_REVIEW_TRIAL_ROOT")
             .ok_or_else(|| invalid_io("build has no disposable trial root"))?,
     );
-    let store = Arc::new(SyntheticReviewStore::open(
+    let store = Arc::new(SyntheticReviewStore::open_with(
         root,
         option_env!("BEACON_SYNTHETIC_REVIEW_GRANT"),
+        option_env!("BEACON_SYNTHETIC_REVIEW_CLOSURE") == Some("1"),
+        option_env!("BEACON_SYNTHETIC_REVIEW_SUCCESSOR_GRANT"),
     )?);
     let token = root.join("client.token");
     if !token.exists() {
@@ -583,6 +611,10 @@ struct Admission {
     pause_generation: u64,
     requested_at_ms: i64,
     deadline_at_ms: i64,
+    /// Present only on a separately granted successor; absent fields keep every original
+    /// admission's canonical bytes and digest unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    successor: Option<successor::SuccessorLink>,
 }
 
 fn to_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
@@ -678,106 +710,143 @@ fn admit(
                 }
                 return Ok((held.attempt, None));
             }
-            let (paused, pause_generation) = crate::dispatch::verified_pilot_pause(&tx)
-                .map_err(|_| Error::EvidenceUnavailable)?;
-            if paused {
-                return Err(Error::Paused);
-            }
-            let (busy, lost): (bool, bool) = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE kind=?1 AND state='requesting'),
-                    EXISTS(SELECT 1 FROM runs WHERE kind=?1 AND state='unconfirmed')",
-                [RUN_KIND],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if lost {
-                return Err(Error::UnresolvedAttempt);
-            }
-            if busy {
-                return Err(Error::ConcurrencyReached);
-            }
-            let grant = grant_matches(store, &identity)?;
-            let context = service
-                .context_for_candidate(&tx, candidate)
-                .map_err(context_error)?;
-            let evaluator_evidence = context
-                .current_evaluator_evidence()
-                .iter()
-                .find(|proof| proof.admitted().resident_id == evaluator)
-                .ok_or(Error::ReviewerNotAdmitted)?;
-            let activation = evaluator_evidence
-                .activation()
-                .ok_or(Error::PolicyUnresolved)?
-                .configured();
-            if activation.id != grant.activation_id
-                || !evaluator_evidence.gaps().is_empty()
-                || !activation
-                    .approved_features
-                    .contains(&crate::ProviderFeature::Completion)
-            {
-                return Err(Error::PolicyUnresolved);
-            }
-            let scope = TrialPacketScope {
-                workspace_id: identity.workspace,
-                mission_id: identity.mission,
-                manifest_sha256: raw_digest(&identity.manifest.value)?,
-                artifact_sha256: raw_digest(&identity.artifact.value)?,
-                evaluator: Evaluator {
-                    resident_id: evaluator,
-                    configuration_id: configuration,
-                },
-                activation_id: grant.activation_id,
-                rubric_sha256: raw_digest(&identity.rubric.value)?,
-                cap: PACKET_CAP,
-            };
-            let packet =
-                packet::freeze(&tx, &context, &scope).map_err(|_| Error::EvidenceUnavailable)?;
-            let request = packet::prepare_scripted_request(&packet)
-                .map_err(|_| Error::EvidenceUnavailable)?;
-            let charter = crate::project::current_charter_revision(
+            let (admission, request) = admit_within(
+                service,
                 &tx,
-                service.workspace_id,
-                identity.project,
-            )
-            .map_err(|_| Error::EvidenceUnavailable)?
-            .ok_or(Error::EvidenceUnavailable)?;
-            let admission = Admission {
-                grant_kind: GRANT_LABEL.to_owned(),
-                grant,
+                now,
+                candidate,
                 identity,
-                attempt: Uuid::new_v4(),
-                run: Uuid::new_v4(),
-                invocation: Uuid::new_v4(),
-                generation: Uuid::new_v4(),
-                purpose: PURPOSE.to_owned(),
-                request_key: key,
-                packet: packet.digest().into(),
-                request_digest: Digest::of(RAW, &request.bytes),
-                binding_digest: Digest::of(RAW, &to_bytes(&activation.binding)?),
-                charter_revision: charter,
-                pause_generation,
-                requested_at_ms: now,
-                deadline_at_ms: now
-                    .checked_add(DEADLINE_MS)
-                    .ok_or(Error::EvidenceUnavailable)?,
-            };
-            write_admission(&tx, &admission, packet.bytes(), &request)?;
+                key,
+                |identity| grant_matches(store, identity),
+                None,
+            )?;
             tx.commit()?;
-            let permit = SyntheticTaskPermit {
-                path: store.path.clone(),
-                identity: store.identity,
-                inode_lock: Arc::clone(&store.inode_lock),
-                account: Arc::clone(&service.accounts),
-                admission: admission.clone(),
-                deadline,
-            };
-            Ok((
-                view(&admission, State::Requesting)?,
-                Some(AdmittedTask {
-                    permit,
-                    request: request.bytes,
-                }),
-            ))
+            started(service, store, admission, request, deadline)
         })
+}
+
+/// Every current admission rule after the key, from Pause through the frozen packet, then the
+/// durable admission. Shared by the original request and the fixture successor so the successor can
+/// never take a shorter path. The caller commits and only then starts the task.
+#[allow(clippy::too_many_arguments)]
+fn admit_within(
+    service: &CandidateEvaluationService,
+    tx: &Transaction<'_>,
+    now: i64,
+    candidate: ProvenCandidate,
+    identity: RequestIdentity,
+    key: String,
+    grant: impl FnOnce(&RequestIdentity) -> Result<SyntheticGrant, Error>,
+    successor: Option<successor::SuccessorLink>,
+) -> Result<(Admission, Vec<u8>), Error> {
+    let (evaluator, configuration) = (identity.evaluator, identity.configuration);
+    let (paused, pause_generation) = crate::dispatch::verified_pilot_pause(tx)
+        .map_err(|_| Error::EvidenceUnavailable)?;
+    if paused {
+        return Err(Error::Paused);
+    }
+    let (busy, lost): (bool, bool) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE kind=?1 AND state='requesting'),
+            EXISTS(SELECT 1 FROM runs WHERE kind=?1 AND state='unconfirmed')",
+        [RUN_KIND],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if lost {
+        return Err(Error::UnresolvedAttempt);
+    }
+    if busy {
+        return Err(Error::ConcurrencyReached);
+    }
+    let grant = grant(&identity)?;
+    let context = service
+        .context_for_candidate(tx, candidate)
+        .map_err(context_error)?;
+    let evaluator_evidence = context
+        .current_evaluator_evidence()
+        .iter()
+        .find(|proof| proof.admitted().resident_id == evaluator)
+        .ok_or(Error::ReviewerNotAdmitted)?;
+    let activation = evaluator_evidence
+        .activation()
+        .ok_or(Error::PolicyUnresolved)?
+        .configured();
+    if activation.id != grant.activation_id
+        || !evaluator_evidence.gaps().is_empty()
+        || !activation
+            .approved_features
+            .contains(&crate::ProviderFeature::Completion)
+    {
+        return Err(Error::PolicyUnresolved);
+    }
+    let scope = TrialPacketScope {
+        workspace_id: identity.workspace,
+        mission_id: identity.mission,
+        manifest_sha256: raw_digest(&identity.manifest.value)?,
+        artifact_sha256: raw_digest(&identity.artifact.value)?,
+        evaluator: Evaluator {
+            resident_id: evaluator,
+            configuration_id: configuration,
+        },
+        activation_id: grant.activation_id,
+        rubric_sha256: raw_digest(&identity.rubric.value)?,
+        cap: PACKET_CAP,
+    };
+    let packet =
+        packet::freeze(tx, &context, &scope).map_err(|_| Error::EvidenceUnavailable)?;
+    let request = packet::prepare_scripted_request(&packet)
+        .map_err(|_| Error::EvidenceUnavailable)?;
+    let charter = crate::project::current_charter_revision(
+        &tx,
+        service.workspace_id,
+        identity.project,
+    )
+    .map_err(|_| Error::EvidenceUnavailable)?
+    .ok_or(Error::EvidenceUnavailable)?;
+    let admission = Admission {
+        grant_kind: GRANT_LABEL.to_owned(),
+        grant,
+        identity,
+        attempt: Uuid::new_v4(),
+        run: Uuid::new_v4(),
+        invocation: Uuid::new_v4(),
+        generation: Uuid::new_v4(),
+        purpose: PURPOSE.to_owned(),
+        request_key: key,
+        packet: packet.digest().into(),
+        request_digest: Digest::of(RAW, &request.bytes),
+        binding_digest: Digest::of(RAW, &to_bytes(&activation.binding)?),
+        charter_revision: charter,
+        pause_generation,
+        requested_at_ms: now,
+        deadline_at_ms: now
+            .checked_add(DEADLINE_MS)
+            .ok_or(Error::EvidenceUnavailable)?,
+        successor,
+    };
+    write_admission(tx, &admission, packet.bytes(), &request)?;
+    Ok((admission, request.bytes))
+}
+
+type StartedTask = Option<AdmittedTask>;
+
+/// Mint the single-use permit for a committed admission. Call only after COMMIT.
+fn started(
+    service: &CandidateEvaluationService,
+    store: &SyntheticReviewStore,
+    admission: Admission,
+    request: Vec<u8>,
+    deadline: Instant,
+) -> Result<(EvaluationAttempt, StartedTask), Error> {
+    let attempt = view(&admission, State::Requesting)?;
+    let permit = SyntheticTaskPermit {
+        path: store.path.clone(),
+        identity: store.identity,
+        inode_lock: Arc::clone(&store.inode_lock),
+        account: Arc::clone(&service.accounts),
+        admission,
+        deadline,
+    };
+    Ok((attempt, Some(AdmittedTask { permit, request })))
 }
 
 fn write_admission(
