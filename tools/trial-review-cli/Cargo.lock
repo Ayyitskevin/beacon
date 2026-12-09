@@ -96,9 +96,11 @@ version = "0.1.0"
 dependencies = [
  "beacond",
  "data-encoding",
+ "libc",
  "serde",
  "serde_json",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

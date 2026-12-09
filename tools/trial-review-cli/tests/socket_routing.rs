@@ -146,6 +146,8 @@ fn first_submit_socket_routes_only_first_request_and_retry_hits_primary_socket()
         socket_path: primary_sock.clone(),
         auth_token_path: token_path.clone(),
         submit_socket: SubmitSocketMode::FirstSubmitOnly(observer_sock.clone()),
+        first_close_socket: None,
+        first_successor_socket: None,
     });
 
     // 1. Read-only list hits primary socket.
@@ -222,6 +224,8 @@ fn ordinary_default_supervisor_refuses_prepare_and_request_with_policy_unresolve
         socket_path: socket_path.clone(),
         auth_token_path: token_path.clone(),
         submit_socket: SubmitSocketMode::Primary,
+        first_close_socket: None,
+        first_successor_socket: None,
     });
 
     let manifest_hex = digest_hex('a');

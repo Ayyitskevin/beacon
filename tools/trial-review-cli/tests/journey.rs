@@ -916,6 +916,8 @@ fn parse_args_requires_explicit_disposable_route_and_rejects_defaults() {
         submit_socket: SubmitSocketMode::FirstSubmitOnly(PathBuf::from(
             "/tmp/beacon-definitely-missing-observer.sock",
         )),
+        first_close_socket: None,
+        first_successor_socket: None,
     });
     let err = gateway
         .request_candidate_evaluation(

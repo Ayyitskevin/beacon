@@ -19,6 +19,21 @@ use beacond::{
 };
 use uuid::Uuid;
 
+pub mod closure;
+pub mod successor;
+pub use closure::{
+    CLOSURE_ACK_STATEMENT, CLOSURE_NO_SIDE_EFFECT_NOTICE, DELIVERY_SILENCE_NOTICE,
+    EvaluationLossDto, LastVerifiedObservationDto, LossCauseDto, classify_close_loss_error,
+    classify_inspect_loss_error, format_last_observation, format_loss_cause,
+    validate_closure_reason, verify_closed_loss, verify_loss_for_candidate,
+};
+pub use successor::{
+    EvaluationSuccessorDto, OLD_KEY_READBACK_NOTICE, SUCCESSOR_CONFIRM_KEYWORD,
+    SUCCESSOR_DUPLICATE_RISK_NOTICE, classify_prepare_successor_error,
+    classify_request_successor_error, format_changed_fields, verify_successor_dispatch_reply,
+    verify_successor_view,
+};
+
 const MAX_CANDIDATE_PAGES: usize = 64;
 
 pub const TRIAL_BANNER: &str = "Beacon Disposable Review Trial CLI (separate trial build — synthetic trial only; no live authority)";
@@ -38,6 +53,8 @@ pub struct ClientConfig {
     pub socket_path: PathBuf,
     pub auth_token_path: PathBuf,
     pub submit_socket: SubmitSocketMode,
+    pub first_close_socket: Option<PathBuf>,
+    pub first_successor_socket: Option<PathBuf>,
 }
 
 pub const USAGE: &str = "\
@@ -59,6 +76,13 @@ Optional fault-observer socket routing:
                               reads use --socket. Fails loudly if PATH is missing.
   --submit-socket PATH        Route all request_candidate_evaluation calls to PATH.
                               Mutually exclusive with --first-submit-socket.
+  --first-close-socket PATH   Route ONLY the first close_candidate_evaluation_loss call to PATH
+                              (for one-shot closure acknowledgment-loss testing); retries and
+                              inspect/read calls use --socket. Fails loudly if PATH is missing.
+  --first-successor-socket PATH
+                              Route ONLY the first request_successor_candidate_evaluation call to
+                              PATH (for one-shot successor acknowledgment-loss testing); retries and
+                              prepare/read calls use --socket. Fails loudly if PATH is missing.
   -h, --help                  Show this help text
 ";
 
@@ -68,6 +92,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Clien
     let mut auth_token_path: Option<PathBuf> = None;
     let mut first_submit_socket: Option<PathBuf> = None;
     let mut submit_socket: Option<PathBuf> = None;
+    let mut first_close_socket: Option<PathBuf> = None;
+    let mut first_successor_socket: Option<PathBuf> = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -90,6 +116,18 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Clien
             }
             "--submit-socket" => {
                 submit_socket = Some(PathBuf::from(required_value(&mut iter, "--submit-socket")?));
+            }
+            "--first-close-socket" => {
+                first_close_socket = Some(PathBuf::from(required_value(
+                    &mut iter,
+                    "--first-close-socket",
+                )?));
+            }
+            "--first-successor-socket" => {
+                first_successor_socket = Some(PathBuf::from(required_value(
+                    &mut iter,
+                    "--first-successor-socket",
+                )?));
             }
             other => return Err(format!("unknown option: {other}")),
         }
@@ -131,6 +169,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Clien
         socket_path: resolved_socket,
         auth_token_path: resolved_token,
         submit_socket: submit_mode,
+        first_close_socket,
+        first_successor_socket,
     }))
 }
 
@@ -185,6 +225,56 @@ pub trait TrialGateway {
         &mut self,
         attempt_id: Uuid,
     ) -> Result<EvaluationAttemptDto, LocalTransportError>;
+    fn inspect_candidate_evaluation_loss(
+        &mut self,
+        _attempt_id: Uuid,
+    ) -> Result<EvaluationLossDto, LocalTransportError> {
+        Err(LocalTransportError::Remote {
+            code: LocalErrorCode::ProtocolError,
+            retry_after_ms: None,
+        })
+    }
+    fn close_candidate_evaluation_loss(
+        &mut self,
+        _attempt_id: Uuid,
+        _observed_loss_digest: &str,
+        _reason: &str,
+        _confirmed: bool,
+    ) -> Result<EvaluationLossDto, LocalTransportError> {
+        Err(LocalTransportError::Remote {
+            code: LocalErrorCode::ProtocolError,
+            retry_after_ms: None,
+        })
+    }
+    fn prepare_successor_candidate_evaluation(
+        &mut self,
+        _predecessor_attempt_id: Uuid,
+        _predecessor_acceptance_digest: &str,
+        _manifest_digest: &str,
+        _evaluator_resident_id: Uuid,
+        _evaluator_configuration_id: Uuid,
+    ) -> Result<EvaluationSuccessorDto, LocalTransportError> {
+        Err(LocalTransportError::Remote {
+            code: LocalErrorCode::ProtocolError,
+            retry_after_ms: None,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn request_successor_candidate_evaluation(
+        &mut self,
+        _predecessor_attempt_id: Uuid,
+        _predecessor_acceptance_digest: &str,
+        _manifest_digest: &str,
+        _evaluator_resident_id: Uuid,
+        _evaluator_configuration_id: Uuid,
+        _request_key: &str,
+        _duplicate_risk_confirmed: bool,
+    ) -> Result<(EvaluationAttemptDto, EvaluationSuccessorDto), LocalTransportError> {
+        Err(LocalTransportError::Remote {
+            code: LocalErrorCode::ProtocolError,
+            retry_after_ms: None,
+        })
+    }
 }
 
 pub struct SupervisorGateway {
@@ -192,6 +282,10 @@ pub struct SupervisorGateway {
     auth_token_path: PathBuf,
     submit_socket: SubmitSocketMode,
     first_submit_consumed: bool,
+    first_close_socket: Option<PathBuf>,
+    first_close_consumed: bool,
+    first_successor_socket: Option<PathBuf>,
+    first_successor_consumed: bool,
 }
 
 impl SupervisorGateway {
@@ -201,6 +295,10 @@ impl SupervisorGateway {
             auth_token_path: config.auth_token_path,
             submit_socket: config.submit_socket,
             first_submit_consumed: false,
+            first_close_socket: config.first_close_socket,
+            first_close_consumed: false,
+            first_successor_socket: config.first_successor_socket,
+            first_successor_consumed: false,
         }
     }
 
@@ -226,6 +324,28 @@ impl SupervisorGateway {
             }
         };
         LocalSupervisorClient::connect(target, &self.auth_token_path)
+    }
+
+    fn socket_for_close(&mut self) -> Result<PathBuf, LocalTransportError> {
+        if let Some(path) = &self.first_close_socket
+            && !self.first_close_consumed
+        {
+            self.first_close_consumed = true;
+            ensure_unix_socket(path)?;
+            return Ok(path.clone());
+        }
+        Ok(self.socket_path.clone())
+    }
+
+    fn socket_for_successor(&mut self) -> Result<PathBuf, LocalTransportError> {
+        if let Some(path) = &self.first_successor_socket
+            && !self.first_successor_consumed
+        {
+            self.first_successor_consumed = true;
+            ensure_unix_socket(path)?;
+            return Ok(path.clone());
+        }
+        Ok(self.socket_path.clone())
     }
 }
 
@@ -329,6 +449,74 @@ impl TrialGateway for SupervisorGateway {
     ) -> Result<EvaluationAttemptDto, LocalTransportError> {
         self.connect_primary()?
             .read_candidate_evaluation(attempt_id)
+    }
+
+    fn inspect_candidate_evaluation_loss(
+        &mut self,
+        attempt_id: Uuid,
+    ) -> Result<EvaluationLossDto, LocalTransportError> {
+        closure::send_inspect_loss(&self.socket_path, &self.auth_token_path, attempt_id)
+    }
+
+    fn close_candidate_evaluation_loss(
+        &mut self,
+        attempt_id: Uuid,
+        observed_loss_digest: &str,
+        reason: &str,
+        confirmed: bool,
+    ) -> Result<EvaluationLossDto, LocalTransportError> {
+        let target = self.socket_for_close()?;
+        closure::send_close_loss(
+            &target,
+            &self.auth_token_path,
+            attempt_id,
+            observed_loss_digest,
+            reason,
+            confirmed,
+        )
+    }
+
+    fn prepare_successor_candidate_evaluation(
+        &mut self,
+        predecessor_attempt_id: Uuid,
+        predecessor_acceptance_digest: &str,
+        manifest_digest: &str,
+        evaluator_resident_id: Uuid,
+        evaluator_configuration_id: Uuid,
+    ) -> Result<EvaluationSuccessorDto, LocalTransportError> {
+        successor::send_prepare_successor(
+            &self.socket_path,
+            &self.auth_token_path,
+            predecessor_attempt_id,
+            predecessor_acceptance_digest,
+            manifest_digest,
+            evaluator_resident_id,
+            evaluator_configuration_id,
+        )
+    }
+
+    fn request_successor_candidate_evaluation(
+        &mut self,
+        predecessor_attempt_id: Uuid,
+        predecessor_acceptance_digest: &str,
+        manifest_digest: &str,
+        evaluator_resident_id: Uuid,
+        evaluator_configuration_id: Uuid,
+        request_key: &str,
+        duplicate_risk_confirmed: bool,
+    ) -> Result<(EvaluationAttemptDto, EvaluationSuccessorDto), LocalTransportError> {
+        let target = self.socket_for_successor()?;
+        successor::send_request_successor(
+            &target,
+            &self.auth_token_path,
+            predecessor_attempt_id,
+            predecessor_acceptance_digest,
+            manifest_digest,
+            evaluator_resident_id,
+            evaluator_configuration_id,
+            request_key,
+            duplicate_risk_confirmed,
+        )
     }
 }
 
@@ -605,7 +793,7 @@ fn format_mission_lifecycle(lifecycle: MissionLifecycle) -> &'static str {
     }
 }
 
-fn format_appendix_request(request: AppendixRequestDto) -> &'static str {
+pub(crate) fn format_appendix_request(request: AppendixRequestDto) -> &'static str {
     match request {
         AppendixRequestDto::PolicyDefault => "Policy default",
         AppendixRequestDto::Include => "Include appendix",
@@ -616,7 +804,7 @@ fn short_digest(digest: &str) -> &str {
     digest.get(..12).unwrap_or(digest)
 }
 
-fn list_all_candidates(
+pub(crate) fn list_all_candidates(
     gateway: &mut impl TrialGateway,
     mission_id: Uuid,
 ) -> Result<Vec<PreparedOutcomeCandidateDto>, String> {
@@ -653,7 +841,7 @@ fn list_all_candidates(
     ))
 }
 
-fn format_read_error(action: &str, error: &LocalTransportError) -> String {
+pub(crate) fn format_read_error(action: &str, error: &LocalTransportError) -> String {
     match classify_prepare_error(error) {
         RequestErrorClass::DefiniteRefusal { code, message } => {
             format!("Could not {action} [{code}]: {message}")
@@ -664,15 +852,15 @@ fn format_read_error(action: &str, error: &LocalTransportError) -> String {
     }
 }
 
-struct SelectableReviewer {
-    resident_id: Uuid,
-    configuration_id: Uuid,
-    label: String,
-    is_author: bool,
-    gaps_summary: String,
+pub(crate) struct SelectableReviewer {
+    pub(crate) resident_id: Uuid,
+    pub(crate) configuration_id: Uuid,
+    pub(crate) label: String,
+    pub(crate) is_author: bool,
+    pub(crate) gaps_summary: String,
 }
 
-fn build_reviewer_choices(
+pub(crate) fn build_reviewer_choices(
     mission: &MissionView,
     preview: &ReviewPreviewDto,
     residents: &[ResidentAgentView],
@@ -730,7 +918,7 @@ fn build_reviewer_choices(
     choices
 }
 
-fn resolve_reviewer_names(
+pub(crate) fn resolve_reviewer_names(
     preview: Option<&ReviewPreviewDto>,
     residents: &[ResidentAgentView],
 ) -> HashMap<Uuid, String> {
@@ -746,7 +934,7 @@ fn resolve_reviewer_names(
     names
 }
 
-fn write_attempt_details<W: Write>(
+pub(crate) fn write_attempt_details<W: Write>(
     out: &mut W,
     attempt: &EvaluationAttemptDto,
     reviewer_names: &HashMap<Uuid, String>,
@@ -839,7 +1027,7 @@ impl From<std::io::Error> for RunError {
     }
 }
 
-fn read_prompt_line<R: BufRead, W: Write>(
+pub(crate) fn read_prompt_line<R: BufRead, W: Write>(
     input: &mut R,
     out: &mut W,
     prompt: &str,
@@ -870,7 +1058,7 @@ fn ensure_authenticated<G: TrialGateway>(gateway: &mut G) -> Result<(), RunError
     }
 }
 
-fn load_and_print_attempts<G: TrialGateway, W: Write>(
+pub(crate) fn load_and_print_attempts<G: TrialGateway, W: Write>(
     gateway: &mut G,
     out: &mut W,
     mission_id: Uuid,
@@ -1001,10 +1189,18 @@ fn run_candidate_screen<G: TrialGateway, R: BufRead, W: Write>(
         )?;
         writeln!(out, "  3. Refresh recorded review requests (read-only)")?;
         writeln!(out, "  4. View full verified candidate document")?;
+        writeln!(
+            out,
+            "  5. Inspect / resolve an unconfirmed review loss (fixture-only)"
+        )?;
+        writeln!(
+            out,
+            "  6. Request a linked successor review after accepted loss (optional, fixture-only)"
+        )?;
         writeln!(out, "  b. Back to candidates (clears prepared request key)")?;
         writeln!(out, "  q. Quit")?;
 
-        let Some(choice) = read_prompt_line(input, out, "Action [1-4/b/q]: ")? else {
+        let Some(choice) = read_prompt_line(input, out, "Action [1-6/b/q]: ")? else {
             return Ok(false);
         };
         match choice.as_str() {
@@ -1241,13 +1437,40 @@ fn run_candidate_screen<G: TrialGateway, R: BufRead, W: Write>(
                 writeln!(out, "{document_text}")?;
                 writeln!(out, "--- End of Candidate Document ---")?;
             }
+            "5" => {
+                let keep_running = closure::run_unconfirmed_closure_flow(
+                    gateway,
+                    input,
+                    out,
+                    mission,
+                    candidate,
+                    &reviewer_names,
+                )?;
+                if !keep_running {
+                    return Ok(false);
+                }
+            }
+            "6" => {
+                let keep_running = successor::run_successor_flow(
+                    gateway,
+                    input,
+                    out,
+                    mission,
+                    candidate,
+                    &residents,
+                    &reviewer_names,
+                )?;
+                if !keep_running {
+                    return Ok(false);
+                }
+            }
             "b" | "B" => {
                 // Explicitly drop held requestKey when leaving this candidate.
                 drop(frozen_intent);
                 return Ok(true);
             }
             "q" | "Q" => return Ok(false),
-            _ => writeln!(out, "Enter 1-4, 'b', or 'q'.")?,
+            _ => writeln!(out, "Enter 1-6, 'b', or 'q'.")?,
         }
     }
 }
