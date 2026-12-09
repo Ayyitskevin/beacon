@@ -1869,6 +1869,19 @@ enum LocalCommand {
     ReadCandidateEvaluation {
         attempt_id: uuid::Uuid,
     },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[serde(rename_all = "camelCase")]
+    InspectCandidateEvaluationLoss {
+        attempt_id: uuid::Uuid,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[serde(rename_all = "camelCase")]
+    CloseCandidateEvaluationLoss {
+        attempt_id: uuid::Uuid,
+        observed_loss_digest: String,
+        reason: String,
+        confirmed: bool,
+    },
     #[serde(rename_all = "camelCase")]
     ListCandidateEvaluations {
         manifest_digest: String,
@@ -2046,6 +2059,14 @@ enum LocalResult {
     },
     ReadCandidateEvaluation {
         attempt: EvaluationAttemptDto,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    InspectCandidateEvaluationLoss {
+        loss: crate::candidate_evaluation_request::EvaluationLossView,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    CloseCandidateEvaluationLoss {
+        loss: crate::candidate_evaluation_request::EvaluationLossView,
     },
     ListCandidateEvaluations {
         attempts: Vec<EvaluationAttemptSummaryDto>,
@@ -2878,6 +2899,33 @@ impl LocalSupervisorServer {
                         .into(),
                 }
             }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            LocalCommand::InspectCandidateEvaluationLoss { attempt_id } => {
+                LocalResult::InspectCandidateEvaluationLoss {
+                    loss: self
+                        .candidate_evaluations
+                        .inspect_evaluation_loss(self.synthetic_review_store.as_deref(), attempt_id)
+                        .map_err(evaluation_request_error)?,
+                }
+            }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            LocalCommand::CloseCandidateEvaluationLoss {
+                attempt_id,
+                observed_loss_digest,
+                reason,
+                confirmed,
+            } => LocalResult::CloseCandidateEvaluationLoss {
+                loss: self
+                    .candidate_evaluations
+                    .close_evaluation_loss(
+                        self.synthetic_review_store.as_deref(),
+                        attempt_id,
+                        &observed_loss_digest,
+                        &reason,
+                        confirmed,
+                    )
+                    .map_err(evaluation_request_error)?,
+            },
             LocalCommand::ListCandidateEvaluations { manifest_digest } => {
                 LocalResult::ListCandidateEvaluations {
                     attempts: self
@@ -3665,6 +3713,9 @@ fn response_max(command: &LocalCommand) -> u64 {
         LocalCommand::PreviewMissionCompletion { .. } => MAX_COMPLETION_PREVIEW_RESPONSE_BYTES,
         LocalCommand::RequestCandidateEvaluation { .. }
         | LocalCommand::ReadCandidateEvaluation { .. } => MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES,
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        LocalCommand::InspectCandidateEvaluationLoss { .. }
+        | LocalCommand::CloseCandidateEvaluationLoss { .. } => MAX_MESSAGE_BYTES,
         // The ONE family that carries stored bytes, and the only reason this ceiling exists.
         LocalCommand::ReadOutcomeCandidateDocument { .. } => MAX_CANDIDATE_DOCUMENT_RESPONSE_BYTES,
         LocalCommand::OutcomeDocument { .. } => OUTCOME_DOCUMENT_RESPONSE_BYTES,
@@ -4565,6 +4616,8 @@ fn evaluation_request_error(error: EvaluationRequestError) -> LocalTransportErro
         E::UnresolvedAttempt => LocalErrorCode::EvaluationRequestUnresolvedAttempt,
         E::AttemptNotFound => LocalErrorCode::EvaluationAttemptNotFound,
         E::EvidenceUnavailable => LocalErrorCode::ReviewEvidenceUnavailable,
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        E::TrialLeaseExpired => LocalErrorCode::ReviewEvidenceUnavailable,
     })
 }
 
@@ -5177,6 +5230,29 @@ mod tests {
         let arms = command_vocabulary(include_str!("local_transport.rs"));
         assert!(arms.len() > 20, "the inventory did not find the vocabulary");
         assert_eq!(reaches_dispatch(&arms), None);
+    }
+
+    #[test]
+    fn fixture_closure_wire_is_feature_closed_and_requires_explicit_confirmation_field() {
+        let attempt = "d247eafe-04b9-43b2-bbf5-7718edb97f6e";
+        let inspect = serde_json::json!({
+            "name": "inspect_candidate_evaluation_loss", "attemptId": attempt,
+        });
+        let close = serde_json::json!({
+            "name": "close_candidate_evaluation_loss", "attemptId": attempt,
+            "observedLossDigest": "1".repeat(64), "reason": "I accept uncertainty", "confirmed": true,
+        });
+        assert_eq!(
+            serde_json::from_value::<LocalCommand>(inspect).is_ok(),
+            cfg!(feature = "synthetic-evaluation-trial")
+        );
+        assert_eq!(
+            serde_json::from_value::<LocalCommand>(close.clone()).is_ok(),
+            cfg!(feature = "synthetic-evaluation-trial")
+        );
+        let mut implicit = close;
+        implicit.as_object_mut().unwrap().remove("confirmed");
+        assert!(serde_json::from_value::<LocalCommand>(implicit).is_err());
     }
 
     #[test]

@@ -28,14 +28,20 @@ use crate::model_invocation_store::admit_invocation_within;
 use crate::outcome::SourceDigest;
 use crate::proposal::sha256;
 
+mod closure;
+#[cfg(all(test, target_os = "linux"))]
+mod closure_tests;
 mod identity;
 #[cfg(all(test, target_os = "linux"))]
 mod identity_tests;
 mod provision;
 mod reader;
 mod terminal;
+pub(crate) use closure::EvaluationLossView;
+pub(super) use closure::{close_loss, inspect_loss};
 use reader::{by_key, load, view};
 pub(super) use reader::{list, read};
+use terminal::LossCause;
 
 const PURPOSE: &str = "outcome_fidelity_evaluation";
 const RUN_KIND: &str = "model_evaluation";
@@ -65,6 +71,32 @@ impl FileIdentity {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ClosureStamp {
+    identity: FileIdentity,
+    closure_version: u8,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum TrialStoreStamp {
+    Legacy(FileIdentity),
+    Closure(ClosureStamp),
+}
+
+impl TrialStoreStamp {
+    fn closure_enrolled(&self, identity: FileIdentity) -> io::Result<bool> {
+        match self {
+            Self::Legacy(held) if *held == identity => Ok(false),
+            Self::Closure(held) if held.identity == identity && held.closure_version == 1 => {
+                Ok(true)
+            }
+            _ => Err(invalid_io("trial store provenance mismatch")),
+        }
+    }
+}
+
 /// This grant is compiled in. The database, caller and ordinary server cannot supply it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -90,6 +122,7 @@ pub(crate) struct SyntheticReviewStore {
     inode_lock: Arc<File>,
     receipt: Arc<File>,
     grant: Option<SyntheticGrant>,
+    closure_enrolled: bool,
 }
 
 fn invalid_io(message: &'static str) -> io::Error {
@@ -123,6 +156,18 @@ impl SyntheticReviewStore {
     }
 
     fn open(root: &Path, compiled_grant: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_enrollment(
+            root,
+            compiled_grant,
+            option_env!("BEACON_SYNTHETIC_REVIEW_CLOSURE") == Some("1"),
+        )
+    }
+
+    fn open_enrollment(
+        root: &Path,
+        compiled_grant: Option<&str>,
+        closure_build: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         identity::require_build()?;
         let newly_created = match fs::DirBuilder::new().mode(0o700).create(root) {
             Ok(()) => true,
@@ -150,24 +195,43 @@ impl SyntheticReviewStore {
             return Err(io::Error::last_os_error().into());
         }
         let identity_path = root.join("trial-store.json");
-        if newly_created {
+        let closure_enrolled = if newly_created {
             provision::copy_seed_if_configured(&mut file)?;
             let mut stamp = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&identity_path)?;
-            serde_json::to_writer(&mut stamp, &identity)?;
+            let enrollment = if closure_build {
+                TrialStoreStamp::Closure(ClosureStamp {
+                    identity,
+                    closure_version: 1,
+                })
+            } else {
+                TrialStoreStamp::Legacy(identity)
+            };
+            serde_json::to_writer(&mut stamp, &enrollment)?;
             stamp.sync_all()?;
+            File::open(root)?.sync_all()?;
+            closure_build
         } else {
             let stamp = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&identity_path)?;
-            if stamp.metadata()?.len() > 256
-                || serde_json::from_reader::<_, FileIdentity>(stamp)? != identity
+            let stamp_meta = stamp.metadata()?;
+            if !stamp_meta.is_file()
+                || stamp_meta.nlink() != 1
+                || stamp_meta.mode() & 0o077 != 0
+                || stamp_meta.len() > 256
+                || stamp_meta.uid() != metadata.uid()
             {
                 return Err(invalid_io("trial store provenance mismatch").into());
+            }
+            let enrolled =
+                serde_json::from_reader::<_, TrialStoreStamp>(stamp)?.closure_enrolled(identity)?;
+            if enrolled && !closure_build {
+                return Err(invalid_io("trial store requires the closure fixture build").into());
             }
             let reader =
                 open_bound_connection(&path, identity, &file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -179,7 +243,8 @@ impl SyntheticReviewStore {
             if schema != 38 {
                 return Err(invalid_io("existing trial runtime store must be schema 38").into());
             }
-        }
+            enrolled
+        };
         let grant = compiled_grant
             .map(serde_json::from_str::<SyntheticGrant>)
             .transpose()?;
@@ -187,7 +252,7 @@ impl SyntheticReviewStore {
             if grant.version != 1
                 || grant.store != identity
                 || grant.grant_id.is_nil()
-                || grant.accept_unclosed
+                || (grant.accept_unclosed && !closure_enrolled)
             {
                 return Err(
                     invalid_io("compiled grant does not name this exact trial store").into(),
@@ -217,6 +282,7 @@ impl SyntheticReviewStore {
             inode_lock: Arc::new(file),
             receipt: Arc::new(receipt),
             grant,
+            closure_enrolled,
         })
     }
 
@@ -461,7 +527,6 @@ impl SyntheticGrant {
     fn matches(&self, identity: &RequestIdentity) -> bool {
         self.version == 1
             && !self.grant_id.is_nil()
-            && !self.accept_unclosed
             && self.workspace_id == identity.workspace
             && self.mission_id == identity.mission
             && self.manifest_digest == identity.manifest.value
@@ -566,8 +631,35 @@ pub(super) fn request(
     configuration: Uuid,
     offered_key: &str,
 ) -> Result<EvaluationAttempt, Error> {
+    let (attempt, task) = admit(
+        service,
+        store,
+        manifest,
+        evaluator,
+        configuration,
+        offered_key,
+    )?;
+    if let Some(AdmittedTask { permit, request }) = task {
+        start_task(permit, request, Arc::clone(&store.receipt));
+    }
+    Ok(attempt)
+}
+
+struct AdmittedTask {
+    permit: SyntheticTaskPermit,
+    request: Vec<u8>,
+}
+
+fn admit(
+    service: &CandidateEvaluationService,
+    store: &SyntheticReviewStore,
+    manifest: &str,
+    evaluator: Uuid,
+    configuration: Uuid,
+    offered_key: &str,
+) -> Result<(EvaluationAttempt, Option<AdmittedTask>), Error> {
     let deadline = Instant::now() + Duration::from_millis(DEADLINE_MS as u64);
-    let (attempt, task) = service
+    service
         .accounts
         .with_authenticated_store(|connection, now| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -680,13 +772,12 @@ pub(super) fn request(
             };
             Ok((
                 view(&admission, State::Requesting)?,
-                Some((permit, request.bytes)),
+                Some(AdmittedTask {
+                    permit,
+                    request: request.bytes,
+                }),
             ))
-        })?;
-    if let Some((permit, request)) = task {
-        start_task(permit, request, Arc::clone(&store.receipt));
-    }
-    Ok(attempt)
+        })
 }
 
 fn write_admission(
@@ -815,9 +906,11 @@ impl SyntheticTaskPermit {
             return Err(Error::Paused);
         }
         let now = crate::unix_time_ms().map_err(|_| Error::EvidenceUnavailable)?;
+        if now >= self.admission.requested_at_ms + INITIAL_LEASE_MS {
+            return Err(Error::TrialLeaseExpired);
+        }
         if Instant::now() >= self.deadline
             || now >= self.admission.deadline_at_ms
-            || now >= self.admission.requested_at_ms + INITIAL_LEASE_MS
             || Digest::of(RAW, request) != self.admission.request_digest
         {
             return Err(Error::EvidenceUnavailable);
@@ -848,20 +941,26 @@ impl SyntheticTaskPermit {
         self,
         account: &crate::OperatorAccountService,
         connection: &mut Connection,
+        lease_expired: bool,
     ) -> Result<(), Error> {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let held = self.verify_on_connection(account, &tx)?;
         let now = crate::unix_time_ms().map_err(|_| Error::EvidenceUnavailable)?;
-        terminal::mark_lost(&tx, &held.admission, now)?;
+        let cause = if lease_expired {
+            LossCause::LeaseExpired
+        } else {
+            LossCause::TaskLost
+        };
+        terminal::mark_lost(&tx, &held.admission, now, cause)?;
         tx.commit()?;
         Ok(())
     }
 }
 
-fn report_loss(permit: SyntheticTaskPermit, reason: &dyn std::fmt::Display) {
+fn report_loss(permit: SyntheticTaskPermit, reason: &dyn std::fmt::Display, lease_expired: bool) {
     eprintln!("synthetic review {}: {reason}", permit.admission.attempt);
     let account = Arc::clone(&permit.account);
-    if let Err(error) = account.lose_synthetic_evaluation(permit) {
+    if let Err(error) = account.lose_synthetic_evaluation(permit, lease_expired) {
         eprintln!(
             "synthetic review: could not retain loss; exclusive startup recovery will recheck: {error}"
         );
@@ -889,16 +988,18 @@ fn start_task(permit: SyntheticTaskPermit, request: Vec<u8>, receipt: Arc<File>)
                         eprintln!("synthetic review: could not retain the response: {error}");
                     }
                 }
-                Err(error) => report_loss(permit, &error),
+                Err(error) => {
+                    report_loss(permit, &error, matches!(error, Error::TrialLeaseExpired))
+                }
             }
         });
     match worker {
         Ok(_) => {
             if let Err(error) = sender.send(permit) {
-                report_loss(error.0, &"worker did not take custody");
+                report_loss(error.0, &"worker did not take custody", false);
             }
         }
-        Err(error) => report_loss(permit, &error),
+        Err(error) => report_loss(permit, &error, false),
     }
 }
 
@@ -933,10 +1034,10 @@ pub(crate) fn verify_store_within(tx: &Transaction<'_>) -> rusqlite::Result<()> 
         let held = load(tx, workspace, id)
             .map_err(startup_error)?
             .ok_or_else(|| startup_error(Error::EvidenceUnavailable))?;
-        count += if held.attempt.state == State::Requesting {
-            1
-        } else {
-            2
+        count += match held.attempt.state {
+            State::Requesting => 1,
+            State::Interrupted if held.attempt.accepted_unclosed => 3,
+            _ => 2,
         };
     }
     let events: i64 = tx.query_row(
@@ -967,7 +1068,8 @@ pub(crate) fn reconcile_lost_within(tx: &Transaction<'_>, now: i64) -> rusqlite:
             .map_err(startup_error)?
             .ok_or_else(|| startup_error(Error::EvidenceUnavailable))?;
         if held.attempt.state == State::Requesting {
-            terminal::mark_lost(tx, &held.admission, now).map_err(startup_error)?;
+            terminal::mark_lost(tx, &held.admission, now, LossCause::SupervisorLost)
+                .map_err(startup_error)?;
         }
     }
     Ok(())

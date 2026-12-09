@@ -2,7 +2,7 @@
 
 use data_encoding::HEXLOWER;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::super::response::{ResponseProof, classify_response};
@@ -19,10 +19,54 @@ use crate::model_invocation_store::{
 };
 
 const SEQUENCE: i64 = 1;
+const ACCEPTANCE_SEQUENCE: i64 = 2;
 const OFFLINE_SUCCESS: u16 = 200;
 const RECEIPT_CODEC: &str = "beacon.evaluation_request.receipt.v1";
 const MAX_TRANSITION_BYTES: usize = (ENVELOPE_CEILING as usize).div_ceil(3) * 4 + 4096;
 const MAX_RECEIPT_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LossCause {
+    SupervisorLost,
+    TaskLost,
+    LeaseExpired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LastObservation {
+    NoneObserved,
+    HeadersRetained,
+    PartialBodyRetained,
+}
+
+#[derive(Debug)]
+pub(super) struct VerifiedLoss {
+    pub(super) digest: String,
+    pub(super) recorded_at_ms: i64,
+    pub(super) cause: Option<LossCause>,
+    pub(super) last_observation: LastObservation,
+    pub(super) acceptance: Option<VerifiedAcceptance>,
+}
+
+#[derive(Debug)]
+pub(super) struct VerifiedAcceptance {
+    pub(super) reason: String,
+    pub(super) recorded_at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AcceptanceEvidence {
+    observed_loss_digest: String,
+    reason: String,
+    confirmed: bool,
+    actor: String,
+    account_enrolled_at_ms: i64,
+    session_unlock_sequence: i64,
+    last_observation: Value,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Transition {
@@ -109,18 +153,23 @@ fn require_held_admission(connection: &Connection, held: &Admission) -> Result<(
     Ok(())
 }
 
-fn transition(connection: &Connection, held: &Admission) -> Result<Option<Transition>, Error> {
+fn transition(
+    connection: &Connection,
+    held: &Admission,
+    sequence: i64,
+) -> Result<Option<Transition>, Error> {
     let mut statement = connection.prepare(
         "SELECT sequence,state,canonicalizer,sha256,
                 CASE WHEN length(canonical_bytes)<=?3 THEN canonical_bytes END,
                 event_seq,recorded_at_ms
          FROM evaluation_attempt_transitions
-         WHERE workspace_id=?1 AND attempt_id=?2 ORDER BY sequence",
+         WHERE workspace_id=?1 AND attempt_id=?2 AND sequence=?4",
     )?;
     let mut rows = statement.query(params![
         held.identity.workspace.to_string(),
         held.attempt.to_string(),
         MAX_TRANSITION_BYTES as i64,
+        sequence,
     ])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
@@ -206,7 +255,10 @@ fn verify_no_completion(
     held: &Admission,
     invocation: &VerifiedInvocation,
 ) -> Result<(), Error> {
-    if !invocation.history().is_empty() || transition(connection, held)?.is_some() {
+    unclosed_observation(invocation)?;
+    if transition(connection, held, SEQUENCE)?.is_some()
+        || transition(connection, held, ACCEPTANCE_SEQUENCE)?.is_some()
+    {
         return Err(Error::EvidenceUnavailable);
     }
     verify_receipt(connection, held, None)?;
@@ -285,16 +337,62 @@ fn response_binding(
     }
 }
 
-fn lost_binding(held: &Admission, lease_expires_at_ms: i64) -> Value {
-    // Tag 4 is TaskLost. The last-observation tag 1 is NoneObserved.
-    json!([4, {
-        "generation": held.generation,
-        "leaseExpiresAtMs": lease_expires_at_ms,
-        "lastObservation": [1]
-    }])
+fn unclosed_observation(
+    invocation: &VerifiedInvocation,
+) -> Result<(LastObservation, Value), Error> {
+    let mut rows = invocation.history().rows();
+    let Some(headers) = rows.next() else {
+        return Ok((LastObservation::NoneObserved, json!([1])));
+    };
+    if headers.sequence != 1 || !matches!(headers.observation, TransportObservation::Headers { .. })
+    {
+        return Err(Error::EvidenceUnavailable);
+    }
+    let digest = |row: &InvocationObservationV1| {
+        row.digest()
+            .map(|bytes| HEXLOWER.encode(&bytes))
+            .map_err(|_| Error::EvidenceUnavailable)
+    };
+    let headers_digest = digest(headers)?;
+    let Some(prefix) = rows.next() else {
+        return Ok((LastObservation::HeadersRetained, json!([2, headers_digest])));
+    };
+    if prefix.sequence != 2
+        || !matches!(prefix.observation, TransportObservation::BodyPrefix { .. })
+        || rows.next().is_some()
+    {
+        return Err(Error::EvidenceUnavailable);
+    }
+    Ok((
+        LastObservation::PartialBodyRetained,
+        json!([3, headers_digest, digest(prefix)?]),
+    ))
 }
 
-fn transition_bytes(held: &Admission, now: i64, evidence: &Value) -> Result<Vec<u8>, Error> {
+fn lost_binding(
+    held: &Admission,
+    lease_expires_at_ms: i64,
+    cause: Option<LossCause>,
+    last: &Value,
+) -> Value {
+    // Tag 4 is TaskLost; old false-policy trials did not retain a cause.
+    let mut payload = json!({
+        "generation": held.generation,
+        "leaseExpiresAtMs": lease_expires_at_ms,
+        "lastObservation": last,
+    });
+    if let Some(cause) = cause {
+        payload["lossCause"] = json!(cause);
+    }
+    json!([4, payload])
+}
+
+fn transition_bytes(
+    held: &Admission,
+    sequence: i64,
+    now: i64,
+    evidence: &Value,
+) -> Result<Vec<u8>, Error> {
     let admission_digest = digest_bytes(ADMISSION_CODEC, &to_bytes(held)?);
     let bytes = to_bytes(&json!({
         "version": 1,
@@ -302,7 +400,7 @@ fn transition_bytes(held: &Admission, now: i64, evidence: &Value) -> Result<Vec<
         "runId": held.run,
         "invocationId": held.invocation,
         "admissionDigest": HEXLOWER.encode(&admission_digest),
-        "sequence": SEQUENCE,
+        "sequence": sequence,
         "recordedAtMs": now,
         "evidence": evidence,
     }))?;
@@ -315,6 +413,8 @@ fn transition_bytes(held: &Admission, now: i64, evidence: &Value) -> Result<Vec<
 fn terminal_receipt(
     held: &Admission,
     state: &str,
+    sequence: i64,
+    basis: &'static str,
     recorded_at_ms: i64,
     transition_digest: &str,
 ) -> Result<String, Error> {
@@ -326,11 +426,11 @@ fn terminal_receipt(
         run_id: held.run,
         invocation_id: held.invocation,
         admission_digest: &HEXLOWER.encode(&admission_digest),
-        transition_sequence: SEQUENCE,
+        transition_sequence: sequence,
         transition_digest,
         repository: "not_applicable",
         outcome: state,
-        basis: "observed_scripted_transport",
+        basis,
         recorded_at_ms,
     })
     .map_err(|_| Error::EvidenceUnavailable)?;
@@ -340,16 +440,16 @@ fn terminal_receipt(
     Ok(json)
 }
 
-fn event_extras(transition_digest: &str, receipt: Option<&str>) -> Value {
+fn event_extras(sequence: i64, transition_digest: &str, receipt: Option<&str>) -> Value {
     match receipt {
         Some(receipt) => json!({
-            "transitionSequence": SEQUENCE,
+            "transitionSequence": sequence,
             "transitionDigest": transition_digest,
             "receiptVersion": 1,
             "receiptDigest": HEXLOWER.encode(&digest_bytes(RECEIPT_CODEC, receipt.as_bytes())),
         }),
         None => json!({
-            "transitionSequence": SEQUENCE,
+            "transitionSequence": sequence,
             "transitionDigest": transition_digest,
         }),
     }
@@ -362,72 +462,249 @@ pub(super) fn verify_state(
     invocation: &VerifiedInvocation,
     state: &str,
     ended_at_ms: Option<i64>,
-) -> Result<EvaluationAttempt, Error> {
+) -> Result<(EvaluationAttempt, Option<VerifiedLoss>), Error> {
     let lease = held_run_lease(connection, held, state, ended_at_ms)?;
     if state == "requesting" && ended_at_ms.is_none() {
         verify_no_completion(connection, held, invocation)?;
-        return view(held, State::Requesting);
+        return Ok((view(held, State::Requesting)?, None));
     }
     let ended = ended_at_ms.ok_or(Error::EvidenceUnavailable)?;
     elapsed_since_admission(held, ended)?;
-    let transition = transition(connection, held)?.ok_or(Error::EvidenceUnavailable)?;
-    let (evidence, proof_and_raw) = match state {
-        "unconfirmed" if invocation.history().is_empty() => (lost_binding(held, lease), None),
+    if matches!(state, "unconfirmed" | "interrupted") {
+        return verify_loss_state(connection, held, invocation, lease, state, ended);
+    }
+    let first = transition(connection, held, SEQUENCE)?.ok_or(Error::EvidenceUnavailable)?;
+    if transition(connection, held, ACCEPTANCE_SEQUENCE)?.is_some() {
+        return Err(Error::EvidenceUnavailable);
+    }
+    let (evidence, proof, raw) = match state {
         "response_retained" | "response_invalid" => {
             let (raw, terminal) = stored_response(connection, held, invocation, ended)?;
             let proof = classify_response(raw, packet, &raw_digest(&held.identity.rubric.value)?);
             if state != state_name(proof.state)? {
                 return Err(Error::EvidenceUnavailable);
             }
-            (response_binding(&proof, terminal)?, Some((proof, raw)))
+            (response_binding(&proof, terminal)?, proof, raw)
         }
         _ => return Err(Error::EvidenceUnavailable),
     };
-    let bytes = transition_bytes(held, ended, &evidence)?;
+    let digest = verify_transition(held, &first, SEQUENCE, state, ended, &evidence)?;
+    check_event_count(connection, held, 1)?;
+    let receipt = terminal_receipt(
+        held,
+        state,
+        SEQUENCE,
+        "observed_scripted_transport",
+        ended,
+        &digest,
+    )?;
+    verify_receipt(connection, held, Some((state, &receipt, ended)))?;
+    verify_event(
+        connection,
+        held,
+        first.event_sequence,
+        "evaluation.request.finished",
+        event_extras(SEQUENCE, &digest, Some(&receipt)),
+        ended,
+    )?;
+    let mut attempt = view(held, proof.state)?;
+    attempt.response_digest = Some((&Digest::of(RAW, raw)).into());
+    attempt.parser_profile = Some(PROFILE.to_owned());
+    attempt.invalid_cause = proof.invalid_cause;
+    attempt.judgment = proof.judgment;
+    Ok((attempt, None))
+}
+
+fn verify_transition(
+    held: &Admission,
+    transition: &Transition,
+    sequence: i64,
+    state: &str,
+    at: i64,
+    evidence: &Value,
+) -> Result<String, Error> {
+    let bytes = transition_bytes(held, sequence, at, evidence)?;
     let digest = digest_bytes(TRANSITION_CODEC, &bytes);
-    if transition.sequence != SEQUENCE
+    if transition.sequence != sequence
         || transition.state != state
         || transition.canonicalizer != TRANSITION_CODEC
         || transition.digest != digest
         || transition.bytes != bytes
-        || transition.recorded_at_ms != ended
+        || transition.recorded_at_ms != at
     {
         return Err(Error::EvidenceUnavailable);
     }
-    check_event_count(connection, held, 1)?;
-    let digest = HEXLOWER.encode(&digest);
-    match proof_and_raw {
-        None => {
-            verify_receipt(connection, held, None)?;
-            verify_event(
-                connection,
-                held,
-                transition.event_sequence,
-                "evaluation.request.unconfirmed",
-                event_extras(&digest, None),
-                ended,
-            )?;
-            view(held, State::Unconfirmed)
-        }
-        Some((proof, raw)) => {
-            let receipt = terminal_receipt(held, state, ended, &digest)?;
-            verify_receipt(connection, held, Some((state, &receipt, ended)))?;
-            verify_event(
-                connection,
-                held,
-                transition.event_sequence,
-                "evaluation.request.finished",
-                event_extras(&digest, Some(&receipt)),
-                ended,
-            )?;
-            let mut attempt = view(held, proof.state)?;
-            attempt.response_digest = Some((&Digest::of(RAW, raw)).into());
-            attempt.parser_profile = Some(PROFILE.to_owned());
-            attempt.invalid_cause = proof.invalid_cause;
-            attempt.judgment = proof.judgment;
-            Ok(attempt)
-        }
+    Ok(HEXLOWER.encode(&digest))
+}
+
+const FIXTURE_ACTOR: &str = "authenticated_fixture_operator";
+
+pub(super) fn normalize_reason(input: &str) -> Result<&str, Error> {
+    let reason = input.trim();
+    if reason.is_empty() || reason.len() > 256 || input.chars().any(char::is_control) {
+        return Err(Error::KeyConflict);
     }
+    Ok(reason)
+}
+
+fn evidence_payload(transition: &Transition, tag: u64) -> Result<Value, Error> {
+    let encoded: Value =
+        serde_json::from_slice(&transition.bytes).map_err(|_| Error::EvidenceUnavailable)?;
+    let array = encoded
+        .get("evidence")
+        .and_then(Value::as_array)
+        .ok_or(Error::EvidenceUnavailable)?;
+    match array.as_slice() {
+        [found, payload] if found.as_u64() == Some(tag) && payload.is_object() => {
+            Ok(payload.clone())
+        }
+        _ => Err(Error::EvidenceUnavailable),
+    }
+}
+
+fn enrolled_at(connection: &Connection) -> Result<i64, Error> {
+    Ok(connection.query_row(
+        "SELECT created_at_ms FROM operator_accounts WHERE singleton=1 AND role='owner'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn verify_actor(
+    connection: &Connection,
+    evidence: &AcceptanceEvidence,
+    at: i64,
+) -> Result<(), Error> {
+    if evidence.actor != FIXTURE_ACTOR
+        || !evidence.confirmed
+        || evidence.account_enrolled_at_ms != enrolled_at(connection)?
+        || evidence.session_unlock_sequence <= 0
+        || !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM security_events WHERE sequence=?1
+             AND kind='session.unlocked' AND occurred_at_ms BETWEEN ?2 AND ?3)",
+            params![
+                evidence.session_unlock_sequence,
+                evidence.account_enrolled_at_ms,
+                at
+            ],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(Error::EvidenceUnavailable);
+    }
+    Ok(())
+}
+
+fn verify_loss_state(
+    connection: &Connection,
+    held: &Admission,
+    invocation: &VerifiedInvocation,
+    lease: i64,
+    state: &str,
+    ended: i64,
+) -> Result<(EvaluationAttempt, Option<VerifiedLoss>), Error> {
+    let first = transition(connection, held, SEQUENCE)?.ok_or(Error::EvidenceUnavailable)?;
+    let first_at = first.recorded_at_ms;
+    let loss_payload = evidence_payload(&first, 4)?;
+    let cause: Option<LossCause> = loss_payload
+        .get("lossCause")
+        .map(|cause| serde_json::from_value(cause.clone()).map_err(|_| Error::EvidenceUnavailable))
+        .transpose()?;
+    let (last_observation, last) = unclosed_observation(invocation)?;
+    if first_at < held.requested_at_ms
+        || first_at > ended
+        || (cause == Some(LossCause::LeaseExpired) && first_at < lease)
+        || (cause.is_none()
+            && (held.grant.accept_unclosed || last_observation != LastObservation::NoneObserved))
+    {
+        return Err(Error::EvidenceUnavailable);
+    }
+    let digest = verify_transition(
+        held,
+        &first,
+        SEQUENCE,
+        "unconfirmed",
+        first_at,
+        &lost_binding(held, lease, cause, &last),
+    )?;
+    verify_event(
+        connection,
+        held,
+        first.event_sequence,
+        "evaluation.request.unconfirmed",
+        event_extras(SEQUENCE, &digest, None),
+        first_at,
+    )?;
+
+    let second = transition(connection, held, ACCEPTANCE_SEQUENCE)?;
+    let (attempt, acceptance) = match (state, second) {
+        ("unconfirmed", None) if first_at == ended => {
+            check_event_count(connection, held, 1)?;
+            verify_receipt(connection, held, None)?;
+            (view(held, State::Unconfirmed)?, None)
+        }
+        ("interrupted", Some(second))
+            if held.grant.accept_unclosed && second.event_sequence > first.event_sequence =>
+        {
+            let evidence: AcceptanceEvidence =
+                serde_json::from_value(evidence_payload(&second, 5)?)
+                    .map_err(|_| Error::EvidenceUnavailable)?;
+            if evidence.observed_loss_digest != digest
+                || evidence.last_observation != last
+                || normalize_reason(&evidence.reason).map_err(|_| Error::EvidenceUnavailable)?
+                    != evidence.reason
+            {
+                return Err(Error::EvidenceUnavailable);
+            }
+            verify_actor(connection, &evidence, ended)?;
+            let terminal_digest = verify_transition(
+                held,
+                &second,
+                ACCEPTANCE_SEQUENCE,
+                "interrupted",
+                ended,
+                &json!([5, &evidence]),
+            )?;
+            let receipt = terminal_receipt(
+                held,
+                "interrupted",
+                ACCEPTANCE_SEQUENCE,
+                "accepted_unclosed",
+                ended,
+                &terminal_digest,
+            )?;
+            verify_receipt(connection, held, Some(("interrupted", &receipt, ended)))?;
+            verify_event(
+                connection,
+                held,
+                second.event_sequence,
+                "evaluation.request.finished",
+                event_extras(ACCEPTANCE_SEQUENCE, &terminal_digest, Some(&receipt)),
+                ended,
+            )?;
+            check_event_count(connection, held, 2)?;
+            let mut attempt = view(held, State::Interrupted)?;
+            attempt.accepted_unclosed = true;
+            (
+                attempt,
+                Some(VerifiedAcceptance {
+                    reason: evidence.reason,
+                    recorded_at_ms: ended,
+                }),
+            )
+        }
+        _ => return Err(Error::EvidenceUnavailable),
+    };
+    Ok((
+        attempt,
+        Some(VerifiedLoss {
+            digest,
+            recorded_at_ms: first_at,
+            cause,
+            last_observation,
+            acceptance,
+        }),
+    ))
 }
 
 fn invocation(tx: &Transaction<'_>, held: &Admission) -> Result<VerifiedInvocation, Error> {
@@ -476,18 +753,38 @@ fn close_attempt(
     now: i64,
     evidence: &Value,
 ) -> Result<(), Error> {
-    let bytes = transition_bytes(held, now, evidence)?;
+    update_run(tx, held, lease, state, now)?;
+    persist_transition(
+        tx,
+        held,
+        SEQUENCE,
+        state,
+        now,
+        evidence,
+        "observed_scripted_transport",
+    )
+}
+
+fn persist_transition(
+    tx: &Transaction<'_>,
+    held: &Admission,
+    sequence: i64,
+    state: &str,
+    now: i64,
+    evidence: &Value,
+    basis: &'static str,
+) -> Result<(), Error> {
+    let bytes = transition_bytes(held, sequence, now, evidence)?;
     let digest = digest_bytes(TRANSITION_CODEC, &bytes);
     let digest_text = HEXLOWER.encode(&digest);
     let receipt = (state != "unconfirmed")
-        .then(|| terminal_receipt(held, state, now, &digest_text))
+        .then(|| terminal_receipt(held, state, sequence, basis, now, &digest_text))
         .transpose()?;
     let event_kind = if receipt.is_some() {
         "evaluation.request.finished"
     } else {
         "evaluation.request.unconfirmed"
     };
-    update_run(tx, held, lease, state, now)?;
     if let Some(receipt) = &receipt {
         tx.execute(
             "INSERT INTO receipts(workspace_id,run_id,version,outcome,receipt_json,recorded_at_ms)
@@ -505,7 +802,7 @@ fn close_attempt(
         tx,
         held,
         event_kind,
-        event_extras(&digest_text, receipt.as_deref()),
+        event_extras(sequence, &digest_text, receipt.as_deref()),
         now,
     )?;
     tx.execute(
@@ -515,7 +812,7 @@ fn close_attempt(
         params![
             held.identity.workspace.to_string(),
             held.attempt.to_string(),
-            SEQUENCE,
+            sequence,
             state,
             TRANSITION_CODEC,
             &digest[..],
@@ -527,6 +824,75 @@ fn close_attempt(
     Ok(())
 }
 
+/// Called only after an authenticated inspection and exact-loss check in this same writer
+/// transaction. End the Run locally without appending any transport observation.
+pub(super) fn accept_loss(
+    tx: &Transaction<'_>,
+    held: &Admission,
+    loss: &VerifiedLoss,
+    reason: &str,
+    now: i64,
+) -> Result<(), Error> {
+    require_held_admission(tx, held)?;
+    if !held.grant.accept_unclosed
+        || loss.acceptance.is_some()
+        || now < loss.recorded_at_ms
+        || normalize_reason(reason)? != reason
+    {
+        return Err(Error::EvidenceUnavailable);
+    }
+    held_run_lease(tx, held, "unconfirmed", Some(loss.recorded_at_ms))?;
+    let (last_observation, last) = unclosed_observation(&invocation(tx, held)?)?;
+    if last_observation != loss.last_observation {
+        return Err(Error::EvidenceUnavailable);
+    }
+    let session_unlock_sequence = tx.query_row(
+        "SELECT sequence FROM security_events WHERE kind='session.unlocked'
+         ORDER BY sequence DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let evidence = AcceptanceEvidence {
+        observed_loss_digest: loss.digest.clone(),
+        reason: reason.to_owned(),
+        confirmed: true,
+        actor: FIXTURE_ACTOR.to_owned(),
+        account_enrolled_at_ms: enrolled_at(tx)?,
+        session_unlock_sequence,
+        last_observation: last,
+    };
+    verify_actor(tx, &evidence, now)?;
+    let changed = tx.execute(
+        "UPDATE runs SET state='interrupted',ended_at_ms=?1
+         WHERE workspace_id=?2 AND id=?3 AND kind=?4 AND state='unconfirmed' AND ended_at_ms=?5
+         AND EXISTS(SELECT 1 FROM evaluation_attempts a
+           WHERE a.workspace_id=runs.workspace_id AND a.run_id=runs.id
+             AND a.id=?6 AND a.invocation_id=?7 AND a.task_generation=?8 AND a.accept_unclosed=1)",
+        params![
+            now,
+            held.identity.workspace.to_string(),
+            held.run.to_string(),
+            RUN_KIND,
+            loss.recorded_at_ms,
+            held.attempt.to_string(),
+            held.invocation.to_string(),
+            held.generation.to_string()
+        ],
+    )?;
+    if changed != 1 {
+        return Err(Error::EvidenceUnavailable);
+    }
+    persist_transition(
+        tx,
+        held,
+        ACCEPTANCE_SEQUENCE,
+        "interrupted",
+        now,
+        &json!([5, evidence]),
+        "accepted_unclosed",
+    )
+}
+
 pub(super) fn finish(
     tx: &Transaction<'_>,
     held: &Admission,
@@ -536,7 +902,11 @@ pub(super) fn finish(
 ) -> Result<(), Error> {
     require_held_admission(tx, held)?;
     let lease = held_run_lease(tx, held, "requesting", None)?;
-    verify_no_completion(tx, held, &invocation(tx, held)?)?;
+    let opened = invocation(tx, held)?;
+    verify_no_completion(tx, held, &opened)?;
+    if !opened.history().is_empty() {
+        return Err(Error::EvidenceUnavailable);
+    }
     let elapsed_ms = elapsed_since_admission(held, now)?;
     // The private in-process peer returns a complete body on success. Its protocol maps a
     // successful reply to status 200 and has no HTTP headers. C2 records that observation only
@@ -585,17 +955,27 @@ pub(super) fn finish(
     )
 }
 
-pub(super) fn mark_lost(tx: &Transaction<'_>, held: &Admission, now: i64) -> Result<(), Error> {
+pub(super) fn mark_lost(
+    tx: &Transaction<'_>,
+    held: &Admission,
+    now: i64,
+    cause: LossCause,
+) -> Result<(), Error> {
     require_held_admission(tx, held)?;
     let lease = held_run_lease(tx, held, "requesting", None)?;
-    verify_no_completion(tx, held, &invocation(tx, held)?)?;
+    let current = invocation(tx, held)?;
+    verify_no_completion(tx, held, &current)?;
     elapsed_since_admission(held, now)?;
+    if cause == LossCause::LeaseExpired && now < lease {
+        return Err(Error::EvidenceUnavailable);
+    }
+    let (_, last) = unclosed_observation(&current)?;
     close_attempt(
         tx,
         held,
         lease,
         "unconfirmed",
         now,
-        &lost_binding(held, lease),
+        &lost_binding(held, lease, Some(cause), &last),
     )
 }

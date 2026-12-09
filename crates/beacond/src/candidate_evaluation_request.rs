@@ -19,8 +19,8 @@ mod trial;
 
 #[cfg(feature = "synthetic-evaluation-trial")]
 pub(crate) use trial::{
-    SyntheticReviewStore, SyntheticTaskPermit, reconcile_lost_within, verify_store_after_recovery,
-    verify_store_within,
+    EvaluationLossView, SyntheticReviewStore, SyntheticTaskPermit, reconcile_lost_within,
+    verify_store_after_recovery, verify_store_within,
 };
 #[cfg(not(feature = "synthetic-evaluation-trial"))]
 pub(crate) enum SyntheticReviewStore {}
@@ -72,6 +72,8 @@ pub enum EvaluationRequestError {
     UnresolvedAttempt,
     AttemptNotFound,
     EvidenceUnavailable,
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    TrialLeaseExpired,
 }
 
 impl fmt::Display for EvaluationRequestError {
@@ -88,6 +90,8 @@ impl fmt::Display for EvaluationRequestError {
             Self::UnresolvedAttempt => "UnresolvedAttempt",
             Self::AttemptNotFound => "AttemptNotFound",
             Self::EvidenceUnavailable => "EvidenceUnavailable",
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Self::TrialLeaseExpired => "TrialLeaseExpired",
         })
     }
 }
@@ -107,6 +111,35 @@ impl From<rusqlite::Error> for EvaluationRequestError {
 }
 
 impl CandidateEvaluationService {
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub(crate) fn inspect_evaluation_loss(
+        &self,
+        store: Option<&SyntheticReviewStore>,
+        attempt_id: Uuid,
+    ) -> Result<EvaluationLossView, EvaluationRequestError> {
+        if let Some(store) = store {
+            return trial::inspect_loss(self, store, attempt_id);
+        }
+        self.accounts
+            .with_authenticated_store(|_, _| Err(EvaluationRequestError::PolicyUnresolved))
+    }
+
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub(crate) fn close_evaluation_loss(
+        &self,
+        store: Option<&SyntheticReviewStore>,
+        attempt_id: Uuid,
+        loss_digest: &str,
+        reason: &str,
+        confirmed: bool,
+    ) -> Result<EvaluationLossView, EvaluationRequestError> {
+        if let Some(store) = store {
+            return trial::close_loss(self, store, attempt_id, loss_digest, reason, confirmed);
+        }
+        self.accounts
+            .with_authenticated_store(|_, _| Err(EvaluationRequestError::PolicyUnresolved))
+    }
+
     pub(crate) fn prepare_evaluation_request(
         &self,
         manifest_digest: &str,

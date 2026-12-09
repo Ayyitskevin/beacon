@@ -280,7 +280,7 @@ impl OperatorAccountService {
     ) -> Result<(), crate::candidate_evaluation_request::EvaluationRequestError> {
         let mut state = self.lock_state()?;
         if let Err(error) = permit.finish_on_connection(self, &mut state.connection, response) {
-            if let Err(loss) = permit.mark_lost_on_connection(self, &mut state.connection) {
+            if let Err(loss) = permit.mark_lost_on_connection(self, &mut state.connection, false) {
                 eprintln!("synthetic review: failed to retain loss after terminal refusal: {loss}");
             }
             return Err(error);
@@ -303,9 +303,10 @@ impl OperatorAccountService {
     pub(crate) fn lose_synthetic_evaluation(
         &self,
         permit: crate::candidate_evaluation_request::SyntheticTaskPermit,
+        lease_expired: bool,
     ) -> Result<(), crate::candidate_evaluation_request::EvaluationRequestError> {
         let mut state = self.lock_state()?;
-        permit.mark_lost_on_connection(self, &mut state.connection)
+        permit.mark_lost_on_connection(self, &mut state.connection, lease_expired)
     }
 
     pub fn status(&self) -> Result<OperatorSessionStatus, OperatorAccountError> {

@@ -33,6 +33,7 @@ pub(super) struct Held {
     pub(super) admission: Admission,
     pub(super) packet: VerifiedEvaluationPacket,
     pub(super) attempt: EvaluationAttempt,
+    pub(super) loss: Option<super::terminal::VerifiedLoss>,
 }
 
 pub(super) fn view(admission: &Admission, state: State) -> Result<EvaluationAttempt, Error> {
@@ -196,7 +197,6 @@ fn verify_admission(
         || admission.requested_at_ms.checked_add(DEADLINE_MS) != Some(admission.deadline_at_ms)
         || admission.deadline_at_ms != row.deadline_at_ms
         || row.accept_unclosed != i64::from(admission.grant.accept_unclosed)
-        || admission.grant.accept_unclosed
     {
         return Err(Error::EvidenceUnavailable);
     }
@@ -457,7 +457,7 @@ pub(super) fn load(
     )? {
         return Err(Error::EvidenceUnavailable);
     }
-    let attempt = super::terminal::verify_state(
+    let (attempt, loss) = super::terminal::verify_state(
         transaction,
         &admission,
         &packet,
@@ -469,6 +469,7 @@ pub(super) fn load(
         admission,
         packet,
         attempt,
+        loss,
     }))
 }
 

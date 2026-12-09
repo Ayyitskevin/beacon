@@ -197,3 +197,49 @@ fn assert_request_refused(service: &CandidateEvaluationService, target: &Synthet
         Err(Error::EvidenceUnavailable)
     ));
 }
+
+fn grant_for_root(path: &Path, accept_unclosed: bool) -> SyntheticGrant {
+    let identity = FileIdentity::from_metadata(&fs::metadata(path).unwrap());
+    SyntheticGrant {
+        version: 1,
+        grant_id: Uuid::new_v4(),
+        store: identity,
+        workspace_id: Uuid::new_v4(),
+        mission_id: Uuid::new_v4(),
+        manifest_digest: "1".repeat(64),
+        artifact_digest: "2".repeat(64),
+        author_resident_id: Uuid::new_v4(),
+        evaluator_resident_id: Uuid::new_v4(),
+        evaluator_configuration_id: Uuid::new_v4(),
+        activation_id: Uuid::new_v4(),
+        rubric_digest: "3".repeat(64),
+        accept_unclosed,
+    }
+}
+
+#[test]
+fn closure_enrollment_never_upgrades_a_prior_root_or_default_build() {
+    let fixture = Fixture::new();
+    let old = fixture.0.join("old");
+    let store = SyntheticReviewStore::open_enrollment(&old, None, false).unwrap();
+    start(&store);
+    let grant = std::str::from_utf8(&to_bytes(&grant_for_root(store.path(), true)).unwrap())
+        .unwrap()
+        .to_owned();
+    drop(store);
+    let old_reader = SyntheticReviewStore::open_enrollment(&old, None, true).unwrap();
+    assert!(!old_reader.closure_enrolled);
+    drop(old_reader);
+    assert!(SyntheticReviewStore::open_enrollment(&old, Some(&grant), true).is_err());
+
+    let fresh = fixture.0.join("fresh");
+    let store = SyntheticReviewStore::open_enrollment(&fresh, None, true).unwrap();
+    start(&store);
+    let grant = std::str::from_utf8(&to_bytes(&grant_for_root(store.path(), true)).unwrap())
+        .unwrap()
+        .to_owned();
+    drop(store);
+    assert!(SyntheticReviewStore::open_enrollment(&fresh, Some(&grant), false).is_err());
+    let reopened = SyntheticReviewStore::open_enrollment(&fresh, Some(&grant), true).unwrap();
+    assert!(reopened.closure_enrolled && reopened.grant.unwrap().accept_unclosed);
+}
