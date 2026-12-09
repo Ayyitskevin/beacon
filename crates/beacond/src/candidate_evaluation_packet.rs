@@ -194,7 +194,7 @@ impl From<MalformedFidelityPacket> for FidelityPacketRefusal {
 pub struct PacketCap(u64);
 
 impl PacketCap {
-    pub fn new(bytes: u64) -> Self {
+    pub const fn new(bytes: u64) -> Self {
         Self(bytes)
     }
 

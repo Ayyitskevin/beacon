@@ -19,6 +19,7 @@ mod candidate_evaluation;
 mod candidate_evaluation_adapter;
 mod candidate_evaluation_collector;
 mod candidate_evaluation_packet;
+pub mod candidate_evaluation_request;
 mod candidate_evaluation_result;
 mod check_preflight;
 mod declared_checks;
@@ -64,6 +65,8 @@ mod sample_project;
 mod sandbox;
 mod spend;
 mod starter_organization;
+#[cfg(all(test, feature = "synthetic-evaluation-trial"))]
+mod synthetic_review_migration_tests;
 mod team;
 mod worktree;
 
@@ -93,7 +96,8 @@ pub use disk_encryption::{
     render_conclusion,
 };
 pub use local_transport::{
-    AppendixRequestDto, CandidateDocumentFault, LocalErrorCode, LocalServerConfig,
+    AppendixRequestDto, CandidateDocumentFault, EvaluationAttemptDto, EvaluationAttemptJudgmentDto,
+    EvaluationAttemptStateDto, EvaluationAttemptSummaryDto, LocalErrorCode, LocalServerConfig,
     LocalSupervisorClient, LocalSupervisorServer, LocalTransportError, OutcomeCandidateDocumentDto,
     OutcomeCandidatePageDto, PostPreparationFault, PreparedOutcomeCandidateDto, ReviewPreviewDto,
     initialize_local_auth_token,
@@ -318,6 +322,8 @@ pub use worktree::{CleanupOutcome, KeepReason, Worktree, WorktreeError};
 pub use worktree::{FilterInventoryFailure, PinnedRead, PinnedReadFailure};
 
 const SCHEMA_VERSION: i64 = 37;
+#[cfg(feature = "synthetic-evaluation-trial")]
+const SYNTHETIC_REVIEW_SCHEMA_VERSION: i64 = 38;
 const MAX_WORKSPACE_NAME_CHARS: usize = 120;
 
 const SCHEMA_V1: &str = include_str!("../migrations/0001_initial.sql");
@@ -387,6 +393,8 @@ const MIGRATION_V36: &str = include_str!("../migrations/0036_event_chain.sql");
 // migration renumbers with the file if another lane takes 0037 first, and the ladder step moves
 // with it.
 const MIGRATION_V37: &str = include_str!("../migrations/0037_model_invocations.sql");
+#[cfg(feature = "synthetic-evaluation-trial")]
+const MIGRATION_V38: &str = include_str!("../migrations/0038_evaluation_requests.sql");
 
 #[derive(Debug, Clone)]
 pub struct StartupConfig {
@@ -1828,17 +1836,45 @@ pub struct Supervisor;
 
 impl Supervisor {
     pub fn bootstrap(config: StartupConfig) -> Result<StartupReport, SupervisorError> {
+        Self::bootstrap_version(config, SCHEMA_VERSION, || Ok(()))
+    }
+
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub(crate) fn bootstrap_synthetic_trial(
+        config: StartupConfig,
+        trial: &crate::candidate_evaluation_request::SyntheticReviewStore,
+    ) -> Result<StartupReport, SupervisorError> {
+        if config.store_path != trial.path() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "synthetic review store path differs from its custody proof",
+            )
+            .into());
+        }
+        Self::bootstrap_version(config, SYNTHETIC_REVIEW_SCHEMA_VERSION, || {
+            trial.verify_inode()
+        })
+    }
+
+    fn bootstrap_version(
+        config: StartupConfig,
+        target_version: i64,
+        verify_store_identity: impl Fn() -> std::io::Result<()>,
+    ) -> Result<StartupReport, SupervisorError> {
         let workspace_name = validate_workspace_name(&config.initial_workspace_name)?;
 
+        verify_store_identity()?;
         prepare_parent(&config.store_path)?;
         prepare_store_file(&config.store_path)?;
 
         let mut connection = open_store_connection(&config.store_path)?;
+        verify_store_identity()?;
 
         // The immediate transaction prevents two starting supervisors from both creating the
         // first Workspace. Source:
         // https://docs.rs/rusqlite/0.40.2/rusqlite/struct.Connection.html#method.transaction_with_behavior
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_store_identity()?;
         // The ladder is applied from ONE list (`MIGRATION_LADDER`), for both an existing store and
         // a new one. It used to be stated three times -- twenty-four hand-written match arms, a
         // hand-written batch for a fresh store, and the test helper -- and the three could disagree
@@ -1847,9 +1883,10 @@ impl Supervisor {
         // a step from the `20 =>` arm and all 255 tests stayed green.
         let declared = if has_user_schema(&transaction)? {
             let declared = declared_schema_version(&transaction)?;
-            if !MIGRATION_LADDER
-                .iter()
-                .any(|(produces, _)| *produces == declared)
+            if declared > target_version
+                || !MIGRATION_LADDER
+                    .iter()
+                    .any(|(produces, _)| *produces == declared)
             {
                 return Err(SupervisorError::UnsupportedSchemaVersion(declared));
             }
@@ -1860,8 +1897,18 @@ impl Supervisor {
         } else {
             0
         };
-        apply_migrations_above(&transaction, declared)?;
-        verify_schema(&transaction, SCHEMA_VERSION)?;
+        apply_migrations_above(&transaction, declared, target_version)?;
+        verify_schema(&transaction, target_version)?;
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        if target_version == SYNTHETIC_REVIEW_SCHEMA_VERSION {
+            // Share the startup snapshot with this integrity check. In particular, refuse
+            // corrupt retained attempts or owner Events before any reconciliation write.
+            candidate_evaluation_request::verify_store_within(&transaction)?;
+            check_preflight::verify_run_state(&transaction).map_err(map_run_state_fault)?;
+            if let Some(fault) = event_chain::verify_chain(&transaction)? {
+                return Err(SupervisorError::EventChainBroken(fault));
+            }
+        }
 
         let existing = transaction
             .query_row(
@@ -1921,6 +1968,11 @@ impl Supervisor {
         // old mixed walk: it may finish a dispatch Run that the Run-state pass then re-proves.
         let reconciliation =
             connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        if target_version == SYNTHETIC_REVIEW_SCHEMA_VERSION {
+            verify_store_identity()?;
+            candidate_evaluation_request::reconcile_lost_within(&reconciliation, unix_time_ms()?)?;
+        }
         dispatch::finish_prepared_dispatches(&reconciliation)
             .map_err(|_| SupervisorError::DispatchRecoveryFailed)?;
         check_preflight::reconcile_expired_run_leases(&reconciliation)
@@ -1932,7 +1984,12 @@ impl Supervisor {
         // `inspect_store` refuses instead of quietly extending reconciliation again.
         connection.pragma_update(None, "query_only", "ON")?;
         let verification = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let diagnostics = inspect_store(&verification)?;
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        if target_version == SYNTHETIC_REVIEW_SCHEMA_VERSION {
+            verify_store_identity()?;
+            candidate_evaluation_request::verify_store_after_recovery(&verification)?;
+        }
+        let diagnostics = inspect_store(&verification, target_version)?;
         verification.commit()?;
         let workspace = WorkspaceSummary {
             id: workspace_id,
@@ -2047,6 +2104,15 @@ fn declared_schema_version(connection: &Connection) -> Result<i64, SupervisorErr
         .map_err(SupervisorError::Store)
 }
 
+#[cfg(feature = "synthetic-evaluation-trial")]
+pub(crate) fn is_synthetic_review_schema(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT version = ?1 FROM schema_meta WHERE singleton = 1",
+        [SYNTHETIC_REVIEW_SCHEMA_VERSION],
+        |row| row.get(0),
+    )
+}
+
 /// The migration ladder as data: each step with the version it produces.
 ///
 /// **One list.** Startup applies it, the schema check builds its expectation from it, and tests that
@@ -2092,6 +2158,8 @@ const MIGRATION_LADDER: &[(i64, &str)] = &[
     (35, MIGRATION_V35),
     (36, MIGRATION_V36),
     (37, MIGRATION_V37),
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    (38, MIGRATION_V38),
 ];
 
 /// Applies the ladder up to and including `version` -- a store at that schema, from nothing.
@@ -2109,9 +2177,13 @@ pub(crate) fn apply_migrations_through(
 
 /// Applies every step the ladder has above `version`. `0` is a store that does not exist yet, so
 /// the same call serves a fresh store and a migrating one -- there is no second list to forget.
-fn apply_migrations_above(connection: &Connection, version: i64) -> Result<(), SupervisorError> {
+fn apply_migrations_above(
+    connection: &Connection,
+    version: i64,
+    target_version: i64,
+) -> Result<(), SupervisorError> {
     for (produces, migration) in MIGRATION_LADDER {
-        if *produces > version {
+        if *produces > version && *produces <= target_version {
             connection.execute_batch(migration)?;
         }
     }
@@ -2125,7 +2197,10 @@ pub(crate) fn apply_every_migration(connection: &Connection) -> Result<(), Super
 }
 
 fn verify_schema(connection: &Connection, version: i64) -> Result<(), SupervisorError> {
-    if !(1..=SCHEMA_VERSION).contains(&version) {
+    if !MIGRATION_LADDER
+        .iter()
+        .any(|(produces, _)| *produces == version)
+    {
         return Err(SupervisorError::UnsupportedSchemaVersion(version));
     }
     // The expectation is built from the same one list startup applies, so "what this version should
@@ -2279,6 +2354,12 @@ enum PersistedEventKind {
     ArtifactRecorded,
     InvocationAdmitted,
     InvocationObserved,
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    EvaluationRequestAdmitted,
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    EvaluationRequestUnconfirmed,
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    EvaluationRequestFinished,
 }
 
 impl PersistedEventKind {
@@ -2317,6 +2398,12 @@ impl PersistedEventKind {
             Self::ArtifactRecorded => "artifact.recorded",
             Self::InvocationAdmitted => "invocation.admitted",
             Self::InvocationObserved => "invocation.observed",
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Self::EvaluationRequestAdmitted => "evaluation.request.admitted",
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Self::EvaluationRequestUnconfirmed => "evaluation.request.unconfirmed",
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Self::EvaluationRequestFinished => "evaluation.request.finished",
         }
     }
 
@@ -2355,6 +2442,12 @@ impl PersistedEventKind {
             "artifact.recorded" => Ok(Self::ArtifactRecorded),
             "invocation.admitted" => Ok(Self::InvocationAdmitted),
             "invocation.observed" => Ok(Self::InvocationObserved),
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            "evaluation.request.admitted" => Ok(Self::EvaluationRequestAdmitted),
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            "evaluation.request.unconfirmed" => Ok(Self::EvaluationRequestUnconfirmed),
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            "evaluation.request.finished" => Ok(Self::EvaluationRequestFinished),
             _ => Err(SupervisorError::InvalidEventKind(value)),
         }
     }
@@ -3060,13 +3153,16 @@ fn map_run_state_fault(fault: check_preflight::RunStateFault) -> SupervisorError
 /// Every pass sees ONE deferred snapshot. The parameter is a `Transaction` rather than a
 /// `Connection` so that is a type, not a convention: `&Transaction` deref-coerces to `&Connection`,
 /// so every existing pass call site below is unchanged.
-fn inspect_store(connection: &Transaction<'_>) -> Result<StoreDiagnostics, SupervisorError> {
+fn inspect_store(
+    connection: &Transaction<'_>,
+    target_version: i64,
+) -> Result<StoreDiagnostics, SupervisorError> {
     let schema_version = connection.query_row(
         "SELECT version FROM schema_meta WHERE singleton = 1",
         [],
         |row| row.get(0),
     )?;
-    if schema_version != SCHEMA_VERSION {
+    if schema_version != target_version {
         return Err(SupervisorError::UnsupportedSchemaVersion(schema_version));
     }
 
@@ -3088,7 +3184,7 @@ fn inspect_store(connection: &Transaction<'_>) -> Result<StoreDiagnostics, Super
         ));
     }
 
-    let persisted_event_count = verify_persisted_events(connection)?;
+    let persisted_event_count = verify_persisted_events(connection, target_version)?;
     starter_organization::verify_starter_state(connection).map_err(map_starter_state_fault)?;
     project::verify_project_state(connection).map_err(map_project_state_fault)?;
     project_policy::verify_project_policy_state(connection)
@@ -3174,12 +3270,19 @@ fn inspect_store(connection: &Transaction<'_>) -> Result<StoreDiagnostics, Super
     })
 }
 
-fn verify_persisted_events(connection: &Connection) -> Result<u64, SupervisorError> {
+fn verify_persisted_events(
+    connection: &Connection,
+    _target_version: i64,
+) -> Result<u64, SupervisorError> {
     let mut statement = connection.prepare(
         "
         SELECT sequence, workspace_id, kind, occurred_at_ms,
                length(CAST(payload_json AS BLOB)) AS payload_bytes,
-               CASE WHEN kind IN ('invocation.admitted', 'invocation.observed')
+               CASE WHEN kind IN (
+                         'invocation.admitted', 'invocation.observed',
+                         'evaluation.request.admitted', 'evaluation.request.unconfirmed',
+                         'evaluation.request.finished'
+                     )
                          AND length(CAST(payload_json AS BLOB)) > ?1
                     THEN NULL ELSE payload_json END AS payload_json
         FROM events
@@ -3189,9 +3292,8 @@ fn verify_persisted_events(connection: &Connection) -> Result<u64, SupervisorErr
     // The ceiling is applied IN the enumeration, because this is the first statement in the process
     // that transfers an Event payload and `event_chain::verify_chain` -- which needs those bytes to
     // recompute a link digest and so cannot be bounded -- runs after it. `length(CAST(... AS BLOB))`
-    // counts UTF-8 bytes; SQLite's `length()` on TEXT counts characters. Only the two Invocation
-    // kinds are guarded, so every existing kind's transfer is unchanged. This bounds what crosses
-    // into an owned `String`; it is not a total SQLite or process memory ceiling.
+    // counts UTF-8 bytes; SQLite's `length()` on TEXT counts characters. Bound the Invocation and
+    // request owner kinds here. This bounds what crosses into an owned `String`.
     let mut rows = statement.query(params![model_invocation_store::MAX_EVENT_PAYLOAD_BYTES])?;
     let mut count = 0_u64;
     while let Some(row) = rows.next()? {
@@ -3202,6 +3304,9 @@ fn verify_persisted_events(connection: &Connection) -> Result<u64, SupervisorErr
         let payload_bytes = row.get::<_, i64>(4)?;
         // `payload_json` is NOT NULL in the table, so a NULL here can only be the guard firing.
         let Some(payload_json) = row.get::<_, Option<String>>(5)? else {
+            if kind.as_str().starts_with("evaluation.request.") {
+                return Err(SupervisorError::EventPayloadScopeMismatch(sequence));
+            }
             return Err(SupervisorError::InvocationEventPayloadOverCeiling {
                 sequence,
                 payload_bytes,
@@ -3353,6 +3458,16 @@ fn verify_persisted_events(connection: &Connection) -> Result<u64, SupervisorErr
             // comparison belongs.
             PersistedEventKind::InvocationAdmitted => {}
             PersistedEventKind::InvocationObserved => {}
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            PersistedEventKind::EvaluationRequestAdmitted
+            | PersistedEventKind::EvaluationRequestUnconfirmed
+            | PersistedEventKind::EvaluationRequestFinished => {
+                if _target_version != SYNTHETIC_REVIEW_SCHEMA_VERSION {
+                    return Err(SupervisorError::InvalidEventKind(kind.as_str().to_owned()));
+                }
+                // The trial request owner's pre-reconciliation pass verifies these Events and
+                // their owning rows in both directions.
+            }
             PersistedEventKind::ArtifactRecorded => {
                 artifact::verify_artifact_event(
                     connection,
@@ -6558,7 +6673,10 @@ mod tests {
             super::MIGRATION_LADDER.len() >= 20,
             "the ladder lost its steps"
         );
-        for (version, _) in super::MIGRATION_LADDER {
+        for (version, _) in super::MIGRATION_LADDER
+            .iter()
+            .take_while(|(version, _)| *version <= SCHEMA_VERSION)
+        {
             let store = TestStore::new(&format!("ladder-{version}"));
             let connection = Connection::open(&store.path).unwrap();
             super::apply_migrations_through(&connection, *version).unwrap();
@@ -6913,6 +7031,12 @@ mod tests {
             super::PersistedEventKind::ArtifactRecorded,
             super::PersistedEventKind::InvocationAdmitted,
             super::PersistedEventKind::InvocationObserved,
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            super::PersistedEventKind::EvaluationRequestAdmitted,
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            super::PersistedEventKind::EvaluationRequestUnconfirmed,
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            super::PersistedEventKind::EvaluationRequestFinished,
         ];
         fn declaration_index(kind: super::PersistedEventKind) -> usize {
             match kind {
@@ -6949,6 +7073,12 @@ mod tests {
                 super::PersistedEventKind::ArtifactRecorded => 30,
                 super::PersistedEventKind::InvocationAdmitted => 31,
                 super::PersistedEventKind::InvocationObserved => 32,
+                #[cfg(feature = "synthetic-evaluation-trial")]
+                super::PersistedEventKind::EvaluationRequestAdmitted => 33,
+                #[cfg(feature = "synthetic-evaluation-trial")]
+                super::PersistedEventKind::EvaluationRequestUnconfirmed => 34,
+                #[cfg(feature = "synthetic-evaluation-trial")]
+                super::PersistedEventKind::EvaluationRequestFinished => 35,
             }
         }
 
@@ -6970,8 +7100,9 @@ mod tests {
         );
 
         let connection = Connection::open_in_memory().unwrap();
-        super::apply_every_migration(&connection).unwrap();
-        super::verify_schema(&connection, SCHEMA_VERSION)
+        let schema_version = super::MIGRATION_LADDER.last().unwrap().0;
+        super::apply_migrations_through(&connection, schema_version).unwrap();
+        super::verify_schema(&connection, schema_version)
             .expect("the ladder must produce the current schema");
         let workspace = Uuid::new_v4().to_string();
         connection
@@ -6994,7 +7125,7 @@ mod tests {
             )
             .unwrap_or_else(|error| {
                 panic!(
-                    "schema {SCHEMA_VERSION} refuses the Event kind `{}`: {error}",
+                    "schema {schema_version} refuses the Event kind `{}`: {error}",
                     kind.as_str()
                 )
             });

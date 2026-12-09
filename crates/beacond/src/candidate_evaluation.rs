@@ -255,8 +255,8 @@ impl From<rusqlite::Error> for CandidateEvaluationError {
 }
 
 pub struct CandidateEvaluationService {
-    accounts: Arc<OperatorAccountService>,
-    workspace_id: Uuid,
+    pub(crate) accounts: Arc<OperatorAccountService>,
+    pub(crate) workspace_id: Uuid,
 }
 
 impl CandidateEvaluationService {
@@ -286,7 +286,7 @@ impl CandidateEvaluationService {
         })
     }
 
-    fn read_candidate(
+    pub(crate) fn read_candidate(
         &self,
         connection: &Connection,
         manifest_digest: &str,
@@ -356,7 +356,7 @@ impl CandidateEvaluationService {
         }))
     }
 
-    fn context_for_candidate(
+    pub(crate) fn context_for_candidate(
         &self,
         connection: &Connection,
         proven: ProvenCandidate,
@@ -472,9 +472,9 @@ impl CandidateEvaluationService {
     }
 }
 
-struct ProvenCandidate {
-    manifest: StoredOutcomeManifest,
-    artifact: VerifiedArtifactRecord,
-    mission: MissionView,
+pub(crate) struct ProvenCandidate {
+    pub(crate) manifest: StoredOutcomeManifest,
+    pub(crate) artifact: VerifiedArtifactRecord,
+    pub(crate) mission: MissionView,
     mission_event: String,
 }

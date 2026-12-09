@@ -2159,6 +2159,13 @@ fn re_preparing_a_published_candidate_changes_nothing_that_is_published() {
 /// `inspect_local_model`/`activate_local_model`, `configure_resident` — the same client methods the
 /// single-Resident fixture uses, called once more.
 fn prepare_c6_fixture_with_reviewer(client: &LocalSupervisorClient) -> PreparedC6Fixture {
+    prepare_c6_fixture_with_reviewer_capabilities(client, vec![BeaconCapability::WorkCreateMission])
+}
+
+fn prepare_c6_fixture_with_reviewer_capabilities(
+    client: &LocalSupervisorClient,
+    reviewer_capabilities: Vec<BeaconCapability>,
+) -> PreparedC6Fixture {
     client
         .begin_password_setup(
             SecretString::new("a long local passphrase".to_owned()),
@@ -2184,20 +2191,15 @@ fn prepare_c6_fixture_with_reviewer(client: &LocalSupervisorClient) -> PreparedC
     let activation = client
         .activate_local_model(review, vec![ProviderFeature::Completion])
         .unwrap();
-    let configure = |resident_id: Uuid| {
+    let configure = |resident_id: Uuid, capabilities| {
         client.activate_resident(resident_id, None).unwrap();
         client
-            .configure_resident(
-                resident_id,
-                None,
-                activation.id,
-                vec![BeaconCapability::WorkCreateMission],
-            )
+            .configure_resident(resident_id, None, activation.id, capabilities)
             .unwrap()
             .id
     };
-    let lead_configuration = configure(lead);
-    let reviewer_configuration = configure(reviewer);
+    let lead_configuration = configure(lead, vec![BeaconCapability::WorkCreateMission]);
+    let reviewer_configuration = configure(reviewer, reviewer_capabilities);
 
     let project = client
         .create_project(project_draft("Beacon Alpha", AutonomyProfile::Supervised))
@@ -3038,6 +3040,183 @@ fn preview_command(runtime: &TestRuntime, command: serde_json::Value) -> serde_j
     .unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     serde_json::from_reader(stream).unwrap()
+}
+
+#[test]
+fn durable_review_wire_requires_authentication_before_lookup_or_policy() {
+    let runtime = TestRuntime::new("durable-review-auth-first");
+    let server = runtime.server();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server.serve_until(server_running));
+    let reviewer = Uuid::new_v4();
+    let configuration = Uuid::new_v4();
+    let attempt = Uuid::new_v4();
+    for command in [
+        json!({
+            "name": "prepare_candidate_evaluation",
+            "manifestDigest": "malformed",
+            "evaluatorResidentId": reviewer,
+            "evaluatorConfigurationId": configuration,
+        }),
+        json!({
+            "name": "request_candidate_evaluation",
+            "manifestDigest": "malformed",
+            "evaluatorResidentId": reviewer,
+            "evaluatorConfigurationId": configuration,
+            "requestKey": "malformed",
+        }),
+        json!({"name": "read_candidate_evaluation", "attemptId": attempt}),
+        json!({"name": "list_candidate_evaluations", "manifestDigest": "malformed"}),
+    ] {
+        let answer = preview_command(&runtime, command.clone());
+        assert_eq!(answer["result"], serde_json::Value::Null, "{command}");
+        assert_eq!(answer["error"]["code"], "not_authenticated", "{command}");
+
+        let mut widened = command;
+        widened["workspaceId"] = json!(Uuid::new_v4());
+        let answer = preview_command(&runtime, widened);
+        assert_eq!(answer["result"], serde_json::Value::Null);
+        assert_eq!(answer["error"]["code"], "protocol_error");
+    }
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn durable_review_wire_normal_supervisor_has_no_authority_or_durable_effects() {
+    let runtime = TestRuntime::new("durable-review-default");
+    let address = serve_ollama_inspections(2);
+    let server = runtime.server_with_model_endpoint(LocalModelEndpoint::new(address).unwrap());
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server.serve_until(server_running));
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let fixture = prepare_c6_fixture_with_reviewer(&client);
+    let candidate = client
+        .prepare_outcome_candidate(fixture.mission_id, AppendixRequestDto::PolicyDefault)
+        .unwrap();
+    let digest = candidate.manifest_digest.value;
+    let reviewer = fixture.reviewer_resident_id;
+    let configuration = fixture.reviewer_configuration_id;
+    let before = preview_store_snapshot(&runtime);
+
+    for manifest in [&digest, &"f".repeat(64)] {
+        assert_remote_code(
+            client.prepare_candidate_evaluation(manifest, reviewer, configuration),
+            LocalErrorCode::EvaluationRequestPolicyUnresolved,
+        );
+        assert_remote_code(
+            client.request_candidate_evaluation(manifest, reviewer, configuration, &"0".repeat(64)),
+            LocalErrorCode::EvaluationRequestPolicyUnresolved,
+        );
+        assert!(
+            client
+                .list_candidate_evaluations(manifest)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_remote_code(
+        client.read_candidate_evaluation(Uuid::new_v4()),
+        LocalErrorCode::EvaluationAttemptNotFound,
+    );
+    assert_eq!(preview_store_snapshot(&runtime), before);
+
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn durable_review_wire_client_rejects_sibling_and_widened_attempt_replies() {
+    let runtime = TestRuntime::new("durable-review-sibling");
+    initialize_local_auth_token(&runtime.token).unwrap();
+    let listener = UnixListener::bind(&runtime.socket).unwrap();
+    fs::set_permissions(&runtime.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let attempt = Uuid::new_v4();
+    let evaluator = Uuid::new_v4();
+    let configuration = Uuid::new_v4();
+    let primary = "1".repeat(64);
+    let sibling = "2".repeat(64);
+    let request_key = "3".repeat(64);
+    let primary_response = json!({
+        "attemptId": attempt,
+        "missionId": Uuid::new_v4(),
+        "manifestDigest": {
+            "algorithm": "sha256", "canonicalizer": "beacon.outcome.manifest.v2", "value": primary,
+        },
+        "state": "requesting",
+        "acceptedUnclosed": false,
+        "evaluatorResidentId": evaluator,
+        "evaluatorConfigurationId": configuration,
+        "requestedAtMs": 1000,
+        "packetDigest": {
+            "algorithm": "sha256", "canonicalizer": "beacon.outcome-fidelity.input.v1",
+            "value": "4".repeat(64),
+        },
+        "responseDigest": null,
+        "parserProfile": null,
+        "invalidCause": null,
+        "judgment": null,
+        "evaluationDigest": null,
+    });
+    let mut sibling_response = primary_response.clone();
+    sibling_response["manifestDigest"]["value"] = json!(sibling);
+    let mut other_attempt_response = primary_response.clone();
+    other_attempt_response["attemptId"] = json!(Uuid::new_v4());
+    let mut widened_response = primary_response.clone();
+    widened_response["rawResponseBytes"] = json!([7, 8, 9]);
+    let mut omitted_null_response = primary_response.clone();
+    omitted_null_response
+        .as_object_mut()
+        .unwrap()
+        .remove("judgment");
+    let expected_request = json!({
+        "name": "request_candidate_evaluation",
+        "manifestDigest": primary,
+        "evaluatorResidentId": evaluator,
+        "evaluatorConfigurationId": configuration,
+        "requestKey": request_key,
+    });
+    let expected_read = json!({"name": "read_candidate_evaluation", "attemptId": attempt});
+    let peer = thread::spawn(move || {
+        for (request, response) in [
+            (&expected_request, primary_response),
+            (&expected_request, sibling_response),
+            (&expected_read, other_attempt_response),
+            (&expected_read, widened_response),
+            (&expected_read, omitted_null_response),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let received: serde_json::Value = serde_json::from_reader(&stream).unwrap();
+            assert_eq!(received["command"], *request);
+            serde_json::to_writer(
+                &mut stream,
+                &json!({
+                    "protocol": 1,
+                    "result": {"kind": request["name"], "attempt": response},
+                    "error": null,
+                }),
+            )
+            .unwrap();
+        }
+    });
+    let send_request =
+        || client.request_candidate_evaluation(&primary, evaluator, configuration, &request_key);
+    assert_eq!(send_request().unwrap().attempt_id, attempt);
+    assert!(matches!(send_request(), Err(LocalTransportError::Protocol)));
+    assert!(matches!(
+        client.read_candidate_evaluation(attempt),
+        Err(LocalTransportError::Protocol)
+    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            client.read_candidate_evaluation(attempt),
+            Err(LocalTransportError::Json(_))
+        ));
+    }
+    peer.join().unwrap();
 }
 
 #[test]
@@ -5712,4 +5891,84 @@ fn classification_then_completion_is_required_over_the_real_socket() {
     running.store(false, Ordering::Release);
     UnixStream::connect(&runtime.socket).ok();
     thread.join().unwrap().unwrap();
+}
+
+#[test]
+#[ignore = "exports a fresh private v37 donor for the disposable review custody checks"]
+fn mint_disposable_review_donor() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let directory = PathBuf::from(std::env::var_os("BEACON_DURABLE_REVIEW_DONOR_DIR").unwrap());
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let runtime = TestRuntime::new("review-donor");
+    let provider = serve_ollama_inspections(2);
+    let server = runtime.server_with_model_endpoint(LocalModelEndpoint::new(provider).unwrap());
+    let running = Arc::new(AtomicBool::new(true));
+    let shutdown = Arc::clone(&running);
+    let handle = thread::spawn(move || server.serve_until(shutdown));
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let fixture = prepare_c6_fixture_with_reviewer_capabilities(
+        &client,
+        vec![
+            BeaconCapability::WorkCreateMission,
+            BeaconCapability::ArtifactEvaluate,
+        ],
+    );
+    let sibling = admit_another_mission(&client, &fixture, "Sibling durable review control");
+    complete_mission(&client, &fixture, sibling);
+    let primary = client
+        .prepare_outcome_candidate(fixture.mission_id, AppendixRequestDto::PolicyDefault)
+        .unwrap();
+    let sibling = client
+        .prepare_outcome_candidate(sibling, AppendixRequestDto::PolicyDefault)
+        .unwrap();
+    let preview = client
+        .review_preview(
+            fixture.mission_id,
+            &primary.manifest_digest.value,
+            Some(fixture.reviewer_resident_id),
+        )
+        .unwrap();
+    assert_eq!(preview.reviewers.len(), 1);
+    assert!(preview.reviewers[0].gaps.is_empty());
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let donor = directory.join("seed.sqlite3");
+    let connection = rusqlite::Connection::open(&runtime.store).unwrap();
+    let activation: String = connection
+        .query_row(
+            "SELECT id FROM local_model_activation_decisions WHERE workspace_id=?1",
+            [fixture.workspace_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection
+        .execute("VACUUM INTO ?1", [donor.to_str().unwrap()])
+        .unwrap();
+    drop(connection);
+    fs::set_permissions(&donor, fs::Permissions::from_mode(0o600)).unwrap();
+    let connection = rusqlite::Connection::open(&donor).unwrap();
+    let journal: String = connection
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal, "delete");
+    drop(connection);
+    let selectors = json!({
+        "workspaceId": fixture.workspace_id, "missionId": fixture.mission_id,
+        "manifestDigest": primary.manifest_digest.value, "artifactDigest": primary.candidate_artifact_digest.value,
+        "authorResidentId": fixture.resident_id, "evaluatorResidentId": fixture.reviewer_resident_id,
+        "evaluatorConfigurationId": fixture.reviewer_configuration_id,
+        "activationId": activation, "rubricDigest": preview.rubric.digest.value,
+        "siblingManifestDigest": sibling.manifest_digest.value,
+    });
+    let mut metadata = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join("selectors.json"))
+        .unwrap();
+    serde_json::to_writer(&mut metadata, &selectors).unwrap();
 }

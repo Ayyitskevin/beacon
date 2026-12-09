@@ -700,6 +700,8 @@ impl<'a> Collector<'a> {
             // after its boundary -- that is an invariant its store enforces -- so applying the
             // boundary to it would refuse every valid completion there is.
             let cut = record.boundary_event_seq;
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            self.refuse_unsupported_review_accounting(cut)?;
             spend = Some(self.spend_for(&record, cut)?);
             completion = Some(self.collected_completion(digest, record)?);
             boundary = Some(cut);
@@ -741,6 +743,35 @@ impl<'a> Collector<'a> {
             boundary_event_seq: boundary,
             proof: CollectorProof,
         })
+    }
+
+    /// A frozen Outcome from before the trial request can still be verified. A new
+    /// boundary containing review work needs the review Receipt and spend accounting
+    /// contract before it can describe completeness.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    fn refuse_unsupported_review_accounting(&self, boundary: u64) -> Result<(), CollectorRefusal> {
+        let unavailable = || CollectorRefusal::Unverified {
+            kind: "spend",
+            reason: "synthetic review work is outside the supported Outcome accounting".to_owned(),
+        };
+        let cut = i64::try_from(boundary).map_err(|_| unavailable())?;
+        let has_review_work = self
+            .connection
+            .query_row(
+                "SELECT EXISTS (
+                 SELECT 1 FROM events
+                 WHERE workspace_id = ?1 AND sequence <= ?2
+                 AND kind IN ('evaluation.request.admitted', 'evaluation.request.finished',
+                              'evaluation.request.unconfirmed')
+             )",
+                rusqlite::params![self.workspace_id.to_string(), cut],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| unavailable())?;
+        if has_review_work {
+            return Err(unavailable());
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------------

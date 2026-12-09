@@ -433,17 +433,16 @@ impl CheckPreflightService {
                 }
             })?;
             let run_id = Uuid::new_v4();
-            transaction.execute(
-                "INSERT INTO runs (
-                     workspace_id, id, project_id, kind, repository_revision, charter_revision,
-                     state, lease_expires_at_ms, started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, 'check_preflight', ?4, ?5, 'preflighting', ?6, ?7, NULL)",
+            insert_repository_bound_run(
+                &transaction,
                 params![
                     self.workspace_id.to_string(),
                     run_id.to_string(),
                     project_id.to_string(),
+                    "check_preflight",
                     i64::from(binding.revision),
                     i64::from(charter_revision),
+                    "preflighting",
                     i64::try_from(started_at_ms.saturating_add(LEASE_MS))
                         .map_err(|_| CheckPreflightError::InvalidStore)?,
                     i64::try_from(started_at_ms).map_err(|_| CheckPreflightError::InvalidStore)?,
@@ -779,6 +778,30 @@ fn resolve_within(root: &Path, declared: &str) -> Containment {
 /// own query and into `enumerate_runs` below, so a mutant on the ordering moves both (R44.6).
 const ENUMERATION_ORDER: &str = "ORDER BY runs.workspace_id, runs.id";
 
+/// Ordinary checks and Proposal dispatch retain real repository bindings in either schema.
+pub(crate) fn insert_repository_bound_run(
+    connection: &Connection,
+    parameters: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    if crate::is_synthetic_review_schema(connection)? {
+        return connection.execute(
+            "INSERT INTO runs (
+                 workspace_id, id, project_id, kind, repository_revision, charter_revision,
+                 state, lease_expires_at_ms, started_at_ms, ended_at_ms, repository_applicability
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, 'bound')",
+            parameters,
+        );
+    }
+    connection.execute(
+        "INSERT INTO runs (
+             workspace_id, id, project_id, kind, repository_revision, charter_revision,
+             state, lease_expires_at_ms, started_at_ms, ended_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+        parameters,
+    )
+}
+
 /// The `(workspace_id, id)` keys Run startup processing enumerates, in its order.
 pub fn enumerate_runs(connection: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     let mut statement = connection.prepare(&format!(
@@ -855,6 +878,10 @@ pub(crate) fn verify_run_state(connection: &Connection) -> Result<(), RunStateFa
                 (SELECT count(*) FROM events
                  WHERE events.workspace_id = runs.workspace_id
                    AND events.kind = 'proposal.dispatched'
+                   AND json_extract(events.payload_json, '$.runId') = runs.id),
+                (SELECT count(*) FROM events
+                 WHERE ?1 AND events.workspace_id = runs.workspace_id
+                   AND events.kind = 'evaluation.request.finished'
                    AND json_extract(events.payload_json, '$.runId') = runs.id)
          FROM runs
          -- Ordered like every other pass, so a bar can plant a failing row that is NOT the row
@@ -863,7 +890,7 @@ pub(crate) fn verify_run_state(connection: &Connection) -> Result<(), RunStateFa
         ))
         .map_err(RunStateFault::Store)?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([cfg!(feature = "synthetic-evaluation-trial")], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -873,6 +900,7 @@ pub(crate) fn verify_run_state(connection: &Connection) -> Result<(), RunStateFa
                 row.get::<_, i64>(5)?,
                 row.get::<_, i64>(6)?,
                 row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
             ))
         })
         .map_err(RunStateFault::Store)?
@@ -887,6 +915,7 @@ pub(crate) fn verify_run_state(connection: &Connection) -> Result<(), RunStateFa
         preflight_events,
         execution_events,
         dispatch_events,
+        review_finish_events,
     ) in rows
     {
         let identity = || RunStateFault::Identity {
@@ -901,17 +930,31 @@ pub(crate) fn verify_run_state(connection: &Connection) -> Result<(), RunStateFa
             cause,
         };
         let expected = match (kind.as_str(), state.as_str()) {
-            ("check_preflight", "refused" | "verified") => (1, 1, 0, 0),
-            ("declared_checks", "refused" | "verified" | "incomplete") => (1, 0, 1, 0),
+            ("check_preflight", "refused" | "verified") => (1, 1, 0, 0, 0),
+            ("declared_checks", "refused" | "verified" | "incomplete") => (1, 0, 1, 0, 0),
             // A dispatch that reached a terminal state has exactly one Receipt and one Event, and
             // is a Run like any other: this function owns every kind's cardinality so a relabelled
             // Run cannot fall between two validators and be checked by neither.
-            ("proposal_dispatch", "refused" | "applied") => (1, 0, 0, 1),
+            ("proposal_dispatch", "refused" | "applied") => (1, 0, 0, 1, 0),
             // An unconfirmed Run is precisely one that never recorded a Receipt.
             (
                 "check_preflight" | "declared_checks" | "proposal_dispatch",
                 "preflighting" | "dispatching" | "unconfirmed",
-            ) => (0, 0, 0, 0),
+            ) => (0, 0, 0, 0, 0),
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            ("model_evaluation", "requesting" | "unconfirmed")
+                if crate::is_synthetic_review_schema(connection)
+                    .map_err(RunStateFault::Store)? =>
+            {
+                (0, 0, 0, 0, 0)
+            }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            ("model_evaluation", "response_retained" | "response_invalid" | "interrupted")
+                if crate::is_synthetic_review_schema(connection)
+                    .map_err(RunStateFault::Store)? =>
+            {
+                (1, 0, 0, 0, 1)
+            }
             _ => return Err(named(CheckPreflightError::InvalidStore)),
         };
         if (
@@ -919,6 +962,7 @@ pub(crate) fn verify_run_state(connection: &Connection) -> Result<(), RunStateFa
             preflight_events,
             execution_events,
             dispatch_events,
+            review_finish_events,
         ) != expected
         {
             return Err(named(CheckPreflightError::InvalidStore));

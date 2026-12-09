@@ -1,0 +1,194 @@
+//! Authenticated S3 request surface. The default build has no request authority.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::candidate_evaluation::CandidateEvaluationService;
+use crate::candidate_evaluation_result::Judgment;
+use crate::operator_account::OperatorAccountError;
+use crate::outcome::SourceDigest;
+
+#[cfg(feature = "synthetic-evaluation-trial")]
+mod packet;
+#[cfg(feature = "synthetic-evaluation-trial")]
+mod response;
+#[cfg(feature = "synthetic-evaluation-trial")]
+mod trial;
+
+#[cfg(feature = "synthetic-evaluation-trial")]
+pub(crate) use trial::{
+    SyntheticReviewStore, SyntheticTaskPermit, reconcile_lost_within, verify_store_after_recovery,
+    verify_store_within,
+};
+#[cfg(not(feature = "synthetic-evaluation-trial"))]
+pub(crate) enum SyntheticReviewStore {}
+
+/// Start the separately compiled disposable supervisor. It is absent from the ordinary executable.
+#[cfg(all(feature = "synthetic-evaluation-trial", unix))]
+pub fn serve_synthetic_review_trial() -> Result<(), Box<dyn std::error::Error>> {
+    trial::serve()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvaluationAttemptState {
+    Requesting,
+    ResponseRetained,
+    ResponseInvalid,
+    Interrupted,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluationAttempt {
+    pub attempt_id: Uuid,
+    pub mission_id: Uuid,
+    pub manifest_digest: SourceDigest,
+    pub state: EvaluationAttemptState,
+    pub accepted_unclosed: bool,
+    pub evaluator_resident_id: Uuid,
+    pub evaluator_configuration_id: Uuid,
+    pub requested_at_ms: u64,
+    pub packet_digest: SourceDigest,
+    pub response_digest: Option<SourceDigest>,
+    pub parser_profile: Option<String>,
+    pub invalid_cause: Option<String>,
+    pub judgment: Option<Judgment>,
+    pub evaluation_digest: Option<SourceDigest>,
+}
+
+#[derive(Debug)]
+pub enum EvaluationRequestError {
+    Account(OperatorAccountError),
+    PolicyUnresolved,
+    CandidateNotFound,
+    SelfReview,
+    ReviewerNotAdmitted,
+    KeyConflict,
+    Paused,
+    ConcurrencyReached,
+    UnresolvedAttempt,
+    AttemptNotFound,
+    EvidenceUnavailable,
+}
+
+impl fmt::Display for EvaluationRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Account(_) => "Account",
+            Self::PolicyUnresolved => "PolicyUnresolved",
+            Self::CandidateNotFound => "CandidateNotFound",
+            Self::SelfReview => "SelfReview",
+            Self::ReviewerNotAdmitted => "ReviewerNotAdmitted",
+            Self::KeyConflict => "KeyConflict",
+            Self::Paused => "Paused",
+            Self::ConcurrencyReached => "ConcurrencyReached",
+            Self::UnresolvedAttempt => "UnresolvedAttempt",
+            Self::AttemptNotFound => "AttemptNotFound",
+            Self::EvidenceUnavailable => "EvidenceUnavailable",
+        })
+    }
+}
+
+impl std::error::Error for EvaluationRequestError {}
+
+impl From<OperatorAccountError> for EvaluationRequestError {
+    fn from(error: OperatorAccountError) -> Self {
+        Self::Account(error)
+    }
+}
+
+impl From<rusqlite::Error> for EvaluationRequestError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::EvidenceUnavailable
+    }
+}
+
+impl CandidateEvaluationService {
+    pub(crate) fn prepare_evaluation_request(
+        &self,
+        manifest_digest: &str,
+        evaluator_resident_id: Uuid,
+        evaluator_configuration_id: Uuid,
+        store: Option<&SyntheticReviewStore>,
+    ) -> Result<String, EvaluationRequestError> {
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        if let Some(store) = store {
+            return trial::prepare(
+                self,
+                store,
+                manifest_digest,
+                evaluator_resident_id,
+                evaluator_configuration_id,
+            );
+        }
+        let _ = (
+            manifest_digest,
+            evaluator_resident_id,
+            evaluator_configuration_id,
+            store,
+        );
+        self.accounts
+            .with_authenticated_store(|_, _| Err(EvaluationRequestError::PolicyUnresolved))
+    }
+
+    pub(crate) fn request_evaluation(
+        &self,
+        manifest_digest: &str,
+        evaluator_resident_id: Uuid,
+        evaluator_configuration_id: Uuid,
+        request_key: &str,
+        store: Option<&SyntheticReviewStore>,
+    ) -> Result<EvaluationAttempt, EvaluationRequestError> {
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        if let Some(store) = store {
+            return trial::request(
+                self,
+                store,
+                manifest_digest,
+                evaluator_resident_id,
+                evaluator_configuration_id,
+                request_key,
+            );
+        }
+        let _ = (
+            manifest_digest,
+            evaluator_resident_id,
+            evaluator_configuration_id,
+            request_key,
+            store,
+        );
+        self.accounts
+            .with_authenticated_store(|_, _| Err(EvaluationRequestError::PolicyUnresolved))
+    }
+
+    pub(crate) fn read_evaluation_attempt(
+        &self,
+        attempt_id: Uuid,
+        store: Option<&SyntheticReviewStore>,
+    ) -> Result<EvaluationAttempt, EvaluationRequestError> {
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        if let Some(store) = store {
+            return trial::read(self, store, attempt_id);
+        }
+        let _ = (attempt_id, store);
+        self.accounts
+            .with_authenticated_store(|_, _| Err(EvaluationRequestError::AttemptNotFound))
+    }
+
+    pub(crate) fn list_evaluation_attempts(
+        &self,
+        manifest_digest: &str,
+        store: Option<&SyntheticReviewStore>,
+    ) -> Result<Vec<EvaluationAttempt>, EvaluationRequestError> {
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        if let Some(store) = store {
+            return trial::list(self, store, manifest_digest);
+        }
+        let _ = (manifest_digest, store);
+        self.accounts
+            .with_authenticated_store(|_, _| Ok(Vec::new()))
+    }
+}
