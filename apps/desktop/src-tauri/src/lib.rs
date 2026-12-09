@@ -788,13 +788,9 @@ impl From<LocalTransportError> for CommandError {
             // shipped with unreachable `case` strings because a wildcard hid
             // the gap; the compiler is the guard now.
             //
-            // R42: what changed here is not the grouping but the SENTENCE. All 27 of these
-            // shapes -- a protocol fault, a JSON error, any domain refusal -- used to be
-            // reported as "The local account service is unavailable.", which was a specific,
-            // checkable and usually false claim about which component had failed. Coarsening
-            // many inputs to one message is fine; naming the wrong component is not. The
-            // replacement says only what is true of every input: a local request did not
-            // complete. `local_request_failed` is a desktop-only code, not a wire variant.
+            // The request and attempt codes belong to the disposable trial. The shipping shell
+            // keeps the generic local failure and does not expose review request commands.
+            // `local_request_failed` is a desktop-only code.
             LocalTransportError::Remote {
                 code:
                     LocalErrorCode::SetupNotStarted
@@ -802,7 +798,13 @@ impl From<LocalTransportError> for CommandError {
                     | LocalErrorCode::AccountMissing
                     | LocalErrorCode::RemotePasswordNotAllowed
                     | LocalErrorCode::UnauthorizedClient
-                    | LocalErrorCode::ProtocolError,
+                    | LocalErrorCode::ProtocolError
+                    | LocalErrorCode::EvaluationRequestPolicyUnresolved
+                    | LocalErrorCode::EvaluationRequestKeyConflict
+                    | LocalErrorCode::EvaluationRequestPaused
+                    | LocalErrorCode::EvaluationRequestConcurrencyReached
+                    | LocalErrorCode::EvaluationRequestUnresolvedAttempt
+                    | LocalErrorCode::EvaluationAttemptNotFound,
                 ..
             }
             | LocalTransportError::Io(_)
@@ -3551,6 +3553,12 @@ mod tests {
         "REVIEW_SELF_REFUSED" | ReviewSelfRefused => ("review_self_refused", "The candidate’s author cannot be selected as the independent reviewer.", None);
         "REVIEW_REVIEWER_NOT_ADMITTED" | ReviewReviewerNotAdmitted => ("review_reviewer_not_admitted", "The selected Resident was not admitted as a reviewer for this Mission.", None);
         "REVIEW_EVIDENCE_UNAVAILABLE" | ReviewEvidenceUnavailable => ("review_evidence_unavailable", "Beacon could not verify the local evidence for this preview.", None);
+        "EVALUATION_REQUEST_POLICY_UNRESOLVED" | EvaluationRequestPolicyUnresolved => ("local_request_failed", "Beacon could not complete that local request.", None);
+        "EVALUATION_REQUEST_KEY_CONFLICT" | EvaluationRequestKeyConflict => ("local_request_failed", "Beacon could not complete that local request.", None);
+        "EVALUATION_REQUEST_PAUSED" | EvaluationRequestPaused => ("local_request_failed", "Beacon could not complete that local request.", None);
+        "EVALUATION_REQUEST_CONCURRENCY_REACHED" | EvaluationRequestConcurrencyReached => ("local_request_failed", "Beacon could not complete that local request.", None);
+        "EVALUATION_REQUEST_UNRESOLVED_ATTEMPT" | EvaluationRequestUnresolvedAttempt => ("local_request_failed", "Beacon could not complete that local request.", None);
+        "EVALUATION_ATTEMPT_NOT_FOUND" | EvaluationAttemptNotFound => ("local_request_failed", "Beacon could not complete that local request.", None);
         "SETUP_NOT_STARTED" | SetupNotStarted => ("local_request_failed", "Beacon could not complete that local request.", None);
         "ACCOUNT_ALREADY_EXISTS" | AccountAlreadyExists => ("local_request_failed", "Beacon could not complete that local request.", None);
         "ACCOUNT_MISSING" | AccountMissing => ("local_request_failed", "Beacon could not complete that local request.", None);
@@ -3717,13 +3725,15 @@ mod tests {
         // 84 before C7, plus its two candidate-document codes.
         // 86 before B15 F1, plus `COMPLETION_CLASSIFICATION_REQUIRED`.
         // 87 before independent review preview, plus its four typed refusals.
-        assert_eq!(remote_rows().len(), 91, "R42S1.DESKTOP.CARDINALITY.REMOTE");
+        // 91 before the six disposable review request and attempt codes.
+        assert_eq!(remote_rows().len(), 97, "R42S1.DESKTOP.CARDINALITY.REMOTE");
         // 26 before C7, plus its `OutcomeCandidateDocument` carrier.
         assert_eq!(local_rows().len(), 27, "R42S1.DESKTOP.CARDINALITY.LOCAL");
         // 110 before C7: two new Remote codes and the new local carrier.
         // 113 before B15 F1, plus the one new Remote code.
         // 114 before independent review preview, plus the same four refusals.
-        assert_eq!(cases.len(), 118, "R42S1.DESKTOP.CARDINALITY.CASES");
+        // 118 before those six disposable review codes.
+        assert_eq!(cases.len(), 124, "R42S1.DESKTOP.CARDINALITY.CASES");
         let ids: std::collections::BTreeSet<&str> =
             cases.iter().map(|case| case.id.as_str()).collect();
         assert_eq!(ids.len(), cases.len(), "R42S1.DESKTOP.CASE_IDS_UNIQUE");

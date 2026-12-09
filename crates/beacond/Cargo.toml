@@ -33,3 +33,11 @@ zeroize.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus.workspace = true
 dirs = "=6.0.0"
+
+[features]
+synthetic-evaluation-trial = []
+
+[[bin]]
+name = "beacond-synthetic-review-trial"
+path = "src/bin/synthetic_review_trial.rs"
+required-features = ["synthetic-evaluation-trial"]

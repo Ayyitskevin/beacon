@@ -851,17 +851,16 @@ impl DispatchService {
                     .flatten()
                     .map_or(0, |proposal| proposal.payload().bounds.wall_clock_ms);
             let run_id = Uuid::new_v4();
-            transaction.execute(
-                "INSERT INTO runs (
-                     workspace_id, id, project_id, kind, repository_revision, charter_revision,
-                     state, lease_expires_at_ms, started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, 'proposal_dispatch', ?4, ?5, 'dispatching', ?6, ?7, NULL)",
+            crate::check_preflight::insert_repository_bound_run(
+                &transaction,
                 params![
                     self.workspace_id.to_string(),
                     run_id.to_string(),
                     project_id.to_string(),
+                    "proposal_dispatch",
                     i64::from(bindings.repository_revision),
                     i64::from(bindings.charter_revision),
+                    "dispatching",
                     i64::try_from(started_at_ms.saturating_add(LEASE_MS))
                         .map_err(|_| DispatchError::InvalidStore)?,
                     i64::try_from(started_at_ms).map_err(|_| DispatchError::InvalidStore)?,
@@ -3334,7 +3333,37 @@ impl PauseService {
             [],
             |row| row.get(0),
         )?;
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        let transaction = if crate::is_synthetic_review_schema(connection)? {
+            rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?
+        } else {
+            connection.unchecked_transaction()?
+        };
+        #[cfg(not(feature = "synthetic-evaluation-trial"))]
         let transaction = connection.unchecked_transaction()?;
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        if !paused {
+            // Only the review owner can account for a requesting or unconfirmed review.
+            // Check again under the same writer lock as the Pause transition. The ordinary
+            // Resume acceptance mechanism cannot resolve review custody.
+            let mut statement = transaction.prepare(
+                "SELECT id FROM runs
+                 WHERE kind = 'model_evaluation' AND state IN ('requesting', 'unconfirmed')
+                 ORDER BY started_at_ms, id",
+            )?;
+            let review_runs = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .map(|row| {
+                    let id = row?;
+                    Uuid::parse_str(&id).map_err(|_| DispatchError::InvalidStore)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !review_runs.is_empty() {
+                return Err(DispatchError::UnresolvedRuns(UnresolvedRuns {
+                    run_ids: review_runs,
+                }));
+            }
+        }
         transaction.execute(
             "UPDATE installation_pause SET paused = ?1, changed_at_ms = ?2 WHERE singleton = 1",
             params![i64::from(paused), now],
@@ -3487,7 +3516,7 @@ pub(crate) fn verify_pause_event(
 fn unresolved_runs(connection: &Connection) -> Result<Vec<Uuid>, DispatchError> {
     let mut statement = connection.prepare(
         "SELECT id FROM runs
-         WHERE state IN ('preflighting', 'dispatching', 'unconfirmed')
+         WHERE state IN ('preflighting', 'dispatching', 'requesting', 'unconfirmed')
          ORDER BY started_at_ms, id",
     )?;
     let ids = statement

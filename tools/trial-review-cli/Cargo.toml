@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "beacon-trial-review-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+description = "Disposable operator CLI for the offline synthetic Beacon review request trial (non-shipping)"
+publish = false
+
+[dependencies]
+beacond = { path = "../../crates/beacond" }
+data-encoding = "=2.11.1"
+libc = "=0.2.189"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+uuid = { version = "=1.26.0", features = ["serde"] }
+zeroize = "=1.9.0"

@@ -15,6 +15,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use crate::candidate_evaluation_request::{
+    EvaluationAttempt, EvaluationAttemptState, EvaluationRequestError, SyntheticReviewStore,
+};
+use crate::candidate_evaluation_result as result_profile;
 use crate::outcome_store::{CandidateRecallRefusal, OutcomeCandidateSummary};
 use crate::{
     AccessOrigin, BeaconCapability, BeaconCapabilityDescriptor, CheckPreflightError,
@@ -55,6 +59,11 @@ const MAX_COMPLETION_REQUEST_BYTES: u64 = 160 * 1024;
 /// null, so both keep the 64 KiB domain. Only the preview echoes the whole normalized request, plus
 /// its bindings and the Mission's declared condition texts.
 const MAX_COMPLETION_PREVIEW_RESPONSE_BYTES: u64 = 192 * 1024;
+/// A detail may carry the closed, parsed result profile. Allow JSON escaping of the existing
+/// 64 KiB profile plus four KiB for the digest envelopes and attempt metadata. List and key
+/// preparation remain at 64 KiB.
+const MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES: u64 =
+    2 * result_profile::RESPONSE_CEILING as u64 + 4 * 1024;
 /// The three domains are ordered, and a violation cannot compile: the old domain is the smallest, a
 /// completion request may exceed it, and only a preview response may exceed that.
 const _: () = assert!(MAX_MESSAGE_BYTES < MAX_COMPLETION_REQUEST_BYTES);
@@ -204,6 +213,12 @@ pub enum LocalErrorCode {
     ReviewSelfRefused,
     ReviewReviewerNotAdmitted,
     ReviewEvidenceUnavailable,
+    EvaluationRequestPolicyUnresolved,
+    EvaluationRequestKeyConflict,
+    EvaluationRequestPaused,
+    EvaluationRequestConcurrencyReached,
+    EvaluationRequestUnresolvedAttempt,
+    EvaluationAttemptNotFound,
     OutcomeCandidateUnavailable,
     OutcomeAbsent,
     OutcomeUnavailable,
@@ -1109,6 +1124,254 @@ pub struct DigestEnvelopeDto {
     pub value: String,
 }
 
+impl From<crate::SourceDigest> for DigestEnvelopeDto {
+    fn from(digest: crate::SourceDigest) -> Self {
+        Self {
+            algorithm: digest.algorithm,
+            canonicalizer: digest.canonicalizer,
+            value: digest.value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvaluationAttemptStateDto {
+    Requesting,
+    ResponseRetained,
+    ResponseInvalid,
+    Interrupted,
+    Unconfirmed,
+}
+
+impl From<EvaluationAttemptState> for EvaluationAttemptStateDto {
+    fn from(state: EvaluationAttemptState) -> Self {
+        match state {
+            EvaluationAttemptState::Requesting => Self::Requesting,
+            EvaluationAttemptState::ResponseRetained => Self::ResponseRetained,
+            EvaluationAttemptState::ResponseInvalid => Self::ResponseInvalid,
+            EvaluationAttemptState::Interrupted => Self::Interrupted,
+            EvaluationAttemptState::Unconfirmed => Self::Unconfirmed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluationAttemptDto {
+    pub attempt_id: uuid::Uuid,
+    pub mission_id: uuid::Uuid,
+    pub manifest_digest: DigestEnvelopeDto,
+    pub state: EvaluationAttemptStateDto,
+    pub accepted_unclosed: bool,
+    pub evaluator_resident_id: uuid::Uuid,
+    pub evaluator_configuration_id: uuid::Uuid,
+    pub requested_at_ms: u64,
+    pub packet_digest: DigestEnvelopeDto,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub response_digest: Option<DigestEnvelopeDto>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub parser_profile: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub invalid_cause: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub judgment: Option<EvaluationAttemptJudgmentDto>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub evaluation_digest: Option<DigestEnvelopeDto>,
+}
+
+impl From<EvaluationAttempt> for EvaluationAttemptDto {
+    fn from(attempt: EvaluationAttempt) -> Self {
+        Self {
+            attempt_id: attempt.attempt_id,
+            mission_id: attempt.mission_id,
+            manifest_digest: attempt.manifest_digest.into(),
+            state: attempt.state.into(),
+            accepted_unclosed: attempt.accepted_unclosed,
+            evaluator_resident_id: attempt.evaluator_resident_id,
+            evaluator_configuration_id: attempt.evaluator_configuration_id,
+            requested_at_ms: attempt.requested_at_ms,
+            packet_digest: attempt.packet_digest.into(),
+            response_digest: attempt.response_digest.map(Into::into),
+            parser_profile: attempt.parser_profile,
+            invalid_cause: attempt.invalid_cause,
+            judgment: attempt.judgment.map(Into::into),
+            evaluation_digest: attempt.evaluation_digest.map(Into::into),
+        }
+    }
+}
+
+/// Fixture only. `duplicateRisk` is always true: the predecessor's delivery is unknown, so the
+/// earlier call may have run and this one may repeat its work, disclosure and cost.
+#[cfg(feature = "synthetic-evaluation-trial")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluationSuccessorDto {
+    pub request_key: String,
+    pub predecessor_attempt_id: uuid::Uuid,
+    pub predecessor_request_key: String,
+    pub predecessor_acceptance_digest: String,
+    pub changed: Vec<String>,
+    pub duplicate_risk: bool,
+}
+
+#[cfg(feature = "synthetic-evaluation-trial")]
+impl From<crate::candidate_evaluation_request::EvaluationSuccessor> for EvaluationSuccessorDto {
+    fn from(value: crate::candidate_evaluation_request::EvaluationSuccessor) -> Self {
+        Self {
+            request_key: value.request_key,
+            predecessor_attempt_id: value.predecessor_attempt_id,
+            predecessor_request_key: value.predecessor_request_key,
+            predecessor_acceptance_digest: value.predecessor_acceptance_digest,
+            changed: value.changed,
+            duplicate_risk: true,
+        }
+    }
+}
+
+#[cfg(feature = "synthetic-evaluation-trial")]
+impl EvaluationSuccessorDto {
+    fn answers(&self, predecessor: uuid::Uuid, acceptance: &str) -> bool {
+        let hex = |value: &str| {
+            value.len() == 64 && data_encoding::HEXLOWER.decode(value.as_bytes()).is_ok()
+        };
+        self.predecessor_attempt_id == predecessor
+            && self.predecessor_acceptance_digest == acceptance
+            && self.duplicate_risk
+            && hex(&self.request_key)
+            && hex(&self.predecessor_request_key)
+            && self.request_key != self.predecessor_request_key
+            && (1..=6).contains(&self.changed.len())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluationAttemptSummaryDto {
+    pub attempt_id: uuid::Uuid,
+    pub state: EvaluationAttemptStateDto,
+    pub accepted_unclosed: bool,
+    pub evaluator_resident_id: uuid::Uuid,
+    pub requested_at_ms: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub evaluation_digest: Option<DigestEnvelopeDto>,
+}
+
+impl From<EvaluationAttempt> for EvaluationAttemptSummaryDto {
+    fn from(attempt: EvaluationAttempt) -> Self {
+        Self {
+            attempt_id: attempt.attempt_id,
+            state: attempt.state.into(),
+            accepted_unclosed: attempt.accepted_unclosed,
+            evaluator_resident_id: attempt.evaluator_resident_id,
+            requested_at_ms: attempt.requested_at_ms,
+            evaluation_digest: attempt.evaluation_digest.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluationAttemptJudgmentDto {
+    pub criteria: Vec<EvaluationCriterionDto>,
+    pub overall_verdict: EvaluationVerdictDto,
+    pub findings: Vec<EvaluationFindingDto>,
+    pub conflicts: EvaluationConflictsDto,
+    pub rationale: String,
+}
+
+impl From<result_profile::Judgment> for EvaluationAttemptJudgmentDto {
+    fn from(judgment: result_profile::Judgment) -> Self {
+        Self {
+            criteria: judgment
+                .criteria
+                .into_iter()
+                .map(|criterion| EvaluationCriterionDto {
+                    id: criterion.id,
+                    verdict: criterion.verdict.into(),
+                })
+                .collect(),
+            overall_verdict: judgment.overall_verdict.into(),
+            findings: judgment
+                .findings
+                .into_iter()
+                .map(|finding| EvaluationFindingDto {
+                    criterion: finding.criterion,
+                    severity: match finding.severity {
+                        result_profile::FindingSeverity::Blocking => {
+                            EvaluationFindingSeverityDto::Blocking
+                        }
+                        result_profile::FindingSeverity::Concern => {
+                            EvaluationFindingSeverityDto::Concern
+                        }
+                        result_profile::FindingSeverity::Note => EvaluationFindingSeverityDto::Note,
+                    },
+                    summary: finding.summary,
+                    evidence: finding.evidence,
+                })
+                .collect(),
+            conflicts: match judgment.conflicts {
+                result_profile::Conflicts::None => EvaluationConflictsDto::None {},
+                result_profile::Conflicts::Declared(text) => {
+                    EvaluationConflictsDto::Declared { text }
+                }
+            },
+            rationale: judgment.rationale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluationCriterionDto {
+    pub id: String,
+    pub verdict: EvaluationVerdictDto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvaluationVerdictDto {
+    Meets,
+    RevisionRequested,
+    DoesNotMeet,
+    Uncertain,
+}
+
+impl From<result_profile::Verdict> for EvaluationVerdictDto {
+    fn from(verdict: result_profile::Verdict) -> Self {
+        match verdict {
+            result_profile::Verdict::Meets => Self::Meets,
+            result_profile::Verdict::RevisionRequested => Self::RevisionRequested,
+            result_profile::Verdict::DoesNotMeet => Self::DoesNotMeet,
+            result_profile::Verdict::Uncertain => Self::Uncertain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvaluationFindingDto {
+    pub criterion: String,
+    pub severity: EvaluationFindingSeverityDto,
+    pub summary: String,
+    pub evidence: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvaluationFindingSeverityDto {
+    Blocking,
+    Concern,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EvaluationConflictsDto {
+    None {},
+    Declared { text: String },
+}
+
 /// Verified metadata for one prepared candidate, whether returned on preparation or recalled.
 ///
 /// Nine fields and nothing else: no bytes, no status, no evaluation or publication flag, no authority
@@ -1633,6 +1896,61 @@ enum LocalCommand {
         manifest_digest: String,
         reviewer_id: Option<uuid::Uuid>,
     },
+    #[serde(rename_all = "camelCase")]
+    PrepareCandidateEvaluation {
+        manifest_digest: String,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+    },
+    #[serde(rename_all = "camelCase")]
+    RequestCandidateEvaluation {
+        manifest_digest: String,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+        request_key: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReadCandidateEvaluation {
+        attempt_id: uuid::Uuid,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[serde(rename_all = "camelCase")]
+    InspectCandidateEvaluationLoss {
+        attempt_id: uuid::Uuid,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[serde(rename_all = "camelCase")]
+    CloseCandidateEvaluationLoss {
+        attempt_id: uuid::Uuid,
+        observed_loss_digest: String,
+        reason: String,
+        confirmed: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ListCandidateEvaluations {
+        manifest_digest: String,
+    },
+    /// Fixture only: a separately granted successor of one exact accepted predecessor.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[serde(rename_all = "camelCase")]
+    PrepareSuccessorCandidateEvaluation {
+        predecessor_attempt_id: uuid::Uuid,
+        predecessor_acceptance_digest: String,
+        manifest_digest: String,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[serde(rename_all = "camelCase")]
+    RequestSuccessorCandidateEvaluation {
+        predecessor_attempt_id: uuid::Uuid,
+        predecessor_acceptance_digest: String,
+        manifest_digest: String,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+        request_key: String,
+        duplicate_risk_confirmed: bool,
+    },
     /// Verified metadata only, for one Mission in the authenticated Workspace.
     ListOutcomeCandidates {
         mission_id: uuid::Uuid,
@@ -1668,10 +1986,24 @@ struct ResponseEnvelope {
 impl ResponseEnvelope {
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
         let bytes = Zeroizing::new(serde_json::to_vec(self)?);
-        if matches!(self.result, Some(LocalResult::ReviewPreview { .. }))
-            && bytes.len() as u64 > MAX_MESSAGE_BYTES
-        {
-            // No partial evidence index, no larger response domain for any command.
+        let max = match self.result {
+            Some(LocalResult::RequestCandidateEvaluation { .. })
+            | Some(LocalResult::ReadCandidateEvaluation { .. }) => {
+                MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES
+            }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Some(LocalResult::RequestSuccessorCandidateEvaluation { .. }) => {
+                MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES
+            }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Some(LocalResult::PrepareSuccessorCandidateEvaluation { .. }) => MAX_MESSAGE_BYTES,
+            Some(LocalResult::ReviewPreview { .. })
+            | Some(LocalResult::PrepareCandidateEvaluation { .. })
+            | Some(LocalResult::ListCandidateEvaluations { .. }) => MAX_MESSAGE_BYTES,
+            _ => return Ok(bytes),
+        };
+        if bytes.len() as u64 > max {
+            // Refuse the complete projection; a partial attempt or list is not recoverable.
             let refusal = response_from_transport_error(review_refusal(
                 LocalErrorCode::ReviewEvidenceUnavailable,
             ));
@@ -1789,6 +2121,36 @@ enum LocalResult {
     ReviewPreview {
         preview: ReviewPreviewDto,
     },
+    #[serde(rename_all = "camelCase")]
+    PrepareCandidateEvaluation {
+        request_key: String,
+    },
+    RequestCandidateEvaluation {
+        attempt: EvaluationAttemptDto,
+    },
+    ReadCandidateEvaluation {
+        attempt: EvaluationAttemptDto,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    InspectCandidateEvaluationLoss {
+        loss: crate::candidate_evaluation_request::EvaluationLossView,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    CloseCandidateEvaluationLoss {
+        loss: crate::candidate_evaluation_request::EvaluationLossView,
+    },
+    ListCandidateEvaluations {
+        attempts: Vec<EvaluationAttemptSummaryDto>,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    PrepareSuccessorCandidateEvaluation {
+        successor: EvaluationSuccessorDto,
+    },
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    RequestSuccessorCandidateEvaluation {
+        attempt: EvaluationAttemptDto,
+        successor: EvaluationSuccessorDto,
+    },
     OutcomeCandidates {
         page: OutcomeCandidatePageDto,
     },
@@ -1841,6 +2203,7 @@ pub struct LocalSupervisorServer {
     completion_commands: crate::MissionCompletionCommandService,
     impact_classifications: crate::MissionImpactCommandService,
     candidate_evaluations: crate::CandidateEvaluationService,
+    synthetic_review_store: Option<Arc<SyntheticReviewStore>>,
     outcomes: OutcomeService,
     resource_discovery: ResourceDiscoveryService,
     disk_encryption: DiskEncryptionService,
@@ -1850,6 +2213,25 @@ pub struct LocalSupervisorServer {
 
 impl LocalSupervisorServer {
     pub fn bind(config: LocalServerConfig) -> Result<Self, LocalTransportError> {
+        Self::bind_with_evaluation_store(config, None)
+    }
+
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub(crate) fn bind_synthetic_trial(
+        config: LocalServerConfig,
+        store: Arc<SyntheticReviewStore>,
+    ) -> Result<Self, LocalTransportError> {
+        if config.store_path != store.path() {
+            return Err(LocalTransportError::Protocol);
+        }
+        store.verify_inode()?;
+        Self::bind_with_evaluation_store(config, Some(store))
+    }
+
+    fn bind_with_evaluation_store(
+        config: LocalServerConfig,
+        synthetic_review_store: Option<Arc<SyntheticReviewStore>>,
+    ) -> Result<Self, LocalTransportError> {
         verify_private_parent(&config.socket_path)?;
         initialize_local_auth_token(&config.auth_token_path)?;
         let lock_file = acquire_supervisor_lock(&config.lock_path)?;
@@ -1860,11 +2242,20 @@ impl LocalSupervisorServer {
             }
             fs::remove_file(&config.socket_path)?;
         }
-        let report = Supervisor::bootstrap(StartupConfig {
+        let startup = StartupConfig {
             store_path: config.store_path.clone(),
             initial_workspace_name: config.initial_workspace_name,
-        })?;
-        let accounts = Arc::new(OperatorAccountService::open(&config.store_path)?);
+        };
+        let report = match &synthetic_review_store {
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Some(store) => Supervisor::bootstrap_synthetic_trial(startup, store),
+            _ => Supervisor::bootstrap(startup),
+        }?;
+        let accounts = Arc::new(match &synthetic_review_store {
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            Some(store) => OperatorAccountService::open_synthetic_trial(store),
+            _ => OperatorAccountService::open(&config.store_path),
+        }?);
         let starter_organization =
             StarterOrganizationService::new(Arc::clone(&accounts), report.workspace.id);
         let resident_lifecycle =
@@ -1933,6 +2324,7 @@ impl LocalSupervisorServer {
             completion_commands,
             impact_classifications,
             candidate_evaluations,
+            synthetic_review_store,
             outcomes,
             resource_discovery,
             disk_encryption,
@@ -2229,6 +2621,17 @@ impl LocalSupervisorServer {
     }
 
     fn dispatch(&self, command: LocalCommand) -> Result<ResponseEnvelope, LocalTransportError> {
+        if self.synthetic_review_store.is_some()
+            && matches!(
+                command,
+                LocalCommand::DiscoverLocalModels
+                    | LocalCommand::InspectLocalModel { .. }
+                    | LocalCommand::ActivateLocalModel { .. }
+            )
+        {
+            self.accounts.require_authenticated()?;
+            return Err(review_refusal(LocalErrorCode::LocalModelUnavailable));
+        }
         let result = match command {
             LocalCommand::Status => LocalResult::SessionStatus {
                 status: self.accounts.status()?,
@@ -2437,9 +2840,16 @@ impl LocalSupervisorServer {
             LocalCommand::PreflightProjectChecks { project_id } => LocalResult::PreflightReceipt {
                 receipt: self.check_preflights.preflight(project_id)?,
             },
-            LocalCommand::RecentReceipts { window } => LocalResult::RecentReceipts {
-                page: self.recent_receipts.recent(window)?,
-            },
+            LocalCommand::RecentReceipts { window } => {
+                if self.synthetic_review_store.is_some() {
+                    self.accounts.require_authenticated()?;
+                    // This trial does not project its new run kind into the Briefing feed.
+                    return Err(review_refusal(LocalErrorCode::PreflightUnavailable));
+                }
+                LocalResult::RecentReceipts {
+                    page: self.recent_receipts.recent(window)?,
+                }
+            }
             LocalCommand::ProjectRepositoryHistory { project_id } => {
                 LocalResult::ProjectRepositoryHistory {
                     repositories: self.project_repositories.history(project_id)?,
@@ -2525,6 +2935,138 @@ impl LocalSupervisorServer {
                     .ok_or_else(|| review_refusal(LocalErrorCode::OutcomeCandidateNotFound))?;
                 LocalResult::ReviewPreview {
                     preview: verified.try_into()?,
+                }
+            }
+            LocalCommand::PrepareCandidateEvaluation {
+                manifest_digest,
+                evaluator_resident_id,
+                evaluator_configuration_id,
+            } => LocalResult::PrepareCandidateEvaluation {
+                request_key: self
+                    .candidate_evaluations
+                    .prepare_evaluation_request(
+                        &manifest_digest,
+                        evaluator_resident_id,
+                        evaluator_configuration_id,
+                        self.synthetic_review_store.as_deref(),
+                    )
+                    .map_err(evaluation_request_error)?,
+            },
+            LocalCommand::RequestCandidateEvaluation {
+                manifest_digest,
+                evaluator_resident_id,
+                evaluator_configuration_id,
+                request_key,
+            } => LocalResult::RequestCandidateEvaluation {
+                attempt: self
+                    .candidate_evaluations
+                    .request_evaluation(
+                        &manifest_digest,
+                        evaluator_resident_id,
+                        evaluator_configuration_id,
+                        &request_key,
+                        self.synthetic_review_store.as_deref(),
+                    )
+                    .map_err(evaluation_request_error)?
+                    .into(),
+            },
+            LocalCommand::ReadCandidateEvaluation { attempt_id } => {
+                LocalResult::ReadCandidateEvaluation {
+                    attempt: self
+                        .candidate_evaluations
+                        .read_evaluation_attempt(attempt_id, self.synthetic_review_store.as_deref())
+                        .map_err(evaluation_request_error)?
+                        .into(),
+                }
+            }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            LocalCommand::InspectCandidateEvaluationLoss { attempt_id } => {
+                LocalResult::InspectCandidateEvaluationLoss {
+                    loss: self
+                        .candidate_evaluations
+                        .inspect_evaluation_loss(self.synthetic_review_store.as_deref(), attempt_id)
+                        .map_err(evaluation_request_error)?,
+                }
+            }
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            LocalCommand::CloseCandidateEvaluationLoss {
+                attempt_id,
+                observed_loss_digest,
+                reason,
+                confirmed,
+            } => LocalResult::CloseCandidateEvaluationLoss {
+                loss: self
+                    .candidate_evaluations
+                    .close_evaluation_loss(
+                        self.synthetic_review_store.as_deref(),
+                        attempt_id,
+                        &observed_loss_digest,
+                        &reason,
+                        confirmed,
+                    )
+                    .map_err(evaluation_request_error)?,
+            },
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            LocalCommand::PrepareSuccessorCandidateEvaluation {
+                predecessor_attempt_id,
+                predecessor_acceptance_digest,
+                manifest_digest,
+                evaluator_resident_id,
+                evaluator_configuration_id,
+            } => LocalResult::PrepareSuccessorCandidateEvaluation {
+                successor: self
+                    .candidate_evaluations
+                    .prepare_successor_evaluation_request(
+                        predecessor_attempt_id,
+                        &predecessor_acceptance_digest,
+                        &manifest_digest,
+                        evaluator_resident_id,
+                        evaluator_configuration_id,
+                        self.synthetic_review_store.as_deref(),
+                    )
+                    .map_err(evaluation_request_error)?
+                    .into(),
+            },
+            #[cfg(feature = "synthetic-evaluation-trial")]
+            LocalCommand::RequestSuccessorCandidateEvaluation {
+                predecessor_attempt_id,
+                predecessor_acceptance_digest,
+                manifest_digest,
+                evaluator_resident_id,
+                evaluator_configuration_id,
+                request_key,
+                duplicate_risk_confirmed,
+            } => {
+                let (attempt, successor) = self
+                    .candidate_evaluations
+                    .request_successor_evaluation(
+                        predecessor_attempt_id,
+                        &predecessor_acceptance_digest,
+                        &manifest_digest,
+                        evaluator_resident_id,
+                        evaluator_configuration_id,
+                        &request_key,
+                        duplicate_risk_confirmed,
+                        self.synthetic_review_store.as_deref(),
+                    )
+                    .map_err(evaluation_request_error)?;
+                LocalResult::RequestSuccessorCandidateEvaluation {
+                    attempt: attempt.into(),
+                    successor: successor.into(),
+                }
+            }
+            LocalCommand::ListCandidateEvaluations { manifest_digest } => {
+                LocalResult::ListCandidateEvaluations {
+                    attempts: self
+                        .candidate_evaluations
+                        .list_evaluation_attempts(
+                            &manifest_digest,
+                            self.synthetic_review_store.as_deref(),
+                        )
+                        .map_err(evaluation_request_error)?
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
                 }
             }
             LocalCommand::ListOutcomeCandidates {
@@ -3082,6 +3624,145 @@ impl LocalSupervisorClient {
         }
     }
 
+    pub fn prepare_candidate_evaluation(
+        &self,
+        manifest_digest: &str,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+    ) -> Result<String, LocalTransportError> {
+        match self.send(LocalCommand::PrepareCandidateEvaluation {
+            manifest_digest: manifest_digest.to_owned(),
+            evaluator_resident_id,
+            evaluator_configuration_id,
+        })? {
+            LocalResult::PrepareCandidateEvaluation { request_key }
+                if request_key.len() == 64
+                    && data_encoding::HEXLOWER
+                        .decode(request_key.as_bytes())
+                        .is_ok() =>
+            {
+                Ok(request_key)
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
+    pub fn request_candidate_evaluation(
+        &self,
+        manifest_digest: &str,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+        request_key: &str,
+    ) -> Result<EvaluationAttemptDto, LocalTransportError> {
+        match self.send(LocalCommand::RequestCandidateEvaluation {
+            manifest_digest: manifest_digest.to_owned(),
+            evaluator_resident_id,
+            evaluator_configuration_id,
+            request_key: request_key.to_owned(),
+        })? {
+            LocalResult::RequestCandidateEvaluation { attempt }
+                if attempt.manifest_digest.value == manifest_digest
+                    && attempt.manifest_digest.algorithm == "sha256"
+                    && attempt.manifest_digest.canonicalizer == crate::outcome::CANONICALIZER
+                    && attempt.evaluator_resident_id == evaluator_resident_id
+                    && attempt.evaluator_configuration_id == evaluator_configuration_id =>
+            {
+                Ok(attempt)
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
+    /// Fixture only.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub fn prepare_successor_candidate_evaluation(
+        &self,
+        predecessor_attempt_id: uuid::Uuid,
+        predecessor_acceptance_digest: &str,
+        manifest_digest: &str,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+    ) -> Result<EvaluationSuccessorDto, LocalTransportError> {
+        match self.send(LocalCommand::PrepareSuccessorCandidateEvaluation {
+            predecessor_attempt_id,
+            predecessor_acceptance_digest: predecessor_acceptance_digest.to_owned(),
+            manifest_digest: manifest_digest.to_owned(),
+            evaluator_resident_id,
+            evaluator_configuration_id,
+        })? {
+            LocalResult::PrepareSuccessorCandidateEvaluation { successor }
+                if successor.answers(predecessor_attempt_id, predecessor_acceptance_digest) =>
+            {
+                Ok(successor)
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
+    /// Fixture only. A transport failure is not a refusal: re-read before deciding anything.
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_successor_candidate_evaluation(
+        &self,
+        predecessor_attempt_id: uuid::Uuid,
+        predecessor_acceptance_digest: &str,
+        manifest_digest: &str,
+        evaluator_resident_id: uuid::Uuid,
+        evaluator_configuration_id: uuid::Uuid,
+        request_key: &str,
+        duplicate_risk_confirmed: bool,
+    ) -> Result<(EvaluationAttemptDto, EvaluationSuccessorDto), LocalTransportError> {
+        match self.send(LocalCommand::RequestSuccessorCandidateEvaluation {
+            predecessor_attempt_id,
+            predecessor_acceptance_digest: predecessor_acceptance_digest.to_owned(),
+            manifest_digest: manifest_digest.to_owned(),
+            evaluator_resident_id,
+            evaluator_configuration_id,
+            request_key: request_key.to_owned(),
+            duplicate_risk_confirmed,
+        })? {
+            LocalResult::RequestSuccessorCandidateEvaluation { attempt, successor }
+                if successor.answers(predecessor_attempt_id, predecessor_acceptance_digest)
+                    && successor.request_key == request_key
+                    && attempt.attempt_id != predecessor_attempt_id
+                    && attempt.manifest_digest.value == manifest_digest
+                    && attempt.manifest_digest.algorithm == "sha256"
+                    && attempt.manifest_digest.canonicalizer == crate::outcome::CANONICALIZER
+                    && attempt.evaluator_resident_id == evaluator_resident_id
+                    && attempt.evaluator_configuration_id == evaluator_configuration_id =>
+            {
+                Ok((attempt, successor))
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
+    pub fn read_candidate_evaluation(
+        &self,
+        attempt_id: uuid::Uuid,
+    ) -> Result<EvaluationAttemptDto, LocalTransportError> {
+        match self.send(LocalCommand::ReadCandidateEvaluation { attempt_id })? {
+            LocalResult::ReadCandidateEvaluation { attempt }
+                if attempt.attempt_id == attempt_id =>
+            {
+                Ok(attempt)
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
+    pub fn list_candidate_evaluations(
+        &self,
+        manifest_digest: &str,
+    ) -> Result<Vec<EvaluationAttemptSummaryDto>, LocalTransportError> {
+        match self.send(LocalCommand::ListCandidateEvaluations {
+            manifest_digest: manifest_digest.to_owned(),
+        })? {
+            LocalResult::ListCandidateEvaluations { attempts } => Ok(attempts),
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
     pub fn read_outcome_candidate_document(
         &self,
         manifest_digest: &str,
@@ -3223,6 +3904,17 @@ impl LocalSupervisorClient {
 fn response_max(command: &LocalCommand) -> u64 {
     match command {
         LocalCommand::PreviewMissionCompletion { .. } => MAX_COMPLETION_PREVIEW_RESPONSE_BYTES,
+        LocalCommand::RequestCandidateEvaluation { .. }
+        | LocalCommand::ReadCandidateEvaluation { .. } => MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES,
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        LocalCommand::InspectCandidateEvaluationLoss { .. }
+        | LocalCommand::CloseCandidateEvaluationLoss { .. } => MAX_MESSAGE_BYTES,
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        LocalCommand::RequestSuccessorCandidateEvaluation { .. } => {
+            MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES
+        }
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        LocalCommand::PrepareSuccessorCandidateEvaluation { .. } => MAX_MESSAGE_BYTES,
         // The ONE family that carries stored bytes, and the only reason this ceiling exists.
         LocalCommand::ReadOutcomeCandidateDocument { .. } => MAX_CANDIDATE_DOCUMENT_RESPONSE_BYTES,
         LocalCommand::OutcomeDocument { .. } => OUTCOME_DOCUMENT_RESPONSE_BYTES,
@@ -3235,6 +3927,8 @@ fn response_max(command: &LocalCommand) -> u64 {
         // the list in the owner so it, too, stays within the ordinary frame.
         | LocalCommand::PrepareOutcomeCandidate { .. }
         | LocalCommand::ReviewPreview { .. }
+        | LocalCommand::PrepareCandidateEvaluation { .. }
+        | LocalCommand::ListCandidateEvaluations { .. }
         | LocalCommand::ListOutcomeCandidates { .. }
         | LocalCommand::Status
         | LocalCommand::SessionPolicy
@@ -4107,6 +4801,25 @@ fn review_preview_error(error: crate::CandidateReviewPreviewError) -> LocalTrans
     }
 }
 
+fn evaluation_request_error(error: EvaluationRequestError) -> LocalTransportError {
+    use EvaluationRequestError as E;
+    review_refusal(match error {
+        E::Account(error) => return LocalTransportError::Account(error),
+        E::PolicyUnresolved => LocalErrorCode::EvaluationRequestPolicyUnresolved,
+        E::CandidateNotFound => LocalErrorCode::OutcomeCandidateNotFound,
+        E::SelfReview => LocalErrorCode::ReviewSelfRefused,
+        E::ReviewerNotAdmitted => LocalErrorCode::ReviewReviewerNotAdmitted,
+        E::KeyConflict => LocalErrorCode::EvaluationRequestKeyConflict,
+        E::Paused => LocalErrorCode::EvaluationRequestPaused,
+        E::ConcurrencyReached => LocalErrorCode::EvaluationRequestConcurrencyReached,
+        E::UnresolvedAttempt => LocalErrorCode::EvaluationRequestUnresolvedAttempt,
+        E::AttemptNotFound => LocalErrorCode::EvaluationAttemptNotFound,
+        E::EvidenceUnavailable => LocalErrorCode::ReviewEvidenceUnavailable,
+        #[cfg(feature = "synthetic-evaluation-trial")]
+        E::TrialLeaseExpired => LocalErrorCode::ReviewEvidenceUnavailable,
+    })
+}
+
 /// The candidate document read: absence is answerable at the FIRST manifest read and nowhere else.
 ///
 /// `Absent` and `CrossWorkspace` at that first read are ONE answer, deliberately. The owner's
@@ -4716,6 +5429,29 @@ mod tests {
         let arms = command_vocabulary(include_str!("local_transport.rs"));
         assert!(arms.len() > 20, "the inventory did not find the vocabulary");
         assert_eq!(reaches_dispatch(&arms), None);
+    }
+
+    #[test]
+    fn fixture_closure_wire_is_feature_closed_and_requires_explicit_confirmation_field() {
+        let attempt = "d247eafe-04b9-43b2-bbf5-7718edb97f6e";
+        let inspect = serde_json::json!({
+            "name": "inspect_candidate_evaluation_loss", "attemptId": attempt,
+        });
+        let close = serde_json::json!({
+            "name": "close_candidate_evaluation_loss", "attemptId": attempt,
+            "observedLossDigest": "1".repeat(64), "reason": "I accept uncertainty", "confirmed": true,
+        });
+        assert_eq!(
+            serde_json::from_value::<LocalCommand>(inspect).is_ok(),
+            cfg!(feature = "synthetic-evaluation-trial")
+        );
+        assert_eq!(
+            serde_json::from_value::<LocalCommand>(close.clone()).is_ok(),
+            cfg!(feature = "synthetic-evaluation-trial")
+        );
+        let mut implicit = close;
+        implicit.as_object_mut().unwrap().remove("confirmed");
+        assert!(serde_json::from_value::<LocalCommand>(implicit).is_err());
     }
 
     #[test]
@@ -5582,6 +6318,12 @@ mod tests {
         "ReviewSelfRefused" | LocalErrorCode::ReviewSelfRefused => "ReviewSelfRefused", LocalErrorCode::ReviewSelfRefused, &[];
         "ReviewReviewerNotAdmitted" | LocalErrorCode::ReviewReviewerNotAdmitted => "ReviewReviewerNotAdmitted", LocalErrorCode::ReviewReviewerNotAdmitted, &[];
         "ReviewEvidenceUnavailable" | LocalErrorCode::ReviewEvidenceUnavailable => "ReviewEvidenceUnavailable", LocalErrorCode::ReviewEvidenceUnavailable, &[];
+        "EvaluationRequestPolicyUnresolved" | LocalErrorCode::EvaluationRequestPolicyUnresolved => "EvaluationRequestPolicyUnresolved", LocalErrorCode::EvaluationRequestPolicyUnresolved, &[];
+        "EvaluationRequestKeyConflict" | LocalErrorCode::EvaluationRequestKeyConflict => "EvaluationRequestKeyConflict", LocalErrorCode::EvaluationRequestKeyConflict, &[];
+        "EvaluationRequestPaused" | LocalErrorCode::EvaluationRequestPaused => "EvaluationRequestPaused", LocalErrorCode::EvaluationRequestPaused, &[];
+        "EvaluationRequestConcurrencyReached" | LocalErrorCode::EvaluationRequestConcurrencyReached => "EvaluationRequestConcurrencyReached", LocalErrorCode::EvaluationRequestConcurrencyReached, &[];
+        "EvaluationRequestUnresolvedAttempt" | LocalErrorCode::EvaluationRequestUnresolvedAttempt => "EvaluationRequestUnresolvedAttempt", LocalErrorCode::EvaluationRequestUnresolvedAttempt, &[];
+        "EvaluationAttemptNotFound" | LocalErrorCode::EvaluationAttemptNotFound => "EvaluationAttemptNotFound", LocalErrorCode::EvaluationAttemptNotFound, &[];
         "OutcomeCandidateUnavailable" | LocalErrorCode::OutcomeCandidateUnavailable => "OutcomeCandidateUnavailable", LocalErrorCode::OutcomeCandidateUnavailable, &[];
         "OutcomeAbsent" | LocalErrorCode::OutcomeAbsent => "OutcomeAbsent", LocalErrorCode::OutcomeAbsent, &[];
         "OutcomeUnavailable" | LocalErrorCode::OutcomeUnavailable => "OutcomeUnavailable", LocalErrorCode::OutcomeUnavailable, &[];
@@ -7377,11 +8119,10 @@ mod tests {
             "R42S2.TRANSPORT.CARDINALITY.InvalidDraft"
         );
         // Counted at THIS source: 63 before this slice, plus the eight completion codes.
-        // 84 before C7, plus its two: `outcome_candidate_not_found` and
-        // `outcome_candidate_unavailable`.
+        // 91 before durable review, which adds six closed refusal codes.
         assert_eq!(
             code_rows().len(),
-            91,
+            97,
             "R42S2.TRANSPORT.CARDINALITY.LocalErrorCode"
         );
         // 23 before this slice, plus the `MissionCompletionCommand` carrier. 27 before C7, plus its
@@ -7416,8 +8157,8 @@ mod tests {
         // per disagreement label. Measured after the walk, not predicted: my design paper said 881
         // by counting the enum's three arms, which is the count that hides the twelve labels a
         // caller actually matches on (B6.11).
-        // Review Preview adds four opaque Remote codes.
-        assert_eq!(cases.len(), 1077, "R42S2.TRANSPORT.CARDINALITY.CASES");
+        // Review Preview adds four opaque Remote codes. Durable review adds six more.
+        assert_eq!(cases.len(), 1083, "R42S2.TRANSPORT.CARDINALITY.CASES");
         assert_eq!(
             supervisor_rows().len(),
             80,
@@ -8290,7 +9031,7 @@ mod tests {
     /// read off the enum: a spelling that agreed with the code because it was generated from it
     /// would witness nothing. (`MissionCompletionUnavailable` has no row here -- C3 added the code
     /// without a spelling; that gap is C3's to close, not this slice's to edit.)
-    const CODE_SPELLINGS: [(&str, &str, &str); 90] = [
+    const CODE_SPELLINGS: [(&str, &str, &str); 96] = [
         ("PasswordTooShort", "password_too_short", "PasswordTooShort"),
         ("PasswordTooLong", "password_too_long", "PasswordTooLong"),
         (
@@ -8513,6 +9254,36 @@ mod tests {
             "ReviewEvidenceUnavailable",
             "review_evidence_unavailable",
             "ReviewEvidenceUnavailable",
+        ),
+        (
+            "EvaluationRequestPolicyUnresolved",
+            "evaluation_request_policy_unresolved",
+            "EvaluationRequestPolicyUnresolved",
+        ),
+        (
+            "EvaluationRequestKeyConflict",
+            "evaluation_request_key_conflict",
+            "EvaluationRequestKeyConflict",
+        ),
+        (
+            "EvaluationRequestPaused",
+            "evaluation_request_paused",
+            "EvaluationRequestPaused",
+        ),
+        (
+            "EvaluationRequestConcurrencyReached",
+            "evaluation_request_concurrency_reached",
+            "EvaluationRequestConcurrencyReached",
+        ),
+        (
+            "EvaluationRequestUnresolvedAttempt",
+            "evaluation_request_unresolved_attempt",
+            "EvaluationRequestUnresolvedAttempt",
+        ),
+        (
+            "EvaluationAttemptNotFound",
+            "evaluation_attempt_not_found",
+            "EvaluationAttemptNotFound",
         ),
         ("OutcomeAbsent", "outcome_absent", "OutcomeAbsent"),
         (
@@ -8739,7 +9510,7 @@ mod tests {
     #[test]
     fn r42_wire_projection_preserves_the_closed_contract() {
         assert_eq!(WIRE_MAP.len(), 200, "R42S2.WIRE.CARDINALITY.MAP");
-        assert_eq!(CODE_SPELLINGS.len(), 90, "R42S2.WIRE.CARDINALITY.CODES");
+        assert_eq!(CODE_SPELLINGS.len(), 96, "R42S2.WIRE.CARDINALITY.CODES");
 
         // Lead cases, in the spec's order, so a mutant's first RED is predictable.
         let leads: Vec<(String, LocalTransportError, &'static str, Option<u64>)> = vec![

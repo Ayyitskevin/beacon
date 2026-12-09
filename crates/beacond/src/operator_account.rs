@@ -231,7 +231,37 @@ pub struct OperatorAccountService {
 impl OperatorAccountService {
     pub fn open(store_path: impl AsRef<Path>) -> Result<Self, OperatorAccountError> {
         let connection = crate::open_store_connection(store_path.as_ref())?;
-        verify_schema(&connection, SCHEMA_VERSION)
+        Self::from_connection(connection, SCHEMA_VERSION)
+    }
+
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub(crate) fn open_synthetic_trial(
+        trial: &crate::candidate_evaluation_request::SyntheticReviewStore,
+    ) -> Result<Self, OperatorAccountError> {
+        let connection = trial.open_store_connection().map_err(|error| match error {
+            crate::SupervisorError::Store(error) => OperatorAccountError::Store(error),
+            _ => OperatorAccountError::InvalidStore,
+        })?;
+        trial
+            .verify_connection_identity(&connection)
+            .map_err(|_| OperatorAccountError::InvalidStore)?;
+        Self::from_connection(connection, crate::SYNTHETIC_REVIEW_SCHEMA_VERSION)
+    }
+
+    // Test-only assembly of a valid account on an unsupported VFS, to verify the
+    // request check independently of the real open-time attestation.
+    #[cfg(all(test, feature = "synthetic-evaluation-trial", target_os = "linux"))]
+    pub(crate) fn from_synthetic_test_connection(
+        connection: Connection,
+    ) -> Result<Self, OperatorAccountError> {
+        Self::from_connection(connection, crate::SYNTHETIC_REVIEW_SCHEMA_VERSION)
+    }
+
+    fn from_connection(
+        connection: Connection,
+        schema_version: i64,
+    ) -> Result<Self, OperatorAccountError> {
+        verify_schema(&connection, schema_version)
             .map_err(|_| OperatorAccountError::InvalidStore)?;
         Ok(Self {
             state: Mutex::new(AccountState {
@@ -240,6 +270,43 @@ impl OperatorAccountService {
                 session: None,
             }),
         })
+    }
+
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub(crate) fn finish_synthetic_evaluation(
+        &self,
+        permit: crate::candidate_evaluation_request::SyntheticTaskPermit,
+        response: Vec<u8>,
+    ) -> Result<(), crate::candidate_evaluation_request::EvaluationRequestError> {
+        let mut state = self.lock_state()?;
+        if let Err(error) = permit.finish_on_connection(self, &mut state.connection, response) {
+            if let Err(loss) = permit.mark_lost_on_connection(self, &mut state.connection, false) {
+                eprintln!("synthetic review: failed to retain loss after terminal refusal: {loss}");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub(crate) fn dispatch_synthetic_evaluation(
+        &self,
+        permit: &crate::candidate_evaluation_request::SyntheticTaskPermit,
+        receipt: &mut std::fs::File,
+        request: &[u8],
+    ) -> Result<Vec<u8>, crate::candidate_evaluation_request::EvaluationRequestError> {
+        let mut state = self.lock_state()?;
+        permit.dispatch_on_connection(self, &mut state.connection, receipt, request)
+    }
+
+    #[cfg(feature = "synthetic-evaluation-trial")]
+    pub(crate) fn lose_synthetic_evaluation(
+        &self,
+        permit: crate::candidate_evaluation_request::SyntheticTaskPermit,
+        lease_expired: bool,
+    ) -> Result<(), crate::candidate_evaluation_request::EvaluationRequestError> {
+        let mut state = self.lock_state()?;
+        permit.mark_lost_on_connection(self, &mut state.connection, lease_expired)
     }
 
     pub fn status(&self) -> Result<OperatorSessionStatus, OperatorAccountError> {

@@ -261,17 +261,16 @@ impl DeclaredCheckService {
                 repository_revision: binding.revision,
                 charter_revision,
             };
-            transaction.execute(
-                "INSERT INTO runs (
-                     workspace_id, id, project_id, kind, repository_revision, charter_revision,
-                     state, lease_expires_at_ms, started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, 'declared_checks', ?4, ?5, 'preflighting', ?6, ?7, NULL)",
+            crate::check_preflight::insert_repository_bound_run(
+                &transaction,
                 params![
                     self.workspace_id.to_string(),
                     run_id.to_string(),
                     project_id.to_string(),
+                    "declared_checks",
                     i64::from(pin.repository_revision),
                     i64::from(pin.charter_revision),
+                    "preflighting",
                     i64::try_from(started_at_ms.saturating_add(LEASE_MS))
                         .map_err(|_| DeclaredCheckError::InvalidStore)?,
                     i64::try_from(started_at_ms).map_err(|_| DeclaredCheckError::InvalidStore)?,
