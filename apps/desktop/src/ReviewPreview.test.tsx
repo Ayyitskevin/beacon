@@ -35,11 +35,13 @@ it("renders the selected Rust store-backed preview and only issues reads", async
     ),
   ).toBeVisible();
   expect(
-    screen.getByText("No review requests are recorded for this candidate in this Workspace."),
+    screen.getByText(
+      "At the time of this verified candidate read, no review requests are recorded for this candidate in this Workspace.",
+    ),
   ).toBeVisible();
   expect(
     screen.getByText(
-      "This reflects this Workspace’s local store only; Beacon cannot prove whether this candidate was shared, sent, or reviewed outside Beacon.",
+      "This reflects this Workspace’s local store at that read only, not continuous monitoring or another store; Beacon cannot prove whether this candidate was shared, sent, or reviewed outside Beacon.",
     ),
   ).toBeVisible();
   expect(screen.queryByRole("button", { name: /send|request review|submit/i })).not.toBeInTheDocument();
@@ -171,7 +173,7 @@ it("explains a failed discovery read and retries the same candidate without losi
   expect(screen.getByText(held.manifestDigest.value)).toBeVisible();
   expect(
     screen.getByText(
-      "The local preview read did not complete, so the verification outcome is unknown. No review was requested. Retry checks this same candidate locally.",
+      "The local preview read did not complete, so the verification outcome is unknown. This preview did not request a review. Retry checks this same candidate locally.",
     ),
   ).toBeVisible();
   expect(
@@ -179,8 +181,9 @@ it("explains a failed discovery read and retries the same candidate without losi
       "Prior review request history could not be checked because the local preview did not complete.",
     ),
   ).toBeVisible();
+  expect(screen.queryByText(/No review was requested/i)).not.toBeInTheDocument();
   expect(
-    screen.queryByText(/No review requests are recorded/i),
+    screen.queryByText(/no review requests are recorded/i),
   ).not.toBeInTheDocument();
   expect(
     screen.queryByText("Beacon could not verify the local evidence for this preview."),
@@ -223,8 +226,11 @@ it("keeps the selected reviewer checked on failure and retries that exact candid
     fixture.discovery.response.reviewers[0].name,
   );
   expect(
-    screen.getByText("No review was requested. Retry checks this same candidate and reviewer locally."),
+    screen.getByText(
+      "This preview did not request a review. Retry checks this same candidate and reviewer locally.",
+    ),
   ).toBeVisible();
+  expect(screen.queryByText(/No review was requested/i)).not.toBeInTheDocument();
   expect(screen.queryByText(/local preview read did not complete/i)).not.toBeInTheDocument();
   expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
   await expectNoWcag22Violations(container);
@@ -266,9 +272,10 @@ it("distinguishes an incomplete local selected-reviewer read from evidence failu
   );
   expect(
     screen.getByText(
-      "The local preview read did not complete, so the verification outcome is unknown. No review was requested. Retry checks this same candidate and reviewer locally.",
+      "The local preview read did not complete, so the verification outcome is unknown. This preview did not request a review. Retry checks this same candidate and reviewer locally.",
     ),
   ).toBeVisible();
+  expect(screen.queryByText(/No review was requested/i)).not.toBeInTheDocument();
   expect(
     screen.queryByText("Beacon could not verify the local evidence for this preview."),
   ).not.toBeInTheDocument();
@@ -401,7 +408,47 @@ it("describes a non-active Resident gap without conflating suspended or retired 
   expect(await screen.findByText("The Resident is not active.")).toBeVisible();
 });
 
-it("renders unavailable prior review history truthfully without claiming no earlier sends", async () => {
+it("renders ordinary sending unavailability alongside unavailable history when ordinary store records exist", async () => {
+  const ordinaryUnknownDiscovery = {
+    ...fixture.discovery.response,
+    requestHistory: "history_unavailable_sending_unavailable" as const,
+  };
+  const ordinaryUnknownSelected = {
+    ...fixture.selected.response,
+    requestHistory: "history_unavailable_sending_unavailable" as const,
+  };
+  native
+    .mockResolvedValueOnce(ordinaryUnknownDiscovery)
+    .mockResolvedValueOnce(ordinaryUnknownSelected);
+  const user = userEvent.setup();
+  const { container } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+
+  expect(
+    await screen.findByText(
+      "This ordinary Beacon installation cannot send review requests and has no request or disclosure authority for this Workspace.",
+    ),
+  ).toBeVisible();
+  expect(
+    screen.getByText(
+      "Prior review request history for this candidate is unavailable in this preview because this Workspace store contains unverified request or model-invocation records for this Mission.",
+    ),
+  ).toBeVisible();
+  expect(
+    screen.getByText(
+      "Beacon cannot confirm from this preview whether a review request was previously recorded or sent, and cannot rule out external delivery.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText(/no review requests are recorded/i)).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole("radio", { name: reviewerName }));
+  expect(await screen.findByText("Current eligibility has not been measured.")).toBeVisible();
+  expect(screen.queryByText(/no review requests are recorded/i)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /send|request review|submit/i })).not.toBeInTheDocument();
+  await expectNoWcag22Violations(container);
+});
+
+it("renders unavailable prior review history truthfully without claiming ordinary sending unavailability or no earlier sends", async () => {
   const unavailableDiscovery = {
     ...fixture.discovery.response,
     requestHistory: "history_unavailable" as const,
@@ -428,14 +475,38 @@ it("renders unavailable prior review history truthfully without claiming no earl
     ),
   ).toBeVisible();
   expect(
-    screen.queryByText(/No review requests are recorded/i),
+    screen.queryByText(/This ordinary Beacon installation cannot send review requests/i),
   ).not.toBeInTheDocument();
+  expect(screen.queryByText(/no review requests are recorded/i)).not.toBeInTheDocument();
 
   await user.click(screen.getByRole("radio", { name: reviewerName }));
   expect(await screen.findByText("Current eligibility has not been measured.")).toBeVisible();
-  expect(
-    screen.queryByText(/No review requests are recorded/i),
-  ).not.toBeInTheDocument();
+  expect(screen.queryByText(/no review requests are recorded/i)).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /send|request review|submit/i })).not.toBeInTheDocument();
+  await expectNoWcag22Violations(container);
+});
+
+it("scopes discovery evidence-refusal reassurance to this preview with no historical absence claim", async () => {
+  native.mockRejectedValueOnce({
+    code: "review_evidence_unavailable",
+    message: "Beacon could not verify the local evidence for this preview.",
+  });
+  const user = userEvent.setup();
+  const { container } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Beacon could not verify the local evidence for this preview.",
+  );
+  expect(
+    screen.getByText("This preview did not request a review. Retry checks this same candidate locally."),
+  ).toBeVisible();
+  expect(
+    screen.getByText(
+      "Prior review request history could not be checked because this preview could not be verified.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText(/No review was requested/i)).not.toBeInTheDocument();
+  expect(screen.queryByText(/no review requests are recorded/i)).not.toBeInTheDocument();
   await expectNoWcag22Violations(container);
 });

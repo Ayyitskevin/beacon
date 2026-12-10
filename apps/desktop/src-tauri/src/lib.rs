@@ -3857,6 +3857,17 @@ mod tests {
             *selected
         );
 
+        let mut ordinary_unknown = selected.clone();
+        ordinary_unknown["requestHistory"] =
+            serde_json::json!("history_unavailable_sending_unavailable");
+        let parsed_ordinary_unknown: beacond::ReviewPreviewDto =
+            serde_json::from_value(ordinary_unknown)
+                .expect("history_unavailable_sending_unavailable parses");
+        assert_eq!(
+            parsed_ordinary_unknown.request_history,
+            beacond::ReviewRequestHistoryDto::HistoryUnavailableSendingUnavailable
+        );
+
         let mut unavailable = selected.clone();
         unavailable["requestHistory"] = serde_json::json!("history_unavailable");
         let parsed_unavailable: beacond::ReviewPreviewDto =

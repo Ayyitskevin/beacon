@@ -121,8 +121,8 @@ function ReadStatus({
   if (read.status === "loading") return <p role="status">Checking local review evidence…</p>;
   if (read.status === "verified") return null;
   const guidance = read.incompleteLocalRead
-    ? `The local preview read did not complete, so the verification outcome is unknown. No review was requested. Retry checks ${targetScope} locally.`
-    : `No review was requested. Retry checks ${targetScope} locally.`;
+    ? `The local preview read did not complete, so the verification outcome is unknown. This preview did not request a review. Retry checks ${targetScope} locally.`
+    : `This preview did not request a review. Retry checks ${targetScope} locally.`;
   const historyNote = read.incompleteLocalRead
     ? "Prior review request history could not be checked because the local preview did not complete."
     : "Prior review request history could not be checked because this preview could not be verified.";
@@ -250,10 +250,30 @@ function ReviewPreviewPicker({
                 This ordinary Beacon installation cannot send review requests and has no request or
                 disclosure authority for this Workspace.
               </p>
-              <p>No review requests are recorded for this candidate in this Workspace.</p>
               <p>
-                This reflects this Workspace’s local store only; Beacon cannot prove whether this
-                candidate was shared, sent, or reviewed outside Beacon.
+                At the time of this verified candidate read, no review requests are recorded for
+                this candidate in this Workspace.
+              </p>
+              <p>
+                This reflects this Workspace’s local store at that read only, not continuous
+                monitoring or another store; Beacon cannot prove whether this candidate was shared,
+                sent, or reviewed outside Beacon.
+              </p>
+            </>
+          ) : preview.requestHistory === "history_unavailable_sending_unavailable" ? (
+            <>
+              <p>
+                This ordinary Beacon installation cannot send review requests and has no request or
+                disclosure authority for this Workspace.
+              </p>
+              <p>
+                Prior review request history for this candidate is unavailable in this preview
+                because this Workspace store contains unverified request or model-invocation
+                records for this Mission.
+              </p>
+              <p>
+                Beacon cannot confirm from this preview whether a review request was previously
+                recorded or sent, and cannot rule out external delivery.
               </p>
             </>
           ) : (

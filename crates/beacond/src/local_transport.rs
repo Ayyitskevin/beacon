@@ -1503,6 +1503,7 @@ pub enum RemotePacketDto {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewRequestHistoryDto {
     NoneRecordedSendingUnavailable,
+    HistoryUnavailableSendingUnavailable,
     HistoryUnavailable,
 }
 
@@ -1511,6 +1512,9 @@ impl From<crate::ReviewRequestHistory> for ReviewRequestHistoryDto {
         match history {
             crate::ReviewRequestHistory::NoneRecordedSendingUnavailable => {
                 Self::NoneRecordedSendingUnavailable
+            }
+            crate::ReviewRequestHistory::HistoryUnavailableSendingUnavailable => {
+                Self::HistoryUnavailableSendingUnavailable
             }
             crate::ReviewRequestHistory::HistoryUnavailable => Self::HistoryUnavailable,
         }

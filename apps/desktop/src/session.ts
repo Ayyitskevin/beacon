@@ -1966,6 +1966,7 @@ type ReviewEvidence = {
 
 const REVIEW_REQUEST_HISTORIES = [
   "none_recorded_sending_unavailable",
+  "history_unavailable_sending_unavailable",
   "history_unavailable",
 ] as const;
 

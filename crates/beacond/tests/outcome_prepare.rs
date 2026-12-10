@@ -9855,10 +9855,12 @@ mod candidate_evaluation {
             .preview(second.mission_id, &sibling.manifest_digest, None)
             .unwrap()
             .unwrap();
-        assert_eq!(
-            with_invocation.request_history,
+        let expected_with_invocation = if cfg!(feature = "synthetic-evaluation-trial") {
             ReviewRequestHistory::HistoryUnavailable
-        );
+        } else {
+            ReviewRequestHistory::HistoryUnavailableSendingUnavailable
+        };
+        assert_eq!(with_invocation.request_history, expected_with_invocation);
         // Preserves the beacon.review_preview.v1 evidence_digest contract unchanged.
         assert_eq!(with_invocation.evidence_digest, clean.evidence_digest);
         assert_eq!(sibling_after.request_history, expected_clean);

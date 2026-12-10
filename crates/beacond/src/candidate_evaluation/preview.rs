@@ -25,12 +25,16 @@ const PREVIEW_CANONICALIZER: &str = "beacon.review_preview.v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewRequestHistory {
     /// Verified on an ordinary installation (no request-sending feature compiled in) whose store
-    /// holds zero recorded model-invocation or review-request rows for this candidate's Mission.
-    /// External sharing or delivery outside Beacon remains unknown.
+    /// holds zero recorded model-invocation or review-request rows for this candidate's Mission
+    /// at the time of this verified read. External sharing or delivery outside Beacon remains
+    /// unknown.
     NoneRecordedSendingUnavailable,
-    /// Recorded model-invocation or review-request rows exist for this Mission/Project in this
-    /// store, or this build includes a sending feature whose per-candidate attempt history is not
-    /// verified by this read-only preview.
+    /// Verified on an ordinary installation (no request-sending feature compiled in), but the
+    /// local store holds unverified model-invocation or review-request rows for this Mission or
+    /// Project, so per-candidate prior request history is unavailable in this preview.
+    HistoryUnavailableSendingUnavailable,
+    /// This build includes a request-sending feature whose per-candidate attempt history is not
+    /// verified by this read-only preview (ordinary non-sending capability does not apply here).
     HistoryUnavailable,
 }
 
@@ -187,7 +191,7 @@ impl CandidateEvaluationService {
             )
             .map_err(|_| CandidateReviewPreviewError::EvidenceUnavailable)?;
         if has_invocations != 0 {
-            return Ok(ReviewRequestHistory::HistoryUnavailable);
+            return Ok(ReviewRequestHistory::HistoryUnavailableSendingUnavailable);
         }
 
         let has_eval_runs: i64 = connection
@@ -201,7 +205,7 @@ impl CandidateEvaluationService {
             )
             .map_err(|_| CandidateReviewPreviewError::EvidenceUnavailable)?;
         if has_eval_runs != 0 {
-            return Ok(ReviewRequestHistory::HistoryUnavailable);
+            return Ok(ReviewRequestHistory::HistoryUnavailableSendingUnavailable);
         }
 
         let has_attempts_table: i64 = connection
@@ -226,7 +230,7 @@ impl CandidateEvaluationService {
                 )
                 .map_err(|_| CandidateReviewPreviewError::EvidenceUnavailable)?;
             if has_attempts != 0 {
-                return Ok(ReviewRequestHistory::HistoryUnavailable);
+                return Ok(ReviewRequestHistory::HistoryUnavailableSendingUnavailable);
             }
         }
 
