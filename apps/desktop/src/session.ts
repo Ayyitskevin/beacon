@@ -1964,6 +1964,14 @@ type ReviewEvidence = {
   byteCount: number;
 };
 
+const REVIEW_REQUEST_HISTORIES = [
+  "none_recorded_sending_unavailable",
+  "history_unavailable_sending_unavailable",
+  "history_unavailable",
+] as const;
+
+export type ReviewRequestHistory = (typeof REVIEW_REQUEST_HISTORIES)[number];
+
 export type CandidateReviewPreview = {
   missionId: string;
   manifestId: string;
@@ -1980,6 +1988,7 @@ export type CandidateReviewPreview = {
   authority: "missing";
   eligibility: "not_measured";
   remotePacket: "withheld";
+  requestHistory: ReviewRequestHistory;
 };
 
 function isReviewerGap(value: unknown): value is ReviewerGap {
@@ -2019,7 +2028,8 @@ function isCandidateReviewPreview(
   if (!hasExactKeys(value, [
     "authorResidentId", "authority", "candidateArtifactDigest", "candidateContentBytes",
     "candidateContentDigest", "eligibility", "evidence", "evidenceDigest", "manifestDigest",
-    "manifestId", "missionId", "prospectiveReviewerId", "remotePacket", "reviewers", "rubric",
+    "manifestId", "missionId", "prospectiveReviewerId", "remotePacket", "requestHistory",
+    "reviewers", "rubric",
   ])) return false;
 
   if (
@@ -2039,7 +2049,8 @@ function isCandidateReviewPreview(
     value.prospectiveReviewerId !== reviewerId ||
     value.authority !== "missing" ||
     value.eligibility !== "not_measured" ||
-    value.remotePacket !== "withheld"
+    value.remotePacket !== "withheld" ||
+    !REVIEW_REQUEST_HISTORIES.some((status) => status === value.requestHistory)
   ) return false;
 
   if (!Array.isArray(value.reviewers) || !value.reviewers.every(isPreviewReviewer)) return false;

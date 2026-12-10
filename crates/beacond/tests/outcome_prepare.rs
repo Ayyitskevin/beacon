@@ -9771,6 +9771,103 @@ mod candidate_evaluation {
     }
 
     #[test]
+    fn preview_reports_store_backed_request_history_and_refuses_false_none_when_invocations_exist()
+    {
+        use beacond::ReviewRequestHistory;
+
+        let fixture = admitted_mission("review-preview-history");
+        let second = fixture.admit_second_mission("Second sibling Mission without invocations");
+        let prepare = |fixture: &Fixture| {
+            fixture.classify(ImpactLevel::Ordinary);
+            fixture.complete((fixture.resident_id, fixture.configuration_id));
+            fixture
+                .outcomes
+                .prepare_for_mission(fixture.mission_id, AppendixRequest::PolicyDefault)
+                .unwrap()
+        };
+        let first = prepare(&fixture);
+        let sibling = prepare(&second);
+        let service =
+            CandidateEvaluationService::new(Arc::clone(&fixture.accounts), fixture.workspace_id);
+
+        let before = record_counts(&fixture);
+        let clean = service
+            .preview(fixture.mission_id, &first.manifest_digest, None)
+            .unwrap()
+            .unwrap();
+        let sibling_clean = service
+            .preview(second.mission_id, &sibling.manifest_digest, None)
+            .unwrap()
+            .unwrap();
+        let expected_clean = if cfg!(feature = "synthetic-evaluation-trial") {
+            ReviewRequestHistory::HistoryUnavailable
+        } else {
+            ReviewRequestHistory::NoneRecordedSendingUnavailable
+        };
+        assert_eq!(clean.request_history, expected_clean);
+        assert_eq!(sibling_clean.request_history, expected_clean);
+        assert_eq!(record_counts(&fixture), before);
+
+        // Record a real model_invocations row for the primary Mission only. Ordinary preview must
+        // never claim "none recorded" when invocation history exists in the store.
+        let connection = fixture.store.connect();
+        let next_seq: i64 = connection
+            .query_row("SELECT max(sequence) + 1 FROM events", [], |row| row.get(0))
+            .unwrap();
+        let invocation_id = Uuid::new_v4();
+        let activation_id = Uuid::new_v4();
+        let digest = "1".repeat(64);
+        let canonical = vec![b'x'; 320];
+        connection
+            .execute(
+                "INSERT INTO model_invocations (
+                    workspace_id, digest_algorithm, digest_canonicalizer, digest_value,
+                    canonical_bytes, invocation_id, project_id, mission_id, resident_id,
+                    admitted_configuration_id, activation_id, prompt_inline, request_inline,
+                    admitted_at_ms, creation_event_seq
+                ) VALUES (
+                    ?1, 'sha256', 'beacon.model_invocation.admission.v1', ?2,
+                    ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, X'7b7d', X'7b7d',
+                    1000, ?10
+                )",
+                rusqlite::params![
+                    fixture.workspace_id.to_string(),
+                    digest,
+                    canonical,
+                    invocation_id.to_string(),
+                    fixture.project_id.to_string(),
+                    fixture.mission_id.to_string(),
+                    fixture.other_resident_id.to_string(),
+                    fixture.other_configuration_id.to_string(),
+                    activation_id.to_string(),
+                    next_seq,
+                ],
+            )
+            .unwrap();
+
+        let after_insert = record_counts(&fixture);
+        let with_invocation = service
+            .preview(fixture.mission_id, &first.manifest_digest, None)
+            .unwrap()
+            .unwrap();
+        let sibling_after = service
+            .preview(second.mission_id, &sibling.manifest_digest, None)
+            .unwrap()
+            .unwrap();
+        let expected_with_invocation = if cfg!(feature = "synthetic-evaluation-trial") {
+            ReviewRequestHistory::HistoryUnavailable
+        } else {
+            ReviewRequestHistory::HistoryUnavailableSendingUnavailable
+        };
+        assert_eq!(with_invocation.request_history, expected_with_invocation);
+        // Preserves the beacon.review_preview.v1 evidence_digest contract unchanged.
+        assert_eq!(with_invocation.evidence_digest, clean.evidence_digest);
+        assert_eq!(sibling_after.request_history, expected_clean);
+        assert_eq!(record_counts(&fixture), after_insert);
+    }
+
+    #[test]
     fn later_author_reconfiguration_preserves_historical_non_author_context() {
         let fixture = admitted_mission("evaluation-context-author");
         fixture.classify(ImpactLevel::Ordinary);

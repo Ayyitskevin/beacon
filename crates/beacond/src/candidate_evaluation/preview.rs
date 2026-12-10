@@ -18,6 +18,26 @@ use crate::outcome::{OutcomeManifestV1, ReferenceIdentity, SourceDigest};
 
 const PREVIEW_CANONICALIZER: &str = "beacon.review_preview.v1";
 
+/// Store-verified status of recorded review requests for this candidate's Mission in this
+/// authenticated Workspace snapshot. Never proves whether the candidate was shared, sent, or
+/// reviewed outside Beacon. Returned alongside the preview and intentionally excluded from the
+/// `beacon.review_preview.v1` `evidence_digest` canonical bytes so v1 digest semantics stay exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewRequestHistory {
+    /// Verified on an ordinary installation (no request-sending feature compiled in) whose store
+    /// holds zero recorded model-invocation or review-request rows for this candidate's Mission
+    /// at the time of this verified read. External sharing or delivery outside Beacon remains
+    /// unknown.
+    NoneRecordedSendingUnavailable,
+    /// Verified on an ordinary installation (no request-sending feature compiled in), but the
+    /// local store holds unverified model-invocation or review-request rows for this Mission or
+    /// Project, so per-candidate prior request history is unavailable in this preview.
+    HistoryUnavailableSendingUnavailable,
+    /// This build includes a request-sending feature whose per-candidate attempt history is not
+    /// verified by this read-only preview (ordinary non-sending capability does not apply here).
+    HistoryUnavailable,
+}
+
 /// Selected local evidence and prospective reviewers for the identified historical candidate.
 /// Authority is missing, eligibility is unmeasured, and the full remote packet is withheld.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +54,7 @@ pub struct CandidateReviewPreview {
     pub evidence: Vec<ReviewPreviewSource>,
     pub evidence_digest: SourceDigest,
     pub rubric: ProposedOutcomeFidelityRubric,
+    pub request_history: ReviewRequestHistory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,14 +151,90 @@ impl CandidateEvaluationService {
                 }
             }
             let evidence = self.preview_sources(&transaction, &proven)?;
+            let request_history = self.preview_request_history(&transaction, &proven)?;
             let context = self.context_for_candidate(&transaction, proven)?;
-            let preview =
-                CandidateReviewPreview::from_context(context, prospective_reviewer_id, evidence)?;
+            let preview = CandidateReviewPreview::from_context(
+                context,
+                prospective_reviewer_id,
+                evidence,
+                request_history,
+            )?;
             transaction
                 .commit()
                 .map_err(CandidateEvaluationError::from)?;
             Ok(Some(preview))
         })
+    }
+
+    fn preview_request_history(
+        &self,
+        connection: &Connection,
+        proven: &ProvenCandidate,
+    ) -> Result<ReviewRequestHistory, CandidateReviewPreviewError> {
+        // Trial-enabled builds carry a request-sending path whose per-candidate attempt history
+        // requires verified SyntheticReviewStore attestation outside this read-only preview.
+        if cfg!(feature = "synthetic-evaluation-trial") {
+            return Ok(ReviewRequestHistory::HistoryUnavailable);
+        }
+        let workspace = self.workspace_id.to_string();
+        let mission = proven.mission.id.to_string();
+        let project = proven.mission.project_id.to_string();
+
+        let has_invocations: i64 = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM model_invocations
+                    WHERE workspace_id = ?1 AND mission_id = ?2
+                )",
+                rusqlite::params![&workspace, &mission],
+                |row| row.get(0),
+            )
+            .map_err(|_| CandidateReviewPreviewError::EvidenceUnavailable)?;
+        if has_invocations != 0 {
+            return Ok(ReviewRequestHistory::HistoryUnavailableSendingUnavailable);
+        }
+
+        let has_eval_runs: i64 = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM runs
+                    WHERE workspace_id = ?1 AND project_id = ?2 AND kind = 'model_evaluation'
+                )",
+                rusqlite::params![&workspace, &project],
+                |row| row.get(0),
+            )
+            .map_err(|_| CandidateReviewPreviewError::EvidenceUnavailable)?;
+        if has_eval_runs != 0 {
+            return Ok(ReviewRequestHistory::HistoryUnavailableSendingUnavailable);
+        }
+
+        let has_attempts_table: i64 = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'table' AND name = 'evaluation_attempts'
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| CandidateReviewPreviewError::EvidenceUnavailable)?;
+        if has_attempts_table != 0 {
+            let has_attempts: i64 = connection
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM evaluation_attempts
+                        WHERE workspace_id = ?1 AND mission_id = ?2
+                    )",
+                    rusqlite::params![&workspace, &mission],
+                    |row| row.get(0),
+                )
+                .map_err(|_| CandidateReviewPreviewError::EvidenceUnavailable)?;
+            if has_attempts != 0 {
+                return Ok(ReviewRequestHistory::HistoryUnavailableSendingUnavailable);
+            }
+        }
+
+        Ok(ReviewRequestHistory::NoneRecordedSendingUnavailable)
     }
 
     fn preview_sources(
@@ -275,6 +372,7 @@ impl CandidateReviewPreview {
         mut context: CandidateEvaluationContext,
         prospective_reviewer_id: Option<Uuid>,
         evidence: Vec<ReviewPreviewSource>,
+        request_history: ReviewRequestHistory,
     ) -> Result<Self, CandidateReviewPreviewError> {
         context
             .current_evaluator_evidence
@@ -385,6 +483,7 @@ impl CandidateReviewPreview {
             evidence,
             evidence_digest,
             rubric,
+            request_history,
         })
     }
 }
