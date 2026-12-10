@@ -3409,9 +3409,14 @@ fn review_preview_binds_signed_in_evidence_and_is_read_only_after_restart() {
     assert_eq!(selected_reply["response"]["eligibility"], "not_measured");
     assert_eq!(selected_reply["response"]["authority"], "missing");
     assert_eq!(selected_reply["response"]["remotePacket"], "withheld");
+    let expected_request_history = if cfg!(feature = "synthetic-evaluation-trial") {
+        "history_unavailable"
+    } else {
+        "none_recorded_sending_unavailable"
+    };
     assert_eq!(
         selected_reply["response"]["requestHistory"],
-        "none_recorded_sending_unavailable"
+        expected_request_history
     );
     assert!(discovery["response"]["prospectiveReviewerId"].is_null());
     assert_ne!(

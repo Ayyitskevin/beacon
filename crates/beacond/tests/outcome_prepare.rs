@@ -9799,14 +9799,13 @@ mod candidate_evaluation {
             .preview(second.mission_id, &sibling.manifest_digest, None)
             .unwrap()
             .unwrap();
-        assert_eq!(
-            clean.request_history,
+        let expected_clean = if cfg!(feature = "synthetic-evaluation-trial") {
+            ReviewRequestHistory::HistoryUnavailable
+        } else {
             ReviewRequestHistory::NoneRecordedSendingUnavailable
-        );
-        assert_eq!(
-            sibling_clean.request_history,
-            ReviewRequestHistory::NoneRecordedSendingUnavailable
-        );
+        };
+        assert_eq!(clean.request_history, expected_clean);
+        assert_eq!(sibling_clean.request_history, expected_clean);
         assert_eq!(record_counts(&fixture), before);
 
         // Record a real model_invocations row for the primary Mission only. Ordinary preview must
@@ -9862,10 +9861,7 @@ mod candidate_evaluation {
         );
         // Preserves the beacon.review_preview.v1 evidence_digest contract unchanged.
         assert_eq!(with_invocation.evidence_digest, clean.evidence_digest);
-        assert_eq!(
-            sibling_after.request_history,
-            ReviewRequestHistory::NoneRecordedSendingUnavailable
-        );
+        assert_eq!(sibling_after.request_history, expected_clean);
         assert_eq!(record_counts(&fixture), after_insert);
     }
 
