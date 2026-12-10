@@ -41,7 +41,8 @@ use crate::{
 mod preview;
 
 pub use preview::{
-    CandidateReviewPreview, CandidateReviewPreviewError, ReviewPreviewReviewer, ReviewPreviewSource,
+    CandidateReviewPreview, CandidateReviewPreviewError, ReviewPreviewReviewer,
+    ReviewPreviewSource, ReviewRequestHistory,
 };
 
 const RUBRIC_BYTES: &[u8] = include_bytes!("../resources/evaluation/outcome-fidelity-v1.txt");

@@ -142,7 +142,8 @@ fn make_preview(
         },
         "authority": "missing",
         "eligibility": "not_measured",
-        "remotePacket": "withheld"
+        "remotePacket": "withheld",
+        "requestHistory": "history_unavailable"
     }))
     .expect("valid preview")
 }

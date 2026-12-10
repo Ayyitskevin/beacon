@@ -78,7 +78,7 @@ pub use candidate_evaluation::{
     CandidateReviewPreview, CandidateReviewPreviewError, CurrentActivationEvidence,
     CurrentEvaluationEligibility, CurrentEvaluatorEvidence, CurrentEvaluatorGap,
     EvaluationSourcePacket, ProposedOutcomeFidelityRubric, ReviewPreviewReviewer,
-    ReviewPreviewSource,
+    ReviewPreviewSource, ReviewRequestHistory,
 };
 pub use check_preflight::{
     CheckPreflightError, CheckPreflightService, PreflightOutcome, PreflightReceipt, Recorded,
@@ -102,7 +102,7 @@ pub use local_transport::{
     EvaluationAttemptStateDto, EvaluationAttemptSummaryDto, LocalErrorCode, LocalServerConfig,
     LocalSupervisorClient, LocalSupervisorServer, LocalTransportError, OutcomeCandidateDocumentDto,
     OutcomeCandidatePageDto, PostPreparationFault, PreparedOutcomeCandidateDto, ReviewPreviewDto,
-    initialize_local_auth_token,
+    ReviewRequestHistoryDto, initialize_local_auth_token,
 };
 #[cfg(unix)]
 pub use recent_receipts::{

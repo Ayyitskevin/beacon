@@ -3837,4 +3837,42 @@ mod tests {
             "R42S2.DESKTOP.RETRY.Local.DTO"
         );
     }
+
+    #[test]
+    fn review_preview_tauri_dto_preserves_request_history_and_refuses_misleading_values() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/beacond/tests/fixtures/review-preview.json");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture_path).expect("read fixture"))
+                .expect("parse fixture");
+        let selected = &fixture["selected"]["response"];
+        let dto: beacond::ReviewPreviewDto =
+            serde_json::from_value(selected.clone()).expect("desktop DTO parses fixture");
+        assert_eq!(
+            dto.request_history,
+            beacond::ReviewRequestHistoryDto::NoneRecordedSendingUnavailable
+        );
+        assert_eq!(
+            serde_json::to_value(&dto).expect("desktop DTO serializes"),
+            *selected
+        );
+
+        let mut unavailable = selected.clone();
+        unavailable["requestHistory"] = serde_json::json!("history_unavailable");
+        let parsed_unavailable: beacond::ReviewPreviewDto =
+            serde_json::from_value(unavailable).expect("history_unavailable parses");
+        assert_eq!(
+            parsed_unavailable.request_history,
+            beacond::ReviewRequestHistoryDto::HistoryUnavailable
+        );
+
+        for misleading in ["delivered", "sent", "none_sent", ""] {
+            let mut bad = selected.clone();
+            bad["requestHistory"] = serde_json::json!(misleading);
+            assert!(
+                serde_json::from_value::<beacond::ReviewPreviewDto>(bad).is_err(),
+                "must refuse misleading requestHistory: {misleading}"
+            );
+        }
+    }
 }

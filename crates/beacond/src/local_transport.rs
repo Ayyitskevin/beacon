@@ -1443,6 +1443,7 @@ pub struct ReviewPreviewDto {
     pub authority: ReviewAuthorityDto,
     pub eligibility: ReviewEligibilityDto,
     pub remote_packet: RemotePacketDto,
+    pub request_history: ReviewRequestHistoryDto,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1496,6 +1497,24 @@ pub enum ReviewEligibilityDto {
 #[serde(rename_all = "snake_case")]
 pub enum RemotePacketDto {
     Withheld,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewRequestHistoryDto {
+    NoneRecordedSendingUnavailable,
+    HistoryUnavailable,
+}
+
+impl From<crate::ReviewRequestHistory> for ReviewRequestHistoryDto {
+    fn from(history: crate::ReviewRequestHistory) -> Self {
+        match history {
+            crate::ReviewRequestHistory::NoneRecordedSendingUnavailable => {
+                Self::NoneRecordedSendingUnavailable
+            }
+            crate::ReviewRequestHistory::HistoryUnavailable => Self::HistoryUnavailable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1592,6 +1611,7 @@ impl TryFrom<crate::CandidateReviewPreview> for ReviewPreviewDto {
             authority: ReviewAuthorityDto::Missing,
             eligibility: ReviewEligibilityDto::NotMeasured,
             remote_packet: RemotePacketDto::Withheld,
+            request_history: value.request_history.into(),
         })
     }
 }
@@ -5040,6 +5060,15 @@ mod tests {
         let mut unknown = raw.clone();
         unknown["eligibility"] = serde_json::json!("eligible");
         assert!(serde_json::from_value::<super::ReviewPreviewDto>(unknown).is_err());
+        let mut misleading_history = raw.clone();
+        misleading_history["requestHistory"] = serde_json::json!("delivered");
+        assert!(serde_json::from_value::<super::ReviewPreviewDto>(misleading_history).is_err());
+        let mut missing_history = raw.clone();
+        missing_history
+            .as_object_mut()
+            .unwrap()
+            .remove("requestHistory");
+        assert!(serde_json::from_value::<super::ReviewPreviewDto>(missing_history).is_err());
 
         let mut too_large = preview;
         too_large.evidence[0].record_identity = "x".repeat(MAX_MESSAGE_BYTES as usize);

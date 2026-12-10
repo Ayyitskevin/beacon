@@ -3409,6 +3409,10 @@ fn review_preview_binds_signed_in_evidence_and_is_read_only_after_restart() {
     assert_eq!(selected_reply["response"]["eligibility"], "not_measured");
     assert_eq!(selected_reply["response"]["authority"], "missing");
     assert_eq!(selected_reply["response"]["remotePacket"], "withheld");
+    assert_eq!(
+        selected_reply["response"]["requestHistory"],
+        "none_recorded_sending_unavailable"
+    );
     assert!(discovery["response"]["prospectiveReviewerId"].is_null());
     assert_ne!(
         discovery["response"]["evidenceDigest"],
