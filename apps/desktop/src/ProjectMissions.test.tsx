@@ -267,3 +267,59 @@ it("does not infer unstarted work from a published Mission's admission lifecycle
   expect(screen.getByText(/Lifecycle: Admitted/)).toBeVisible();
   expect(screen.queryByText(/started no work/i), "B9.MISSION.ADMISSION_IS_NOT_WORK_STATE").not.toBeInTheDocument();
 });
+
+it("jumps by desired outcome without replacing cards or losing their open details", async () => {
+  const user = userEvent.setup();
+  const sibling = { ...bareMission, desiredOutcome: "Ship another feature" };
+  renderMissions([fullMission, sibling]);
+  const first = cardFor(fullMission.desiredOutcome);
+  const second = cardFor(sibling.desiredOutcome);
+  await user.click(within(first).getByText("Recorded identities"));
+  const find = screen.getByRole("searchbox", { name: "Find Mission by desired outcome" });
+  await user.type(find, "condition");
+  expect(screen.getByText("No matching Missions.")).toBeVisible();
+  expect(screen.queryByText(/No Missions have been admitted/)).toBeNull();
+  await user.clear(find);
+  await user.type(find, "SHIP");
+  expect(screen.getByText("2 matching Missions")).toBeVisible();
+  await user.tab();
+  expect(screen.getByRole("button", { name: /Jump to Ship one/ })).toHaveFocus();
+  await user.tab();
+  await user.keyboard("{Enter}");
+  expect(second).toHaveFocus();
+  await user.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(find).toHaveValue("");
+  expect(find).toHaveFocus();
+  expect(screen.queryByText("2 matching Missions")).toBeNull();
+  expect(within(first).getByText(/Alpha Team/)).toBeVisible();
+  await user.type(find, "reviewed{Enter}");
+  expect(first).toHaveFocus();
+});
+
+it("resets the search on Project change and distinguishes an empty Project", async () => {
+  const user = userEvent.setup();
+  const panel = (id: string, missions: MissionView[]) => (
+    <ProjectMissions
+      project={{ ...project, id }}
+      missions={missions}
+      teams={[team]}
+      linkedMissionId={fullMission.id}
+      readFailure=""
+      onRetryRead={vi.fn()}
+      busy={false}
+      composerOpen={false}
+      onOpenComposer={vi.fn()}
+      onCancel={vi.fn()}
+      onSubmit={vi.fn()}
+      onCopyObjectLink={vi.fn()}
+    />
+  );
+  const { rerender } = render(panel(projectId, [fullMission]));
+  await user.type(screen.getByRole("searchbox"), "absent");
+  expect(cardFor(fullMission.desiredOutcome)).toHaveAttribute("aria-current", "true");
+  rerender(panel("another", [{ ...bareMission, projectId: "another" }]));
+  expect(screen.getByRole("searchbox")).toHaveValue("");
+  rerender(panel("another", []));
+  expect(screen.getByText(/No Missions have been admitted/)).toBeVisible();
+  expect(screen.queryByRole("searchbox")).toBeNull();
+});
