@@ -89,6 +89,37 @@ it("recalls both candidates and reads the exact choice through the existing veri
   ]);
 });
 
+it("closes a failed review preview without leaving the selected candidate document", async () => {
+  native.mockImplementation(async (command) => {
+    if (command === "mission_publications") return [];
+    if (command === "list_mission_outcome_candidates") return page([first, second]);
+    if (command === "read_outcome_candidate_document") return documentFor(second, "Candidate B");
+    if (command === "review_preview") throw { code: "review_evidence_unavailable" };
+    throw new Error("Unexpected native command");
+  });
+  const user = userEvent.setup();
+  render(<MissionOutcomes missionId={missionA} />);
+  const selected = await recall().findByRole("button", {
+    name: `Select candidate: Include verification appendix, appendix included, manifest ${second.manifestDigest.value}`,
+  });
+  await user.click(selected);
+  await user.click(recall().getByRole("button", { name: "View candidate document" }));
+  expect(await recall().findByText("Candidate B")).toBeVisible();
+  await user.click(recall().getByRole("button", { name: "Preview independent review" }));
+  expect(await recall().findByRole("alert")).toHaveTextContent("could not verify the local evidence");
+  const readsBeforeClose = native.mock.calls.length;
+  await user.click(recall().getByRole("button", { name: "Close review preview" }));
+
+  expect(recall().getByRole("button", { name: "Preview independent review" })).toHaveFocus();
+  expect(selected).toHaveAttribute("aria-pressed", "true");
+  expect(recall().getByText("Candidate B")).toBeVisible();
+  expect(recall().queryByRole("alert")).not.toBeInTheDocument();
+  expect(native).toHaveBeenCalledTimes(readsBeforeClose);
+  expect(native.mock.calls.filter(([command]) => command === "review_preview")).toEqual([
+    ["review_preview", { missionId: missionA, manifestDigest: second.manifestDigest.value, reviewerId: null }],
+  ]);
+});
+
 it.each([
   { result: [], expected: "No candidates have been prepared for this Mission." },
   { result: [{ ...first, manifestId: second.manifestId }], expected: "Beacon could not verify the prepared candidates for this Mission." },
