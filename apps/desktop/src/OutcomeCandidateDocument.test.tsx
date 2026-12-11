@@ -695,3 +695,45 @@ it("C7.FIND.MIXED_UNICODE_EXPANSION_AND_FINAL_SIGMA: finds exact visible İ and 
   expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("note");
   expect(pre.textContent).toBe(doc);
 });
+
+it("C7.FIND.FINAL_SIGMA_LITERAL_PARTIAL: uppercase prefix ΚΟΣ and case variants match ΚΟΣΜΟΣ alongside İ", async () => {
+  const user = userEvent.setup();
+  const doc = "İstanbul ΚΟΣΜΟΣ and κοσμος note.\n";
+  invokeMock.mockResolvedValue(reply(doc));
+
+  render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+  await view(user);
+  await screen.findByText(doc, { collapseWhitespace: false, trim: false });
+
+  const input = screen.getByLabelText("Find in candidate document");
+  const pre = screen.getByLabelText("Stored candidate text");
+
+  // Literal uppercase prefix ΚΟΣ must match both ΚΟΣΜΟΣ and κοσμος despite final-sigma folding.
+  await user.type(input, "ΚΟΣ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΚΟΣ");
+  expect(pre.textContent).toBe(doc);
+
+  await user.click(screen.getByRole("button", { name: "Next match" }));
+  expect(screen.getByRole("status")).toHaveTextContent("2 of 2");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("κοσ");
+  expect(pre.textContent).toBe(doc);
+
+  // Lowercase final-sigma query κος and full-word ΚΟΣΜΟΣ both match cleanly with İ preserved.
+  await user.clear(input);
+  await user.type(input, "κος");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.textContent).toBe(doc);
+
+  await user.clear(input);
+  await user.type(input, "ΚΟΣΜΟΣ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΚΟΣΜΟΣ");
+  expect(pre.textContent).toBe(doc);
+
+  await user.clear(input);
+  await user.type(input, "İ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("İ");
+  expect(pre.textContent).toBe(doc);
+});

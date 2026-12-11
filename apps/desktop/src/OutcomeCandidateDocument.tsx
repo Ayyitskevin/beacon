@@ -88,16 +88,22 @@ interface MatchScan {
   readonly hasMore: boolean;
 }
 
+function normalizeForFind(value: string): string {
+  // Normalize Greek final sigma (U+03C2) to regular sigma (U+03C3) after lowercasing so partial
+  // literal prefixes like ΚΟΣ match ΚΟΣΜΟΣ while preserving exact UTF-16 offset lengths.
+  return value.toLowerCase().replace(/\u03c2/g, "\u03c3");
+}
+
 /** Literal case-insensitive scan bounded to MAX_TRACKED_MATCHES non-overlapping spans.
- *  Uses whole-string toLowerCase() on both sides so context-sensitive mappings (such as final
- *  Greek sigma in ΟΔΟΣ -> οδος) agree, and maps expanded codepoints back to exact original UTF-16
- *  offsets via per-codepoint lowered lengths. Never constructs a RegExp. */
+ *  Uses whole-string lowercase + final-sigma normalization on both sides and maps expanded
+ *  codepoints back to exact original UTF-16 offsets via per-codepoint lowered lengths.
+ *  Never constructs a RegExp. */
 function findLiteralMatches(text: string, query: string): MatchScan {
   if (query === "") return { spans: [], hasMore: false };
-  const needle = query.toLowerCase();
+  const needle = normalizeForFind(query);
   if (needle === "") return { spans: [], hasMore: false };
 
-  const lowered = text.toLowerCase();
+  const lowered = normalizeForFind(text);
   const spans: MatchSpan[] = [];
   let hasMore = false;
 
