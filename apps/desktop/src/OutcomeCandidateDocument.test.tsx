@@ -652,3 +652,46 @@ it("C7.FIND.BOUNDED_RENDERING_AND_WCAG: caps DOM marks on large repeated input a
 
   await expectNoWcag22Violations(document.body);
 });
+
+it("C7.FIND.MIXED_UNICODE_EXPANSION_AND_FINAL_SIGMA: finds exact visible İ and ΟΔΟΣ with text preserved", async () => {
+  const user = userEvent.setup();
+  const doc = "İstanbul route ΟΔΟΣ 🧭 ΟΔΟΣ note.\n";
+  invokeMock.mockResolvedValue(reply(doc));
+
+  render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+  await view(user);
+  await screen.findByText(doc, { collapseWhitespace: false, trim: false });
+
+  const input = screen.getByLabelText("Find in candidate document");
+  const pre = screen.getByLabelText("Stored candidate text");
+
+  // Context-sensitive final sigma (ΟΔΟΣ -> οδος) must match even when İ expands UTF-16 length.
+  await user.type(input, "ΟΔΟΣ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.textContent).toBe(doc);
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΟΔΟΣ");
+
+  await user.click(screen.getByRole("button", { name: "Next match" }));
+  expect(screen.getByRole("status")).toHaveTextContent("2 of 2");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΟΔΟΣ");
+
+  // Lowercase final-sigma query also matches uppercase ΟΔΟΣ.
+  await user.clear(input);
+  await user.type(input, "οδος");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.textContent).toBe(doc);
+
+  // Expanding character İ matches literally and preserves exact textContent.
+  await user.clear(input);
+  await user.type(input, "İ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("İ");
+  expect(pre.textContent).toBe(doc);
+
+  // Text after both İ and surrogate pair 🧭 maps to exact original offsets.
+  await user.clear(input);
+  await user.type(input, "NOTE");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("note");
+  expect(pre.textContent).toBe(doc);
+});

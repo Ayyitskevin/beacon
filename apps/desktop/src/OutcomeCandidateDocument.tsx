@@ -51,16 +51,27 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForeground2,
   },
   match: {
-    backgroundColor: "#fde68a",
-    color: "#111111",
-    borderRadius: "2px",
+    backgroundColor: tokens.colorPaletteYellowBackground2,
+    color: tokens.colorNeutralForeground1,
+    borderRadius: tokens.borderRadiusSmall,
+    "@media (forced-colors: active)": {
+      forcedColorAdjust: "none",
+      backgroundColor: "Mark",
+      color: "MarkText",
+    },
   },
   currentMatch: {
-    backgroundColor: "#f59e0b",
-    color: "#111111",
-    borderRadius: "2px",
-    outline: "2px solid #78350f",
+    backgroundColor: tokens.colorPaletteMarigoldBackground2,
+    color: tokens.colorNeutralForeground1,
+    borderRadius: tokens.borderRadiusSmall,
+    outline: `2px solid ${tokens.colorBrandStroke1}`,
     fontWeight: tokens.fontWeightSemibold,
+    "@media (forced-colors: active)": {
+      forcedColorAdjust: "none",
+      backgroundColor: "Highlight",
+      color: "HighlightText",
+      outline: "2px solid Highlight",
+    },
   },
 });
 
@@ -78,7 +89,9 @@ interface MatchScan {
 }
 
 /** Literal case-insensitive scan bounded to MAX_TRACKED_MATCHES non-overlapping spans.
- *  Never constructs a RegExp and falls back cleanly if Unicode lowercasing changes UTF-16 length. */
+ *  Uses whole-string toLowerCase() on both sides so context-sensitive mappings (such as final
+ *  Greek sigma in ΟΔΟΣ -> οδος) agree, and maps expanded codepoints back to exact original UTF-16
+ *  offsets via per-codepoint lowered lengths. Never constructs a RegExp. */
 function findLiteralMatches(text: string, query: string): MatchScan {
   if (query === "") return { spans: [], hasMore: false };
   const needle = query.toLowerCase();
@@ -104,29 +117,36 @@ function findLiteralMatches(text: string, query: string): MatchScan {
     return { spans, hasMore };
   }
 
-  let mappedLower = "";
   const origStart: number[] = [];
   const origEnd: number[] = [];
-  for (let i = 0; i < text.length; i += 1) {
-    const piece = text[i].toLowerCase();
-    mappedLower += piece;
-    for (let j = 0; j < piece.length; j += 1) {
+  for (let i = 0; i < text.length; ) {
+    const codePoint = text.codePointAt(i);
+    const unitLength = codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
+    const loweredLength = text.slice(i, i + unitLength).toLowerCase().length;
+    for (let j = 0; j < loweredLength; j += 1) {
       origStart.push(i);
-      origEnd.push(i + 1);
+      origEnd.push(i + unitLength);
     }
+    i += unitLength;
   }
 
+  if (origStart.length === 0) return { spans, hasMore };
+
   let cursor = 0;
-  while (cursor <= mappedLower.length - needle.length) {
-    const found = mappedLower.indexOf(needle, cursor);
+  while (cursor <= lowered.length - needle.length) {
+    const found = lowered.indexOf(needle, cursor);
     if (found === -1) break;
+    const end = found + needle.length;
+    const mappedStart = origStart[Math.min(found, origStart.length - 1)];
+    const mappedEnd = origEnd[Math.min(end - 1, origEnd.length - 1)];
+    cursor = end;
+    if (mappedEnd <= mappedStart) continue;
+    if (spans.length > 0 && mappedStart < spans[spans.length - 1].end) continue;
     if (spans.length >= MAX_TRACKED_MATCHES) {
       hasMore = true;
       break;
     }
-    const end = found + needle.length;
-    spans.push({ start: origStart[found], end: origEnd[end - 1] });
-    cursor = end;
+    spans.push({ start: mappedStart, end: mappedEnd });
   }
   return { spans, hasMore };
 }
