@@ -1,5 +1,5 @@
 import { Button, makeStyles, tokens } from "@fluentui/react-components";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import {
   type PreparedOutcomeCandidate,
@@ -24,7 +24,112 @@ const useStyles = makeStyles({
     overflowY: "auto",
     margin: 0,
   },
+  findBar: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: tokens.spacingHorizontalS,
+    marginTop: tokens.spacingVerticalS,
+    marginBottom: tokens.spacingVerticalS,
+  },
+  findLabel: {
+    fontSize: tokens.fontSizeBase200,
+    fontWeight: tokens.fontWeightSemibold,
+  },
+  findInput: {
+    fontFamily: tokens.fontFamilyBase,
+    fontSize: tokens.fontSizeBase200,
+    padding: `${tokens.spacingVerticalXS} ${tokens.spacingHorizontalS}`,
+    border: `1px solid ${tokens.colorNeutralStroke1}`,
+    borderRadius: tokens.borderRadiusMedium,
+    backgroundColor: tokens.colorNeutralBackground1,
+    color: tokens.colorNeutralForeground1,
+    minWidth: "12rem",
+  },
+  findStatus: {
+    fontSize: tokens.fontSizeBase200,
+    color: tokens.colorNeutralForeground2,
+  },
+  match: {
+    backgroundColor: "#fde68a",
+    color: "#111111",
+    borderRadius: "2px",
+  },
+  currentMatch: {
+    backgroundColor: "#f59e0b",
+    color: "#111111",
+    borderRadius: "2px",
+    outline: "2px solid #78350f",
+    fontWeight: tokens.fontWeightSemibold,
+  },
 });
+
+const MAX_TRACKED_MATCHES = 1_000;
+const MAX_HIGHLIGHTED_MARKS = 200;
+
+interface MatchSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
+interface MatchScan {
+  readonly spans: readonly MatchSpan[];
+  readonly hasMore: boolean;
+}
+
+/** Literal case-insensitive scan bounded to MAX_TRACKED_MATCHES non-overlapping spans.
+ *  Never constructs a RegExp and falls back cleanly if Unicode lowercasing changes UTF-16 length. */
+function findLiteralMatches(text: string, query: string): MatchScan {
+  if (query === "") return { spans: [], hasMore: false };
+  const needle = query.toLowerCase();
+  if (needle === "") return { spans: [], hasMore: false };
+
+  const lowered = text.toLowerCase();
+  const spans: MatchSpan[] = [];
+  let hasMore = false;
+
+  if (lowered.length === text.length) {
+    let cursor = 0;
+    while (cursor <= lowered.length - needle.length) {
+      const found = lowered.indexOf(needle, cursor);
+      if (found === -1) break;
+      if (spans.length >= MAX_TRACKED_MATCHES) {
+        hasMore = true;
+        break;
+      }
+      const end = found + needle.length;
+      spans.push({ start: found, end });
+      cursor = end;
+    }
+    return { spans, hasMore };
+  }
+
+  let mappedLower = "";
+  const origStart: number[] = [];
+  const origEnd: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const piece = text[i].toLowerCase();
+    mappedLower += piece;
+    for (let j = 0; j < piece.length; j += 1) {
+      origStart.push(i);
+      origEnd.push(i + 1);
+    }
+  }
+
+  let cursor = 0;
+  while (cursor <= mappedLower.length - needle.length) {
+    const found = mappedLower.indexOf(needle, cursor);
+    if (found === -1) break;
+    if (spans.length >= MAX_TRACKED_MATCHES) {
+      hasMore = true;
+      break;
+    }
+    const end = found + needle.length;
+    spans.push({ start: origStart[found], end: origEnd[end - 1] });
+    cursor = end;
+  }
+  return { spans, hasMore };
+}
 
 /** This surface's two closed codes. Everything else keeps the meaning it already had: an account or
  *  session refusal relabelled as a candidate problem would be a false explanation. */
@@ -79,9 +184,13 @@ export function OutcomeCandidateDocument({
   const styles = useStyles();
   const headingId = useId();
   const documentId = useId();
+  const findInputId = useId();
   const [pending, setPending] = useState(false);
   const [text, setText] = useState<string | null>(null);
   const [failure, setFailure] = useState("");
+  const [findQuery, setFindQuery] = useState("");
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const activeMarkRef = useRef<HTMLElement | null>(null);
 
   /** ONE lifetime counter, read at CALLBACK time through a ref. Bumped by a changed held identity,
    *  by a newer attempt and by unmount.
@@ -109,6 +218,8 @@ export function OutcomeCandidateDocument({
     setPending(false);
     setText(null);
     setFailure("");
+    setFindQuery("");
+    setActiveMatchIndex(0);
   }, [receipt.missionId, receipt.manifestDigest.value]);
 
   useEffect(() => {
@@ -126,6 +237,8 @@ export function OutcomeCandidateDocument({
     setPending(true);
     setText(null);
     setFailure("");
+    setFindQuery("");
+    setActiveMatchIndex(0);
     readOutcomeCandidateDocument(receipt).then(
       (loaded) => {
         if (stale(mine)) return;
@@ -139,6 +252,70 @@ export function OutcomeCandidateDocument({
       },
     );
   }
+
+  const scan = useMemo(
+    () => (text === null ? { spans: [], hasMore: false } : findLiteralMatches(text, findQuery)),
+    [text, findQuery],
+  );
+  const matchCount = scan.spans.length;
+  const currentMatchIndex = matchCount === 0 ? 0 : activeMatchIndex % matchCount;
+
+  useEffect(() => {
+    if (text === null || matchCount === 0) return;
+    activeMarkRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [text, findQuery, currentMatchIndex, matchCount]);
+
+  function stepMatch(delta: 1 | -1): void {
+    if (matchCount === 0) return;
+    setActiveMatchIndex((current) => (current + delta + matchCount) % matchCount);
+  }
+
+  function clearFind(): void {
+    setFindQuery("");
+    setActiveMatchIndex(0);
+  }
+
+  function renderDocumentContent(loadedText: string): React.ReactNode {
+    if (matchCount === 0) return loadedText;
+    const half = Math.floor(MAX_HIGHLIGHTED_MARKS / 2);
+    const maxStart = Math.max(0, matchCount - MAX_HIGHLIGHTED_MARKS);
+    const windowStart = Math.min(Math.max(0, currentMatchIndex - half), maxStart);
+    const windowEnd = Math.min(matchCount, windowStart + MAX_HIGHLIGHTED_MARKS);
+
+    const nodes: React.ReactNode[] = [];
+    let cursor = 0;
+    for (let i = windowStart; i < windowEnd; i += 1) {
+      const span = scan.spans[i];
+      if (span.start > cursor) {
+        nodes.push(loadedText.slice(cursor, span.start));
+      }
+      const isCurrent = i === currentMatchIndex;
+      nodes.push(
+        <mark
+          key={`${span.start}-${span.end}`}
+          ref={isCurrent ? activeMarkRef : undefined}
+          className={isCurrent ? styles.currentMatch : styles.match}
+          data-match-state={isCurrent ? "current" : "match"}
+        >
+          {loadedText.slice(span.start, span.end)}
+        </mark>,
+      );
+      cursor = span.end;
+    }
+    if (cursor < loadedText.length) {
+      nodes.push(loadedText.slice(cursor));
+    }
+    return nodes;
+  }
+
+  const findStatusText =
+    findQuery === ""
+      ? ""
+      : matchCount === 0
+        ? "No matches"
+        : scan.hasMore
+          ? `${currentMatchIndex + 1} of ${MAX_TRACKED_MATCHES}+ (showing first ${MAX_TRACKED_MATCHES})`
+          : `${currentMatchIndex + 1} of ${matchCount}`;
 
   return (
     <section className={styles.block} aria-labelledby={headingId}>
@@ -161,12 +338,56 @@ export function OutcomeCandidateDocument({
           <p className={styles.body} id={documentId}>
             Stored candidate text
           </p>
-          {/* TEXT, never markup: the content is set as a child string, so a document that contains
-              `<em>` shows those characters. No Markdown is evaluated and no HTML is injected --
-              letting a document decide how it appears is the opposite of showing what was stored. */}
+          {/* TEXT, never markup: slices are rendered as React text children, so a document that
+              contains `<em>` shows those characters. Highlight marks preserve exact textContent
+              and are bounded to MAX_HIGHLIGHTED_MARKS around the active match. */}
           <pre className={styles.document} aria-labelledby={documentId} tabIndex={0}>
-            {text}
+            {renderDocumentContent(text)}
           </pre>
+          <div className={styles.findBar} role="search" aria-label="Candidate document find controls">
+            <label className={styles.findLabel} htmlFor={findInputId}>
+              Find in candidate document
+            </label>
+            <input
+              id={findInputId}
+              className={styles.findInput}
+              type="text"
+              value={findQuery}
+              onChange={(event) => {
+                setFindQuery(event.target.value);
+                setActiveMatchIndex(0);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  stepMatch(event.shiftKey ? -1 : 1);
+                } else if (event.key === "Escape" && findQuery !== "") {
+                  event.preventDefault();
+                  clearFind();
+                }
+              }}
+            />
+            <Button
+              size="small"
+              disabled={matchCount === 0}
+              onClick={() => stepMatch(-1)}
+            >
+              Previous match
+            </Button>
+            <Button
+              size="small"
+              disabled={matchCount === 0}
+              onClick={() => stepMatch(1)}
+            >
+              Next match
+            </Button>
+            <Button size="small" disabled={findQuery === ""} onClick={clearFind}>
+              Clear find
+            </Button>
+            <span className={styles.findStatus} role="status" aria-live="polite">
+              {findStatusText}
+            </span>
+          </div>
           {children}
         </>
       )}
