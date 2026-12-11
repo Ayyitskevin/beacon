@@ -54,6 +54,7 @@ export function MissionCandidateRecall({ missionId }: { missionId: string }): Re
   const styles = useStyles();
   const headingId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
+  const selectedButton = useRef<HTMLButtonElement>(null);
   const [list, setList] = useState<CandidateList>({ status: "loading" });
   const [selected, setSelected] = useState<PreparedOutcomeCandidate | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -119,6 +120,7 @@ export function MissionCandidateRecall({ missionId }: { missionId: string }): Re
               return (
                 <li key={candidate.manifestId}>
                   <Button
+                    ref={isSelected ? selectedButton : null}
                     aria-label={`Select candidate: ${request}, ${mode}, manifest ${candidate.manifestDigest.value}`}
                     aria-pressed={isSelected}
                     appearance={isSelected ? "primary" : "secondary"}
@@ -154,6 +156,14 @@ export function MissionCandidateRecall({ missionId }: { missionId: string }): Re
           <OutcomeCandidateDocument key={selected.manifestId} receipt={selected}>
             <ReviewPreview candidate={selected} />
           </OutcomeCandidateDocument>
+          <Button
+            onClick={() => {
+              selectedButton.current?.focus();
+              setSelected(null);
+            }}
+          >
+            Return to candidate list
+          </Button>
         </>
       )}
     </section>
