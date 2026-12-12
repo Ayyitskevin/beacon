@@ -294,6 +294,12 @@ it("jumps by desired outcome without replacing cards or losing their open detail
   expect(within(first).getByText(/Alpha Team/)).toBeVisible();
   await user.type(find, "reviewed{Enter}");
   expect(first).toHaveFocus();
+  expect(getComputedStyle(first).outlineStyle).toBe("solid");
+  expect(getComputedStyle(first).outlineOffset).toBe("-3px");
+  expect(getComputedStyle(second).outlineStyle).not.toBe("solid");
+  await user.tab();
+  expect(within(first).getByRole("button", { name: "Copy Mission link" })).toHaveFocus();
+  expect(first).not.toHaveFocus();
 });
 
 it("resets the search on Project change and distinguishes an empty Project", async () => {

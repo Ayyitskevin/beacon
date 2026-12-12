@@ -38,6 +38,14 @@ const useStyles = makeStyles({
     // itself `display: grid` with an implicit `auto` track. Without this the card's min-content
     // re-establishes the width inside a section that has just been allowed to shrink.
     minWidth: 0,
+    // Keep the focus ring inside the card when a jump scrolls it flush with the viewport.
+    ":focus": {
+      outlineStyle: "solid",
+      outlineWidth: tokens.strokeWidthThick,
+      outlineColor: tokens.colorStrokeFocus2,
+      outlineOffset: "-3px",
+      "@media (forced-colors: active)": { outlineColor: "Highlight" },
+    },
     ...shorthands.border(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
     ...shorthands.borderRadius(tokens.borderRadiusMedium),
     ...shorthands.padding(tokens.spacingVerticalM, tokens.spacingHorizontalM),
