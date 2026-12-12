@@ -1,12 +1,13 @@
 import {
   Button,
   Field,
+  Input,
   Textarea,
   makeStyles,
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import { type FormEvent, useMemo, useState } from "react";
+import { type FormEvent, useMemo, useRef, useState } from "react";
 
 import { MissionClassification } from "./MissionClassification";
 import { MissionCompletion } from "./MissionCompletion";
@@ -37,6 +38,14 @@ const useStyles = makeStyles({
     // itself `display: grid` with an implicit `auto` track. Without this the card's min-content
     // re-establishes the width inside a section that has just been allowed to shrink.
     minWidth: 0,
+    // Keep the focus ring inside the card when a jump scrolls it flush with the viewport.
+    ":focus": {
+      outlineStyle: "solid",
+      outlineWidth: tokens.strokeWidthThick,
+      outlineColor: tokens.colorStrokeFocus2,
+      outlineOffset: "-3px",
+      "@media (forced-colors: active)": { outlineColor: "Highlight" },
+    },
     ...shorthands.border(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
     ...shorthands.borderRadius(tokens.borderRadiusMedium),
     ...shorthands.padding(tokens.spacingVerticalM, tokens.spacingHorizontalM),
@@ -77,6 +86,7 @@ const useStyles = makeStyles({
     ...shorthands.padding(0, tokens.spacingHorizontalM),
   },
   actions: { display: "flex", columnGap: tokens.spacingHorizontalS },
+  jump: { justifyContent: "start", textAlign: "left", overflowWrap: "anywhere" },
 });
 
 export function ProjectMissions({
@@ -164,8 +174,11 @@ export function ProjectMissions({
         <p className={classes.body}>No Missions have been admitted for this Project.</p>
       ) : (
         <div className={classes.list} aria-label="Project Missions">
+          <MissionFinder key={project.id} missions={missions} />
           {missions.map((mission) => (
             <article
+              id={`mission-${mission.id}`}
+              tabIndex={-1}
               className={classes.mission}
               key={mission.id}
               aria-label={`${mission.desiredOutcome}, Mission ${mission.id}`}
@@ -206,6 +219,69 @@ export function ProjectMissions({
         </div>
       )}
     </section>
+  );
+}
+
+function MissionFinder({ missions }: { missions: MissionView[] }) {
+  const classes = useStyles();
+  const input = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const term = query.trim().toLowerCase();
+  const matches = term
+    ? missions.filter((mission) => mission.desiredOutcome.toLowerCase().includes(term))
+    : [];
+
+  function jump(mission: MissionView) {
+    const card = document.getElementById(`mission-${mission.id}`);
+    card?.focus();
+    card?.scrollIntoView?.({ block: "start" });
+  }
+
+  function clear() {
+    setQuery("");
+    input.current?.focus();
+  }
+
+  return (
+    <form
+      className={classes.form}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (matches[0]) jump(matches[0]);
+      }}
+    >
+      <Field label="Find Mission by desired outcome" hint="Enter jumps to the first match. Tab to choose another.">
+        <Input
+          ref={input}
+          type="search"
+          value={query}
+          onChange={(_, data) => setQuery(data.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              event.stopPropagation();
+              clear();
+            }
+          }}
+        />
+      </Field>
+      <div role="status">
+        {term && (matches.length === 0
+          ? "No matching Missions."
+          : `${matches.length} matching ${matches.length === 1 ? "Mission" : "Missions"}`)}
+      </div>
+      {matches.map((mission) => (
+        <Button
+          className={classes.jump}
+          type="button"
+          key={mission.id}
+          onClick={() => jump(mission)}
+        >
+          Jump to {mission.desiredOutcome} · Mission {mission.id}
+        </Button>
+      ))}
+      {query && <Button type="button" onClick={clear}>Clear search</Button>}
+    </form>
   );
 }
 
