@@ -525,7 +525,12 @@ it("C7.FIND.LITERAL_CASE_INSENSITIVE_NAVIGATION_AND_COPYABILITY: finds repeated 
     expect(marks).toHaveLength(3);
     expect(marks[0]).toHaveAttribute("data-match-state", "current");
     expect(marks[0].textContent).toBe("Correction");
-    expect(scrollIntoView).toHaveBeenCalled();
+    // jsdom has no line layout. Check that the document reserves context around
+    // the active mark without asking the outer page to center it.
+    expect(input).toHaveFocus();
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(marks[0]);
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "nearest", inline: "nearest" });
+    expect(getComputedStyle(pre).scrollPaddingBlock).toBe("25%");
 
     // Next button + Enter wrap around; Previous button + Shift+Enter wrap backward.
     await user.click(nextBtn);
@@ -540,6 +545,7 @@ it("C7.FIND.LITERAL_CASE_INSENSITIVE_NAVIGATION_AND_COPYABILITY: finds repeated 
     expect(screen.getByRole("status")).toHaveTextContent("1 of 3");
     await user.keyboard("{Shift>}{Enter}{/Shift}");
     expect(screen.getByRole("status")).toHaveTextContent("3 of 3");
+    expect(input).toHaveFocus();
     await user.click(prevBtn);
     expect(screen.getByRole("status")).toHaveTextContent("2 of 3");
 
@@ -860,6 +866,85 @@ it("C7.FIND.REMOUNTS_HIGHLIGHT_SUBTREE_ON_ACTIVE_MATCH_STEP: replaces the inline
     await user.click(nextBtn);
     expect(pre.firstElementChild).toBe(spanSingle);
     expect(pre.textContent).toBe(doc);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
+
+it("C7.FIND.CLEAR_RESTORES_FOCUS_TO_INPUT: keyboard and pointer Clear find keep the empty input focused for immediate typing", async () => {
+  const user = userEvent.setup();
+  const doc =
+    "Workshop correction: the workshop starts at 10:30 a.m., not 10:00 a.m.\n" +
+    "ΚΟΣΜΟΣ is the workshop reference.\n";
+  const scrollIntoView = vi.fn();
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = scrollIntoView;
+
+  try {
+    invokeMock.mockResolvedValue(reply(doc));
+    render(
+      <OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })}>
+        <button type="button">Existing preview action</button>
+      </OutcomeCandidateDocument>,
+    );
+    await view(user);
+    const pre = await screen.findByLabelText("Stored candidate text");
+
+    const input = screen.getByLabelText("Find in candidate document");
+    const prevBtn = screen.getByRole("button", { name: "Previous match" });
+    const nextBtn = screen.getByRole("button", { name: "Next match" });
+    const clearBtn = screen.getByRole("button", { name: "Clear find" });
+    const previewBtn = screen.getByRole("button", { name: "Existing preview action" });
+
+    // Enter on Clear find clears highlights, disables Clear find, and restores focus to the input.
+    await user.type(input, "10:30 a.m.");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+    await user.tab();
+    expect(prevBtn).toHaveFocus();
+    await user.tab();
+    expect(nextBtn).toHaveFocus();
+    await user.tab();
+    expect(clearBtn).toHaveFocus();
+
+    scrollIntoView.mockClear();
+    await user.keyboard("{Enter}");
+    expect(input).toHaveValue("");
+    expect(clearBtn).toBeDisabled();
+    expect(pre.querySelectorAll("mark")).toHaveLength(0);
+    expect(pre.textContent).toBe(doc);
+    expect(input).toHaveFocus();
+    expect(scrollIntoView).not.toHaveBeenCalled();
+
+    // Immediate typing without re-focusing enters the new query into Find.
+    await user.keyboard("ΚΟΣΜΟΣ");
+    expect(input).toHaveValue("ΚΟΣΜΟΣ");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+    expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΚΟΣΜΟΣ");
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+
+    // Space on Clear find also leaves the input empty, focused, and keeps Tab order anchored at Find.
+    await user.tab();
+    await user.tab();
+    await user.tab();
+    expect(clearBtn).toHaveFocus();
+    await user.keyboard(" ");
+    expect(input).toHaveValue("");
+    expect(clearBtn).toBeDisabled();
+    expect(input).toHaveFocus();
+    await user.tab();
+    expect(previewBtn).toHaveFocus();
+
+    // Pointer Clear find and Escape both leave the empty input focused.
+    await user.type(input, "10:30");
+    await user.click(clearBtn);
+    expect(input).toHaveValue("");
+    expect(clearBtn).toBeDisabled();
+    expect(input).toHaveFocus();
+
+    await user.keyboard("10:00{Escape}");
+    expect(input).toHaveValue("");
+    expect(input).toHaveFocus();
+    expect(pre.querySelectorAll("mark")).toHaveLength(0);
   } finally {
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
   }

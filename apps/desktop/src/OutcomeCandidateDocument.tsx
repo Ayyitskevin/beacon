@@ -23,6 +23,8 @@ const useStyles = makeStyles({
     overflowWrap: "anywhere",
     maxHeight: "24rem",
     overflowY: "auto",
+    // Keep surrounding lines visible when Find scrolls a match to the nearest edge.
+    scrollPaddingBlock: "25%",
     margin: 0,
   },
   findBar: {
@@ -212,6 +214,7 @@ export function OutcomeCandidateDocument({
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const activeMarkRef = useRef<HTMLElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
 
   /** ONE lifetime counter, read at CALLBACK time through a ref. Bumped by a changed held identity,
    *  by a newer attempt and by unmount.
@@ -294,6 +297,7 @@ export function OutcomeCandidateDocument({
   function clearFind(): void {
     setFindQuery("");
     setActiveMatchIndex(0);
+    findInputRef.current?.focus();
   }
 
   function renderDocumentContent(loadedText: string): React.ReactNode {
@@ -372,6 +376,7 @@ export function OutcomeCandidateDocument({
               Find in candidate document
             </label>
             <input
+              ref={findInputRef}
               id={findInputId}
               className={styles.findInput}
               type="text"
