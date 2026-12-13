@@ -302,6 +302,44 @@ it("jumps by desired outcome without replacing cards or losing their open detail
   expect(first).not.toHaveFocus();
 });
 
+it("jumps to ΚΟΣΜΟΣ for the uppercase prefix ΚΟΣ", async () => {
+  const user = userEvent.setup();
+  const target = { ...bareMission, desiredOutcome: "ΚΟΣΜΟΣ" };
+  renderMissions([fullMission, target]);
+  const card = cardFor(target.desiredOutcome);
+  const find = screen.getByRole("searchbox", { name: "Find Mission by desired outcome" });
+  await user.type(find, "ΚΟΣ");
+  expect(screen.getByText("1 matching Mission")).toBeVisible();
+  expect(screen.getByRole("button", { name: /Jump to ΚΟΣΜΟΣ/ })).toBeVisible();
+  await user.keyboard("{Enter}");
+  expect(card).toHaveFocus();
+});
+
+it("matches both sigma forms in Mission order and keeps punctuation literal", async () => {
+  const user = userEvent.setup();
+  const first = { ...fullMission, desiredOutcome: "κοσμος" };
+  const second = { ...bareMission, desiredOutcome: "ΚΟΣΜΟΣ" };
+  renderMissions([first, second]);
+  const card = cardFor(second.desiredOutcome);
+  const find = screen.getByRole("searchbox", { name: "Find Mission by desired outcome" });
+  await user.type(find, " κος ");
+  expect(screen.getByText("2 matching Missions")).toBeVisible();
+  await user.tab();
+  expect(screen.getByRole("button", { name: /Jump to κοσμος/ })).toHaveFocus();
+  await user.tab();
+  expect(screen.getByRole("button", { name: /Jump to ΚΟΣΜΟΣ/ })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(card).toHaveFocus();
+
+  await user.clear(find);
+  await user.type(find, "κοσμοσ");
+  expect(screen.getByText("2 matching Missions")).toBeVisible();
+  await user.clear(find);
+  await user.type(find, "κο.");
+  expect(screen.getByText("No matching Missions.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Jump to / })).toBeNull();
+});
+
 it("resets the search on Project change and distinguishes an empty Project", async () => {
   const user = userEvent.setup();
   const panel = (id: string, missions: MissionView[]) => (

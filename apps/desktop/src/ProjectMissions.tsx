@@ -12,6 +12,7 @@ import { type FormEvent, useMemo, useRef, useState } from "react";
 import { MissionClassification } from "./MissionClassification";
 import { MissionCompletion } from "./MissionCompletion";
 import { MissionOutcomes } from "./MissionOutcomes";
+import { normalizeForFind } from "./normalizeForFind";
 import type { AddressableObjectLink } from "./objectLinks";
 import type { MissionDraft, MissionView, ProjectView, TeamView } from "./session";
 
@@ -226,9 +227,9 @@ function MissionFinder({ missions }: { missions: MissionView[] }) {
   const classes = useStyles();
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
-  const term = query.trim().toLowerCase();
+  const term = normalizeForFind(query.trim());
   const matches = term
-    ? missions.filter((mission) => mission.desiredOutcome.toLowerCase().includes(term))
+    ? missions.filter((mission) => normalizeForFind(mission.desiredOutcome).includes(term))
     : [];
 
   function jump(mission: MissionView) {
