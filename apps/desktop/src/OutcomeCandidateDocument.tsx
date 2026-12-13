@@ -1,6 +1,7 @@
 import { Button, makeStyles, tokens } from "@fluentui/react-components";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 
+import { normalizeForFind } from "./normalizeForFind";
 import {
   type PreparedOutcomeCandidate,
   describeLocalAccountError,
@@ -86,12 +87,6 @@ interface MatchSpan {
 interface MatchScan {
   readonly spans: readonly MatchSpan[];
   readonly hasMore: boolean;
-}
-
-function normalizeForFind(value: string): string {
-  // Normalize Greek final sigma (U+03C2) to regular sigma (U+03C3) after lowercasing so partial
-  // literal prefixes like ΚΟΣ match ΚΟΣΜΟΣ while preserving exact UTF-16 offset lengths.
-  return value.toLowerCase().replace(/\u03c2/g, "\u03c3");
 }
 
 /** Literal case-insensitive scan bounded to MAX_TRACKED_MATCHES non-overlapping spans.
@@ -331,7 +326,9 @@ export function OutcomeCandidateDocument({
     if (cursor < loadedText.length) {
       nodes.push(loadedText.slice(cursor));
     }
-    return nodes;
+    // Remount the highlighted inline tree when the find query, rendered mark window, or active
+    // match changes so WebKitGTK invalidates offscreen scroll tiles instead of painting stale hits.
+    return <span key={`${findQuery}:${windowStart}:${windowEnd}:${currentMatchIndex}`}>{nodes}</span>;
   }
 
   const findStatusText =

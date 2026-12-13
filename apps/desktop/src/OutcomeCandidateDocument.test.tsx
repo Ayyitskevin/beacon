@@ -737,3 +737,130 @@ it("C7.FIND.FINAL_SIGMA_LITERAL_PARTIAL: uppercase prefix ΚΟΣ and case varian
   expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("İ");
   expect(pre.textContent).toBe(doc);
 });
+
+it("C7.FIND.REMOUNTS_HIGHLIGHT_SUBTREE_ON_PREFIX_AND_WINDOW_CHANGES: replaces the inline highlight container across prefix narrowing, window shifts, and clear", async () => {
+  const user = userEvent.setup();
+  const doc =
+    "Section summary: status records.\n" +
+    "Correction: the workshop starts at 10:30 a.m.; update notes to use the corrected time.\n" +
+    "Rulings and Proposal lineage: absent reason is cited at this boundary.\n" +
+    "Manifest digest sha256 sequence lines.\n".repeat(60);
+
+  invokeMock.mockResolvedValue(reply(doc));
+  render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+  await view(user);
+  const pre = await screen.findByLabelText("Stored candidate text");
+  expect(pre.firstElementChild).toBeNull();
+
+  const input = screen.getByLabelText("Find in candidate document");
+
+  // Single-character prefix "s" exceeds the 200-mark window cap and wraps highlighted content in a span.
+  await user.type(input, "s");
+  expect(pre.querySelectorAll("mark")).toHaveLength(200);
+  const spanAtS = pre.firstElementChild;
+  expect(spanAtS?.tagName).toBe("SPAN");
+
+  // Wrapping backward shifts the 200-mark window and must remount the highlight container.
+  await user.click(screen.getByRole("button", { name: "Previous match" }));
+  const spanAtShiftedWindow = pre.firstElementChild;
+  expect(spanAtShiftedWindow?.tagName).toBe("SPAN");
+  expect(spanAtShiftedWindow).not.toBe(spanAtS);
+  expect(pre.textContent).toBe(doc);
+
+  // Narrowing the prefix to "start" remounts the highlight container again and leaves only one mark.
+  await user.type(input, "tart");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  const spanAtStart = pre.firstElementChild;
+  expect(spanAtStart?.tagName).toBe("SPAN");
+  expect(spanAtStart).not.toBe(spanAtShiftedWindow);
+  expect(spanAtStart).not.toBe(spanAtS);
+  const marksAtStart = pre.querySelectorAll("mark");
+  expect(marksAtStart).toHaveLength(1);
+  expect(marksAtStart[0]).toHaveAttribute("data-match-state", "current");
+  expect(marksAtStart[0].textContent).toBe("start");
+  expect(pre.textContent).toBe(doc);
+  expect(invokeMock).toHaveBeenCalledTimes(1);
+
+  // Narrowing to a non-matching query removes the highlight wrapper and restores bare document text.
+  await user.type(input, "z");
+  expect(screen.getByRole("status")).toHaveTextContent("No matches");
+  expect(pre.firstElementChild).toBeNull();
+  expect(pre.querySelectorAll("mark")).toHaveLength(0);
+  expect(pre.textContent).toBe(doc);
+});
+
+it("C7.FIND.REMOUNTS_HIGHLIGHT_SUBTREE_ON_ACTIVE_MATCH_STEP: replaces the inline highlight container on in-window Previous/Next steps while preserving pre, focus, and scroll", async () => {
+  const user = userEvent.setup();
+  const doc =
+    "## 1. Mission identity\n| Mission | Workshop facilitation brief |\n\n" +
+    "## 2. Success conditions\nA workshop briefing is retained.\n\n" +
+    "## 6. Unfinished work\nCorrection: the workshop starts at 10:30 a.m.\n";
+  const scrollIntoView = vi.fn();
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = scrollIntoView;
+
+  try {
+    invokeMock.mockResolvedValue(reply(doc));
+    render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+    await view(user);
+    const pre = await screen.findByLabelText("Stored candidate text");
+
+    const input = screen.getByLabelText("Find in candidate document");
+    const prevBtn = screen.getByRole("button", { name: "Previous match" });
+    const nextBtn = screen.getByRole("button", { name: "Next match" });
+
+    await user.type(input, "workshop");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3");
+    const spanAt1 = pre.firstElementChild;
+    expect(spanAt1?.tagName).toBe("SPAN");
+    expect(pre.querySelectorAll("mark")[0]).toHaveAttribute("data-match-state", "current");
+
+    // Previous wraps 1 -> 3 within the same window: must remount the span, keep <pre> & button focus, and scroll.
+    prevBtn.focus();
+    scrollIntoView.mockClear();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("3 of 3");
+    expect(prevBtn).toHaveFocus();
+    expect(screen.getByLabelText("Stored candidate text")).toBe(pre);
+    const spanAt3 = pre.firstElementChild;
+    expect(spanAt3?.tagName).toBe("SPAN");
+    expect(spanAt3).not.toBe(spanAt1);
+    expect(pre.querySelectorAll("mark")[2]).toHaveAttribute("data-match-state", "current");
+    expect(pre.querySelectorAll('mark[data-match-state="current"]')).toHaveLength(1);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+    // Next wraps 3 -> 1, then steps 1 -> 2 -> 3: each active-match transition remounts the span cleanly.
+    nextBtn.focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3");
+    expect(nextBtn).toHaveFocus();
+    const spanBackAt1 = pre.firstElementChild;
+    expect(spanBackAt1).not.toBe(spanAt3);
+    expect(pre.querySelectorAll("mark")[0]).toHaveAttribute("data-match-state", "current");
+
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 3");
+    const spanAt2 = pre.firstElementChild;
+    expect(spanAt2).not.toBe(spanBackAt1);
+    expect(pre.querySelectorAll("mark")[1]).toHaveAttribute("data-match-state", "current");
+
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("3 of 3");
+    const spanBackAt3 = pre.firstElementChild;
+    expect(spanBackAt3).not.toBe(spanAt2);
+    expect(pre.querySelectorAll("mark")[2]).toHaveAttribute("data-match-state", "current");
+    expect(pre.textContent).toBe(doc);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    // Single-match query: stepping leaves currentMatchIndex unchanged (0), so no redundant remount occurs.
+    await user.clear(input);
+    await user.type(input, "10:30");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+    const spanSingle = pre.firstElementChild;
+    await user.click(nextBtn);
+    expect(pre.firstElementChild).toBe(spanSingle);
+    expect(pre.textContent).toBe(doc);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
