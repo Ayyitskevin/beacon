@@ -352,7 +352,7 @@ export function OutcomeCandidateDocument({
       <p className={styles.body}>
         This is the stored candidate text. Viewing it does not evaluate or publish it.
       </p>
-      <Button disabled={pending} onClick={read}>
+      <Button disabledFocusable={pending} onClick={read}>
         {failure === "" ? "View candidate document" : "Read again"}
       </Button>
       {pending && <p className={styles.body}>Reading candidate document…</p>}

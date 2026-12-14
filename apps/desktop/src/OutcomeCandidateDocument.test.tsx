@@ -292,24 +292,134 @@ it("C7.VIEW.RETRY_IS_AN_EXPLICIT_READ: it calls the loader again with the same h
     .toBeInTheDocument();
 });
 
-it("C7.VIEW.PENDING_BLOCKS_A_SECOND_READ", async () => {
-  const user = userEvent.setup();
-  let release: ((value: unknown) => void) | undefined;
-  invokeMock.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
-  render(<OutcomeCandidateDocument receipt={held()} />);
-  await view(user);
+function deferredRead() {
+  let resolve!: (value: unknown) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise((fulfill, fail) => {
+    resolve = fulfill;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
 
-  const button = screen.getByRole("button", { name: "View candidate document" });
-  expect(button, "C7.VIEW.PENDING_BLOCKS_A_SECOND_READ").toBeDisabled();
+async function startKeyboardRead() {
+  const user = userEvent.setup();
+  const onPreview = vi.fn();
+  const onReturn = vi.fn();
+  render(
+    <>
+      <a href="#main-content">Skip to main content</a>
+      <OutcomeCandidateDocument receipt={held()}>
+        <button type="button" onClick={onPreview}>Preview independent review</button>
+      </OutcomeCandidateDocument>
+      <button type="button" onClick={onReturn}>Return to candidate list</button>
+    </>,
+  );
+  const skip = screen.getByRole("link", { name: "Skip to main content" });
+  const action = screen.getByRole("button", { name: "View candidate document" });
+  const returnButton = screen.getByRole("button", { name: "Return to candidate list" });
+  await user.tab();
+  expect(skip).toHaveFocus();
+  await user.tab();
+  expect(action).toHaveFocus();
+  await user.keyboard("{Enter}");
+  return { user, action, returnButton, onPreview, onReturn };
+}
+
+it("C7.VIEW.PENDING_BLOCKS_A_SECOND_READ", async () => {
+  const pending = deferredRead();
+  invokeMock.mockReturnValueOnce(pending.promise);
+  const { user, action, onPreview, onReturn } = await startKeyboardRead();
+
+  expect(action, "C7.VIEW.PENDING_BLOCKS_A_SECOND_READ: stays focusable").toHaveFocus();
+  expect(action, "C7.VIEW.PENDING_BLOCKS_A_SECOND_READ: avoids native disabled").not.toBeDisabled();
+  expect(action, "C7.VIEW.PENDING_BLOCKS_A_SECOND_READ: exposes unavailable state").toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
   expect(screen.getByText("Reading candidate document…"), "C7.VIEW.PENDING_IS_VISIBLE").toBeInTheDocument();
-  await user.click(button);
+
+  await user.keyboard("{Enter}");
+  await user.keyboard(" ");
+  await user.click(action);
   expect(invokeMock.mock.calls, "C7.VIEW.PENDING_BLOCKS_A_SECOND_READ").toHaveLength(1);
+  await expectNoWcag22Violations(document.body);
 
   await act(async () => {
-    release?.(reply());
+    pending.resolve(reply());
     await Promise.resolve();
   });
   expect(await screen.findByText(TEXT, { collapseWhitespace: false, trim: false })).toBeInTheDocument();
+  expect(action).toHaveFocus();
+  expect(action).not.toHaveAttribute("aria-disabled", "true");
+
+  await user.tab();
+  expect(screen.getByLabelText("Stored candidate text")).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(action).toHaveFocus();
+  expect(onPreview).not.toHaveBeenCalled();
+  expect(onReturn).not.toHaveBeenCalled();
+});
+
+it("C7.VIEW.DELAYED_READ_PRESERVES_INTENTIONAL_TAB", async () => {
+  const pending = deferredRead();
+  invokeMock.mockReturnValueOnce(pending.promise);
+  const { user, returnButton, onPreview, onReturn } = await startKeyboardRead();
+
+  await user.tab();
+  expect(returnButton).toHaveFocus();
+
+  await act(async () => {
+    pending.resolve(reply());
+    await Promise.resolve();
+  });
+  expect(await screen.findByText(TEXT, { collapseWhitespace: false, trim: false })).toBeInTheDocument();
+  expect(returnButton).toHaveFocus();
+
+  await user.tab({ shift: true });
+  expect(screen.getByRole("button", { name: "Preview independent review" })).toHaveFocus();
+  await user.tab();
+  expect(returnButton).toHaveFocus();
+  expect(onPreview).not.toHaveBeenCalled();
+  expect(onReturn).not.toHaveBeenCalled();
+});
+
+it("C7.VIEW.DELAYED_READ_FAILURE_KEEPS_FOCUS_AND_RETRIES", async () => {
+  const first = deferredRead();
+  const second = deferredRead();
+  invokeMock.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const { user, action, onPreview, onReturn } = await startKeyboardRead();
+
+  await act(async () => {
+    first.reject({ code: "outcome_candidate_unavailable" });
+    await Promise.resolve();
+  });
+
+  const retryButton = screen.getByRole("button", { name: "Read again" });
+  expect(retryButton).toBe(action);
+  expect(retryButton).toHaveFocus();
+  expect(retryButton).not.toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByRole("alert")).toHaveTextContent(UNAVAILABLE);
+  expect(invokeMock.mock.calls).toHaveLength(1);
+
+  await user.keyboard("{Enter}");
+  expect(invokeMock.mock.calls).toHaveLength(2);
+  expect(invokeMock.mock.calls[1]).toEqual(invokeMock.mock.calls[0]);
+  expect(action).toHaveFocus();
+  expect(action).toHaveAttribute("aria-disabled", "true");
+  expect(action).not.toBeDisabled();
+
+  await act(async () => {
+    second.resolve(reply());
+    await Promise.resolve();
+  });
+  expect(await screen.findByText(TEXT, { collapseWhitespace: false, trim: false })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "View candidate document" })).toHaveFocus();
+
+  await user.tab();
+  expect(screen.getByLabelText("Stored candidate text")).toHaveFocus();
+  expect(onPreview).not.toHaveBeenCalled();
+  expect(onReturn).not.toHaveBeenCalled();
 });
 
 it("C7.VIEW.A_STALE_REPLY_NEVER_ATTACHES: identity A to B to A, and attempt 1 to 2", async () => {
