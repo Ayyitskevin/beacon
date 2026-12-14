@@ -87,6 +87,63 @@ it("selects and clears the reviewer using only the keyboard", async () => {
   ]);
 });
 
+it("closes by keyboard, restores the opener, and re-reads the same candidate on reopen", async () => {
+  native.mockResolvedValueOnce(fixture.discovery.response).mockResolvedValueOnce({
+    ...fixture.discovery.response,
+    requestHistory: "history_unavailable_sending_unavailable",
+  });
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.tab();
+  expect(screen.getByRole("button", { name: "Preview independent review" })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByText(/no review requests are recorded for this candidate/)).toBeVisible();
+  const closer = screen.getByRole("button", { name: "Close review preview" });
+  expect(closer).toHaveFocus();
+  expect(closer).toHaveAttribute("aria-expanded", "true");
+  await user.keyboard("{Enter}");
+
+  const opener = screen.getByRole("button", { name: "Preview independent review" });
+  expect(opener).toHaveFocus();
+  expect(opener).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("group", { name: "Prospective reviewer" })).not.toBeInTheDocument();
+  expect(native).toHaveBeenCalledExactlyOnceWith("review_preview", fixture.discovery.request);
+  await user.keyboard("{Enter}");
+
+  expect(await screen.findByText(/prior review request history for this candidate is unavailable/i)).toBeVisible();
+  expect(screen.queryByText(/no review requests are recorded for this candidate/)).not.toBeInTheDocument();
+  expect(screen.getByRole("radio", { name: "No reviewer selected" })).toBeChecked();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.discovery.request],
+  ]);
+});
+
+it("keeps the closed loading read out of a fresh preview for the same candidate", async () => {
+  let resolveClosed!: (reply: unknown) => void;
+  let resolveFresh!: (reply: unknown) => void;
+  native
+    .mockReturnValueOnce(new Promise((resolve) => { resolveClosed = resolve; }))
+    .mockReturnValueOnce(new Promise((resolve) => { resolveFresh = resolve; }));
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  expect(screen.getByRole("status")).toHaveTextContent("Checking local review evidence");
+  await user.click(screen.getByRole("button", { name: "Close review preview" }));
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  await user.keyboard("{Enter}");
+
+  await act(async () => resolveClosed(fixture.discovery.response));
+  expect(screen.getByRole("status")).toHaveTextContent("Checking local review evidence");
+  expect(screen.queryByText(held.manifestDigest.value)).not.toBeInTheDocument();
+  await act(async () => resolveFresh(fixture.discovery.response));
+  expect(screen.getByText(held.manifestDigest.value)).toBeVisible();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.discovery.request],
+  ]);
+});
+
 it("surfaces the actual wrong-Mission socket refusal through the desktop error code", async () => {
   const { request, response } = fixture.wrongMission;
   // Tauri translates the raw refusal to {code, message}; the same code is preserved.

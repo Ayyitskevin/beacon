@@ -334,6 +334,7 @@ function ReviewPreviewPicker({
 export function ReviewPreview({ candidate }: { candidate: PreparedOutcomeCandidate }) {
   const headingId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const candidateKey = `${candidate.missionId}/${candidate.manifestDigest.value}`;
   const [openedFor, setOpenedFor] = useState<string | null>(null);
   const open = openedFor === candidateKey;
@@ -347,14 +348,22 @@ export function ReviewPreview({ candidate }: { candidate: PreparedOutcomeCandida
       <h6 ref={headingRef} id={headingId} tabIndex={-1}>
         Independent review preview
       </h6>
-      {open ? (
+      <Button
+        ref={toggleRef}
+        aria-expanded={open}
+        onClick={() => {
+          setOpenedFor(open ? null : candidateKey);
+          if (open) toggleRef.current?.focus();
+        }}
+      >
+        {open ? "Close review preview" : "Preview independent review"}
+      </Button>
+      {open && (
         <ReviewPreviewPicker
           key={candidateKey}
           candidate={candidate}
           onRetry={() => headingRef.current?.focus()}
         />
-      ) : (
-        <Button onClick={() => setOpenedFor(candidateKey)}>Preview independent review</Button>
       )}
     </section>
   );
