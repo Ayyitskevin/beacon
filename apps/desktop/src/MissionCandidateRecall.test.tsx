@@ -264,7 +264,15 @@ it("refreshes the same Mission list after a preparation succeeds", async () => {
   })).toBeVisible();
 });
 
-it("requests a 65th candidate only on Next and returns to the first page", async () => {
+it("requests a 65th candidate only on Next and returns to the first page", async ({ onTestFinished }) => {
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+  const scroll = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+  onTestFinished(() => {
+    if (original) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  });
+
   const entries = Array.from({ length: 65 }, (_, index) => {
     const ordinal = (index + 1).toString(16);
     const suffix = ordinal.padStart(12, "0");
@@ -291,7 +299,10 @@ it("requests a 65th candidate only on Next and returns to the first page", async
 
   const user = userEvent.setup();
   const view = render(<MissionOutcomes missionId={missionA} />);
-  expect(await recall().findAllByRole("button", { name: /Select candidate/ })).toHaveLength(64);
+  const choices = await recall().findAllByRole("button", { name: /Select candidate/ });
+  expect(choices).toHaveLength(64);
+  await user.click(choices[0]);
+  await user.click(choices[1]);
   expect(native.mock.calls.filter(([command]) => command === "list_mission_outcome_candidates")).toHaveLength(1);
   await user.click(recall().getByRole("button", { name: "Next candidate page" }));
   expect(await recall().findAllByRole("button", { name: /Select candidate/ })).toHaveLength(1);
@@ -300,6 +311,14 @@ it("requests a 65th candidate only on Next and returns to the first page", async
     `Select candidate: Policy default, appendix included, manifest ${entries[64].manifestDigest.value}`,
   );
   expect(recall().queryByRole("button", { name: "Next candidate page" })).not.toBeInTheDocument();
+  const origin = recall().getByRole("button", { name: /Select candidate/ });
+  await user.click(origin);
+  expect(scroll).not.toHaveBeenCalled();
+  await user.click(recall().getByRole("button", { name: "Return to candidate list" }));
+  expect(origin).toHaveFocus();
+  expect(origin).toHaveAttribute("aria-pressed", "false");
+  expect(scroll).toHaveBeenCalledTimes(1);
+  expect(scroll.mock.contexts[0]).toBe(origin);
   await user.click(recall().getByRole("button", { name: "Previous candidate page" }));
   expect(await recall().findAllByRole("button", { name: /Select candidate/ })).toHaveLength(64);
   expect(native.mock.calls.filter(([command]) => command === "list_mission_outcome_candidates")).toEqual([
@@ -322,6 +341,8 @@ it("requests a 65th candidate only on Next and returns to the first page", async
   expect(recall().queryByRole("button", { name: /Select candidate/ })).not.toBeInTheDocument();
   expect(native.mock.calls.filter(([command]) => command === "list_mission_outcome_candidates").at(-1))
     .toEqual(["list_mission_outcome_candidates", { missionId: missionB, afterManifestDigest: null }]);
+  view.unmount();
+  expect(scroll).toHaveBeenCalledTimes(1);
 });
 
 it("suppresses navigation when the owner returns an invalid continuation", async () => {
@@ -334,4 +355,50 @@ it("suppresses navigation when the owner returns an invalid continuation", async
   );
   expect(recall().queryByRole("button", { name: "Next candidate page" })).not.toBeInTheDocument();
   expect(recall().queryByRole("button", { name: /Select candidate/ })).not.toBeInTheDocument();
+});
+
+it("returns by keyboard to the exact selector and clears the document and preview", async () => {
+  const user = userEvent.setup();
+  render(<MissionOutcomes missionId={missionA} />);
+  const choices = await recall().findAllByRole("button", { name: /Select candidate/ });
+  await user.click(choices[1]);
+  await user.click(recall().getByRole("button", { name: "View candidate document" }));
+  expect(await recall().findByText("Candidate B")).toBeVisible();
+  const preview = recall().getByRole("button", { name: "Preview independent review" });
+  preview.focus();
+  await user.tab();
+  expect(recall().getByRole("button", { name: "Return to candidate list" })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(choices[1]).toHaveFocus();
+  expect(choices[1]).toHaveAttribute("aria-pressed", "false");
+  expect(recall().queryByText("Selected manifest fingerprint")).not.toBeInTheDocument();
+  expect(recall().queryByRole("region", { name: "Candidate document" })).not.toBeInTheDocument();
+  expect(preview).not.toBeInTheDocument();
+  expect(native.mock.calls.filter(([command]) => command === "list_mission_outcome_candidates")).toHaveLength(1);
+});
+
+it("ignores a late read after returning and opening a sibling", async () => {
+  const user = userEvent.setup();
+  render(<MissionOutcomes missionId={missionA} />);
+  const choices = await recall().findAllByRole("button", { name: /Select candidate/ });
+  await user.click(choices[0]);
+  let resolve!: (reply: ReturnType<typeof documentFor>) => void;
+  const reading = new Promise<ReturnType<typeof documentFor>>((fulfill) => {
+    resolve = fulfill;
+  });
+  native.mockReturnValueOnce(reading);
+  await user.click(recall().getByRole("button", { name: "View candidate document" }));
+  expect(recall().getByText("Reading candidate document…")).toBeVisible();
+  await user.click(recall().getByRole("button", { name: "Return to candidate list" }));
+  expect(choices[0]).toHaveFocus();
+  expect(recall().queryByText("Reading candidate document…")).not.toBeInTheDocument();
+
+  await user.click(choices[1]);
+  await user.click(recall().getByRole("button", { name: "View candidate document" }));
+  expect(await recall().findByText("Candidate B")).toBeVisible();
+  await act(async () => resolve(documentFor(first, "Candidate A")));
+  expect(recall().queryByText("Candidate A")).not.toBeInTheDocument();
+  expect(recall().getByText("Candidate B")).toBeVisible();
+  expect(choices[1]).toHaveAttribute("aria-pressed", "true");
+  expect(native.mock.calls.filter(([command]) => command === "list_mission_outcome_candidates")).toHaveLength(1);
 });

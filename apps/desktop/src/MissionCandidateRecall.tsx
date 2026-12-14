@@ -1,5 +1,5 @@
 import { Button, makeStyles, tokens } from "@fluentui/react-components";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { APPENDIX_REQUEST_LABEL } from "./MissionOutcomePreparation";
 import { OutcomeCandidateDocument } from "./OutcomeCandidateDocument";
@@ -54,12 +54,24 @@ export function MissionCandidateRecall({ missionId }: { missionId: string }): Re
   const styles = useStyles();
   const headingId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
+  const selectedButton = useRef<HTMLButtonElement>(null);
+  const returnTarget = useRef<HTMLButtonElement>(null);
   const [list, setList] = useState<CandidateList>({ status: "loading" });
   const [selected, setSelected] = useState<PreparedOutcomeCandidate | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const afterManifestDigest = cursors.at(-1) ?? null;
   const next = list.status === "loaded" ? list.page.nextAfterManifestDigest : null;
+
+  // Only explicit Return captures a button. Wait for the document and preview to
+  // collapse before positioning it in the shorter page.
+  useLayoutEffect(() => {
+    const target = returnTarget.current;
+    returnTarget.current = null;
+    if (selected !== null || !target?.isConnected) return;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "center", inline: "nearest" });
+  }, [selected]);
 
   function moveToPage(nextCursors: (string | null)[]): void {
     setSelected(null);
@@ -119,6 +131,7 @@ export function MissionCandidateRecall({ missionId }: { missionId: string }): Re
               return (
                 <li key={candidate.manifestId}>
                   <Button
+                    ref={isSelected ? selectedButton : null}
                     aria-label={`Select candidate: ${request}, ${mode}, manifest ${candidate.manifestDigest.value}`}
                     aria-pressed={isSelected}
                     appearance={isSelected ? "primary" : "secondary"}
@@ -154,6 +167,14 @@ export function MissionCandidateRecall({ missionId }: { missionId: string }): Re
           <OutcomeCandidateDocument key={selected.manifestId} receipt={selected}>
             <ReviewPreview candidate={selected} />
           </OutcomeCandidateDocument>
+          <Button
+            onClick={() => {
+              returnTarget.current = selectedButton.current;
+              setSelected(null);
+            }}
+          >
+            Return to candidate list
+          </Button>
         </>
       )}
     </section>
