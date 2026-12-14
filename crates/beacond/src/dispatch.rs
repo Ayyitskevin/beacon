@@ -2883,6 +2883,15 @@ pub(crate) fn verify_dispatch_event(
     occurred_at_ms: u64,
     payload_json: &str,
 ) -> Result<(), DispatchError> {
+    verified_dispatch_receipt(connection, workspace_id, occurred_at_ms, payload_json).map(drop)
+}
+
+fn verified_dispatch_receipt(
+    connection: &Connection,
+    workspace_id: Uuid,
+    occurred_at_ms: u64,
+    payload_json: &str,
+) -> Result<DispatchReceipt, DispatchError> {
     let receipt = decode_dispatch_receipt(payload_json)?;
     if !(3..=RECEIPT_VERSION).contains(&receipt.version)
         || receipt.workspace_id != workspace_id
@@ -2925,7 +2934,106 @@ pub(crate) fn verify_dispatch_event(
         return Err(DispatchError::InvalidStore);
     }
     verify_outcome_invariants(&receipt)?;
-    verify_against_preparation(connection, workspace_id, &receipt)
+    verify_against_preparation(connection, workspace_id, &receipt)?;
+    Ok(receipt)
+}
+
+/// Only metadata from the selected window. Receipt bytes and status meanings
+/// stay with their owner. These records never cross the Briefing interface.
+pub(crate) struct RecentDispatchRun {
+    pub(crate) id: Uuid,
+    pub(crate) project_id: Uuid,
+    pub(crate) started: i64,
+    pub(crate) ended: Option<i64>,
+    pub(crate) lease_expires: i64,
+    pub(crate) state: String,
+    pub(crate) has_receipt: bool,
+    pub(crate) recorded: Option<i64>,
+}
+
+#[derive(Default)]
+pub(crate) struct RecentDispatchCounts {
+    pub(crate) verified: u32,
+    pub(crate) recorded_open: u32,
+    pub(crate) unconfirmed: u32,
+}
+
+// Scan the terminal Events once for the selected IDs. The existing schema
+// does not index the Run ID inside Event JSON. A separate scan per dispatch
+// makes the cost grow as window size times history. Include the other terminal
+// kinds so a second, relabelled Event cannot count as an independent witness.
+const RECENT_DISPATCH_EVENTS: &str = "SELECT kind, occurred_at_ms, payload_json FROM events
+     WHERE workspace_id = ?1
+       AND kind IN ('proposal.dispatched', 'run.preflighted', 'run.executed')
+       AND json_extract(payload_json, '$.runId') IN (SELECT value FROM json_each(?2))";
+
+/// Classify the selected Runs on the window reader's transaction. Only
+/// records are observed here. No lease reconciliation or live Git operations.
+pub(crate) fn verify_recent_dispatches(
+    connection: &Connection,
+    workspace_id: Uuid,
+    runs: &[RecentDispatchRun],
+) -> Result<RecentDispatchCounts, DispatchError> {
+    let mut counts = RecentDispatchCounts::default();
+    if runs.is_empty() {
+        return Ok(counts);
+    }
+    let ids: Vec<_> = runs.iter().map(|run| run.id).collect();
+    let mut statement = connection.prepare(RECENT_DISPATCH_EVENTS)?;
+    let mut events = statement.query(params![
+        workspace_id.to_string(),
+        serde_json::to_string(&ids)?
+    ])?;
+    // Retain only the comparison fields, never a window of full Receipt bodies.
+    let mut verified = std::collections::HashMap::with_capacity(runs.len());
+    while let Some(row) = events.next()? {
+        if row.get_ref(0)?.as_str().ok() != Some("proposal.dispatched") {
+            return Err(DispatchError::InvalidStore);
+        }
+        let occurred =
+            u64::try_from(row.get::<_, i64>(1)?).map_err(|_| DispatchError::InvalidStore)?;
+        let payload = row.get::<_, String>(2)?;
+        let receipt = verified_dispatch_receipt(connection, workspace_id, occurred, &payload)?;
+        let times = (
+            receipt.project_id,
+            receipt.started_at_ms,
+            receipt.ended_at_ms,
+        );
+        if verified.insert(receipt.run_id, times).is_some() {
+            return Err(DispatchError::InvalidStore);
+        }
+    }
+
+    for run in runs {
+        if run.started < 0
+            || run.lease_expires < 0
+            || run.ended.is_some_and(|end| end < run.started)
+        {
+            return Err(DispatchError::InvalidStore);
+        }
+        match (run.has_receipt, verified.remove(&run.id)) {
+            (true, Some((project, start, end))) => {
+                if project != run.project_id
+                    || u64::try_from(run.started) != Ok(start)
+                    || run.ended.and_then(|value| u64::try_from(value).ok()) != Some(end)
+                    || run.ended != run.recorded
+                {
+                    return Err(DispatchError::InvalidStore);
+                }
+                counts.verified += 1;
+            }
+            (false, None) if run.recorded.is_none() => match (run.state.as_str(), run.ended) {
+                ("dispatching", None) => counts.recorded_open += 1,
+                ("unconfirmed", Some(end)) if run.lease_expires < end => counts.unconfirmed += 1,
+                _ => return Err(DispatchError::InvalidStore),
+            },
+            _ => return Err(DispatchError::InvalidStore),
+        }
+    }
+    if !verified.is_empty() {
+        return Err(DispatchError::InvalidStore);
+    }
+    Ok(counts)
 }
 
 /// The invariants one outcome arm owes its own record.

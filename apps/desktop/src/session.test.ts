@@ -1126,6 +1126,7 @@ describe("desktop session transport", () => {
       receipts: [newest, oldest],
       runsInFlightInWindow: 0,
       runsUnconfirmedInWindow: 0,
+      runsVerifiedExcludedInWindow: 0,
       runWindowApplied: 50,
       moreRunsExist: false,
       ...overrides,
@@ -1136,10 +1137,29 @@ describe("desktop session transport", () => {
     };
 
     it("accepts the exact page the daemon produces", async () => {
-      const exact = page();
-      invokeMock.mockResolvedValue(exact);
-      await expect(recentReceipts(50)).resolves.toEqual(exact);
+      const zero = page();
+      invokeMock.mockResolvedValue(zero);
+      await expect(recentReceipts(50)).resolves.toEqual(zero);
       expect(invokeMock).toHaveBeenCalledWith("recent_receipts", { window: 50 });
+
+      const excluded = page({ runsVerifiedExcludedInWindow: 2 });
+      invokeMock.mockResolvedValue(excluded);
+      await expect(recentReceipts(50)).resolves.toEqual(excluded);
+
+      const exactBound = page({
+        runWindowApplied: 5,
+        runsInFlightInWindow: 1,
+        runsUnconfirmedInWindow: 1,
+        runsVerifiedExcludedInWindow: 1,
+      });
+      invokeMock.mockResolvedValue(exactBound);
+      await expect(recentReceipts(5)).resolves.toEqual(exactBound);
+    });
+
+    it("requires the verified-exclusion count instead of defaulting absence to zero", async () => {
+      const { runsVerifiedExcludedInWindow: _omitted, ...missing } = page();
+      invokeMock.mockResolvedValue(missing);
+      await expect(recentReceipts(50)).rejects.toThrow("invalid recent Receipt page");
     });
 
     it("refuses a page the daemon did not order", async () => {
@@ -1171,6 +1191,14 @@ describe("desktop session transport", () => {
       // have produced.
       await refused({
         receipts: [row("cccccccc-3333-4333-8333-333333333333", 300, { kind: "nonsense" })],
+      });
+      await refused({
+        receipts: [
+          row("cccccccc-3333-4333-8333-333333333333", 300, {
+            kind: "dispatch",
+            outcome: "applied",
+          }),
+        ],
       });
       await refused({
         receipts: [
@@ -1222,10 +1250,46 @@ describe("desktop session transport", () => {
       });
     });
 
+    it("refuses impossible Recent windows including an early lookahead", async () => {
+      await refused({ runWindowApplied: 0, receipts: [] });
+      await refused({ runWindowApplied: 201 });
+      await refused({ moreRunsExist: true, runsVerifiedExcludedInWindow: 1 });
+      const full = page({ runWindowApplied: 3, moreRunsExist: true, runsVerifiedExcludedInWindow: 1 });
+      invokeMock.mockResolvedValue(full);
+      await expect(recentReceipts(3)).resolves.toEqual(full);
+    });
+
     it("refuses counts outside the u32 the daemon counts in", async () => {
       await refused({ runsUnconfirmedInWindow: 4_294_967_296 });
       await refused({ runWindowApplied: 4_294_967_296 });
+      for (const value of [
+        undefined,
+        null,
+        "1",
+        true,
+        -1,
+        0.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        4_294_967_296,
+      ]) {
+        await refused({ runsVerifiedExcludedInWindow: value });
+      }
       await refused({ moreRunsExist: "yes" });
+    });
+
+    it("refuses selected-window counts whose aggregate exceeds the applied window", async () => {
+      await refused({
+        runWindowApplied: 4,
+        runsInFlightInWindow: 1,
+        runsUnconfirmedInWindow: 1,
+        runsVerifiedExcludedInWindow: 1,
+      });
+      await refused({
+        receipts: [],
+        runWindowApplied: 1,
+        runsVerifiedExcludedInWindow: 2,
+      });
     });
 
     it("refuses a page with a key the daemon does not send", async () => {

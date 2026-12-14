@@ -82,9 +82,13 @@ function renderInstant(value: number): string {
     : "time not renderable";
 }
 
-/** Runs in the window that recorded no Receipt. */
+/** Runs in the window that do not produce a visible Receipt row. */
 function windowRuns(page: RecentReceiptPage): number {
-  return page.runsInFlightInWindow + page.runsUnconfirmedInWindow;
+  return (
+    page.runsInFlightInWindow +
+    page.runsUnconfirmedInWindow +
+    page.runsVerifiedExcludedInWindow
+  );
 }
 
 /** What the reading covered, in the daemon's own terms.
@@ -92,27 +96,34 @@ function windowRuns(page: RecentReceiptPage): number {
  *  Every number here is a number the page carries. The window is over RUNS, so
  *  "more" is about Runs and never claims another Receipt exists -- an older Run
  *  that recorded none sets the same flag. The two receiptless counts are stated
- *  separately because a live lease and an expired one are two conditions, and
+ *  separately because recorded-open and unconfirmed are two conditions, and
  *  because a bool where the page has a count throws away what it knows. */
 function describeReading(page: RecentReceiptPage): string {
   const receipts = `${page.receipts.length} ${page.receipts.length === 1 ? "Receipt" : "Receipts"}`;
   const clauses = [
-    `this reading covered the ${page.runWindowApplied} most recent Runs and found ${receipts}`,
+    `Beacon checked up to ${page.runWindowApplied} recent ${page.runWindowApplied === 1 ? "Run" : "Runs"} and found ${receipts} for checks and preflights`,
   ];
   if (page.runsUnconfirmedInWindow > 0) {
     clauses.push(
-      `${page.runsUnconfirmedInWindow} ended without one`,
+      `${page.runsUnconfirmedInWindow} ended without a Receipt`,
     );
   }
   if (page.runsInFlightInWindow > 0) {
-    clauses.push(`${page.runsInFlightInWindow} ${page.runsInFlightInWindow === 1 ? "is" : "are"} still running`);
+    clauses.push(`${page.runsInFlightInWindow} recorded as open`);
+  }
+  if (page.runsVerifiedExcludedInWindow > 0) {
+    clauses.push(
+      page.runsVerifiedExcludedInWindow === 1
+        ? "1 recent Run is verified but not shown in this view"
+        : `${page.runsVerifiedExcludedInWindow} recent Runs are verified but not shown in this view`,
+    );
   }
   // Runs, not Receipts. Whether an older Receipt exists is not something this
   // reading established.
   if (page.moreRunsExist) {
-    clauses.push("older Runs exist");
+    clauses.push("Older Runs exist");
   }
-  return `${clauses.join("; ")}.`;
+  return `${clauses.join(". ")}.`;
 }
 
 /** Briefing's recent Receipts — BLUEPRINT:171's item, across every Run kind.
@@ -120,8 +131,8 @@ function describeReading(page: RecentReceiptPage): string {
  *  One Workspace-scoped Query answers this now. The Project-scoped fan-out this
  *  replaced made Briefing choose which Projects to open, in what order, how
  *  many rows to hold and how to merge them; this component renders what one
- *  reading answered and adds nothing to it -- no sort, no cap, no count of its
- *  own. See `docs/implementation/phase-1-recent-receipts-query.md`.
+ *  reading answered in server order. The five-row display limit never
+ *  changes the per-window totals. See `docs/implementation/phase-1-recent-receipts-query.md`.
  *
  *  Every row states the kind of Run, the outcome exactly as recorded, the Run
  *  it belongs to, and when it started. It never upgrades an outcome: nothing
@@ -163,9 +174,8 @@ export function BriefingReceipts({
         Recent Receipts
       </h2>
       <p className={styles.body}>
-        An immutable account of what each Run did. Preflight establishes whether execution would be
-        admissible and runs no check; an execution Receipt records that the Declared Checks ran, not
-        that they passed.
+        Preflight checks whether commands can run. A completed execution means the checks ran.
+        Only individual results tell you whether the checks passed.
       </p>
 
       {failure ? (
@@ -183,7 +193,7 @@ export function BriefingReceipts({
               older Runs may exist beyond it. Only a reading that saw every Run
               and found no Receipt has earned the absolute sentence. */}
           {page.moreRunsExist || windowRuns(page) > 0
-            ? "No Receipts among the Runs in this reading."
+            ? "No check Receipts to display."
             : "No Receipts yet."}
         </p>
       ) : (

@@ -29,6 +29,7 @@ function page(overrides: Partial<RecentReceiptPage> = {}): RecentReceiptPage {
     receipts: [],
     runsInFlightInWindow: 0,
     runsUnconfirmedInWindow: 0,
+    runsVerifiedExcludedInWindow: 0,
     runWindowApplied: 50,
     moreRunsExist: false,
     ...overrides,
@@ -91,20 +92,20 @@ it("never says a Declared Check passed", async () => {
   const upgrades = (row.textContent ?? "").match(/passed|succeeded|success/gi) ?? [];
   expect(upgrades).toHaveLength(1);
   expect(row.textContent).toMatch(/this does not say they passed/);
-  expect(screen.getByText(/records that the Declared Checks ran, not that they passed/)).toBeVisible();
+  expect(screen.getByText(/Only individual results tell you whether the checks passed/)).toBeVisible();
 });
 
 it("states every count the reading carries, not a bare 'and more'", async () => {
   // The page knows how many Runs it walked, how many recorded no Receipt, how
-  // many are still running, and whether older Runs exist. A bool where the page
-  // has a count throws away what the daemon measured.
+  // many are recorded as open, and whether Older Runs exist. A bool where the
+  // page has a count throws away what the daemon measured.
   render(
     <BriefingReceipts
       page={page({
         receipts: [preflight("aaaaaaaa-1111-4111-8111-111111111111", 100, "verified")],
         runWindowApplied: 50,
         runsUnconfirmedInWindow: 3,
-        runsInFlightInWindow: 2,
+        runsInFlightInWindow: 46,
         moreRunsExist: true,
       })}
       loading={false}
@@ -115,14 +116,14 @@ it("states every count the reading carries, not a bare 'and more'", async () => 
     />,
   );
 
-  const reading = screen.getByText(/this reading covered the 50 most recent Runs/);
+  const reading = screen.getByText(/up to 50 recent Runs/);
   expect(reading).toBeVisible();
   expect(reading.textContent).toMatch(/found 1 Receipt/);
-  expect(reading.textContent).toMatch(/3 ended without one/);
-  expect(reading.textContent).toMatch(/2 are still running/);
+  expect(reading.textContent).toMatch(/3 ended without a Receipt/);
+  expect(reading.textContent).toMatch(/46 recorded as open/);
   // Runs, not Receipts: whether another RECEIPT exists is not something this
   // reading established, and an older receiptless Run sets the same flag.
-  expect(reading.textContent).toMatch(/older Runs exist/);
+  expect(reading.textContent).toMatch(/Older Runs exist/);
   expect(reading.textContent).not.toMatch(/more Receipts/);
 });
 
@@ -138,20 +139,18 @@ it("omits the counts it does not have rather than printing zeros", async () => {
     />,
   );
 
-  const reading = screen.getByText(/this reading covered the 50 most recent Runs/);
-  expect(reading.textContent).toMatch(/found 1 Receipt\./);
-  expect(reading.textContent).not.toMatch(/ended without one/);
-  expect(reading.textContent).not.toMatch(/still running/);
-  expect(reading.textContent).not.toMatch(/older Runs exist/);
+  const reading = screen.getByText(/up to 50 recent Runs/);
+  expect(reading.textContent).toMatch(/found 1 Receipt for checks and preflights\./);
+  expect(reading.textContent).not.toMatch(/ended without a Receipt/);
+  expect(reading.textContent).not.toMatch(/recorded as open/);
+  expect(reading.textContent).not.toMatch(/verified but not shown/);
+  expect(reading.textContent).not.toMatch(/Older Runs exist/);
 });
 
-it("does not call an empty window an empty Workspace", async () => {
-  // The honest-absence case: the window found no Receipts, and it saw Runs that
-  // recorded none plus older Runs beyond it. "No Receipts yet" would be an
-  // absolute claim this reading did not earn.
-  render(
+it("discloses verified exclusions without turning an exclusion-only window into an empty Workspace", async () => {
+  const { rerender } = render(
     <BriefingReceipts
-      page={page({ receipts: [], runsUnconfirmedInWindow: 4, moreRunsExist: true })}
+      page={page({ receipts: [], runsVerifiedExcludedInWindow: 1 })}
       loading={false}
       failure=""
       disabled={false}
@@ -160,12 +159,109 @@ it("does not call an empty window an empty Workspace", async () => {
     />,
   );
 
-  expect(screen.getByText("No Receipts among the Runs in this reading.")).toBeVisible();
+  expect(screen.getByText("No check Receipts to display.")).toBeVisible();
   expect(screen.queryByText("No Receipts yet.")).toBeNull();
-  const reading = screen.getByText(/this reading covered the 50 most recent Runs/);
+  let reading = screen.getByText(/up to 50 recent Runs/);
+  expect(reading.textContent).toContain("1 recent Run is verified but not shown in this view.");
+  expect(reading.textContent).not.toMatch(/dispatch|success|succeeded/i);
+
+  rerender(
+    <BriefingReceipts
+      page={page({ receipts: [], runsVerifiedExcludedInWindow: 2 })}
+      loading={false}
+      failure=""
+      disabled={false}
+      onRefresh={vi.fn()}
+      onOpenProject={vi.fn()}
+    />,
+  );
+  reading = screen.getByText(/up to 50 recent Runs/);
+  expect(reading.textContent).toContain("2 recent Runs are verified but not shown in this view.");
+});
+
+it("renders mixed check rows, recorded-open, unconfirmed, and verified exclusions without inferring outcomes", async () => {
+  const { container } = render(
+    <BriefingReceipts
+      page={page({
+        receipts: [
+          execution("cccccccc-3333-4333-8333-333333333333", 300, "completed"),
+          preflight("aaaaaaaa-1111-4111-8111-111111111111", 100, "verified"),
+        ],
+        runsUnconfirmedInWindow: 1,
+        runsInFlightInWindow: 1,
+        runsVerifiedExcludedInWindow: 2,
+      })}
+      loading={false}
+      failure=""
+      disabled={false}
+      onRefresh={vi.fn()}
+      onOpenProject={vi.fn()}
+    />,
+  );
+
+  const list = screen.getByRole("list", { name: "Recent Receipts" });
+  expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+  const reading = screen.getByText(/up to 50 recent Runs/);
+  expect(reading.textContent).toContain("found 2 Receipts");
+  expect(reading.textContent).toContain("1 ended without a Receipt");
+  expect(reading.textContent).toContain("1 recorded as open");
+  expect(reading.textContent).toContain("2 recent Runs are verified but not shown in this view");
+  expect(reading.textContent).not.toMatch(/still running|dispatch|success|succeeded/i);
+  await expectNoWcagViolations(container);
+});
+
+it("caps displayed receipts at five independently of verified exclusions", async () => {
+  const sixReceipts = [
+    execution("66666666-6666-4666-8666-666666666666", 600, "completed"),
+    execution("55555555-5555-4555-8555-555555555555", 500, "completed"),
+    preflight("44444444-4444-4444-8444-444444444444", 400, "verified"),
+    preflight("33333333-3333-4333-8333-333333333333", 300, "verified"),
+    preflight("22222222-2222-4222-8222-222222222222", 200, "verified"),
+    preflight("11111111-1111-4111-8111-111111111111", 100, "verified"),
+  ];
+  const { container } = render(
+    <BriefingReceipts
+      page={page({ receipts: sixReceipts, runsVerifiedExcludedInWindow: 1 })}
+      loading={false}
+      failure=""
+      disabled={false}
+      onRefresh={vi.fn()}
+      onOpenProject={vi.fn()}
+    />,
+  );
+
+  const list = screen.getByRole("list", { name: "Recent Receipts" });
+  expect(within(list).getAllByRole("listitem")).toHaveLength(5);
+  expect(
+    screen.getByText(/Showing the 5 most recent of 6 in this reading\./),
+  ).toBeVisible();
+  const reading = screen.getByText(/up to 50 recent Runs/);
+  expect(reading.textContent).toContain("found 6 Receipts");
+  expect(reading.textContent).toContain("1 recent Run is verified but not shown in this view.");
+  await expectNoWcagViolations(container);
+});
+
+it("does not call an empty window an empty Workspace", async () => {
+  // The honest-absence case: the window found no Receipts, and it saw Runs that
+  // recorded none plus older Runs beyond it. "No Receipts yet" would be an
+  // absolute claim this reading did not earn.
+  render(
+    <BriefingReceipts
+      page={page({ receipts: [], runsUnconfirmedInWindow: 50, moreRunsExist: true })}
+      loading={false}
+      failure=""
+      disabled={false}
+      onRefresh={vi.fn()}
+      onOpenProject={vi.fn()}
+    />,
+  );
+
+  expect(screen.getByText("No check Receipts to display.")).toBeVisible();
+  expect(screen.queryByText("No Receipts yet.")).toBeNull();
+  const reading = screen.getByText(/up to 50 recent Runs/);
   expect(reading.textContent).toMatch(/found 0 Receipts/);
-  expect(reading.textContent).toMatch(/4 ended without one/);
-  expect(reading.textContent).toMatch(/older Runs exist/);
+  expect(reading.textContent).toMatch(/50 ended without a Receipt/);
+  expect(reading.textContent).toMatch(/Older Runs exist/);
 });
 
 it("earns the absolute empty sentence only when the window saw every Run", async () => {
@@ -181,7 +277,7 @@ it("earns the absolute empty sentence only when the window saw every Run", async
   );
 
   expect(screen.getByText("No Receipts yet.")).toBeVisible();
-  expect(screen.queryByText("No Receipts among the Runs in this reading.")).toBeNull();
+  expect(screen.queryByText("No check Receipts to display.")).toBeNull();
 });
 
 it("keeps loading, empty and failed apart, and stays accessible", async () => {
@@ -189,7 +285,7 @@ it("keeps loading, empty and failed apart, and stays accessible", async () => {
   const onRefresh = vi.fn();
   const { container, rerender } = render(
     <BriefingReceipts
-      page={null}
+      page={page({ runsVerifiedExcludedInWindow: 1 })}
       loading
       failure=""
       disabled={false}
@@ -199,10 +295,11 @@ it("keeps loading, empty and failed apart, and stays accessible", async () => {
   );
   expect(screen.getByText("Loading Receipts")).toBeVisible();
   expect(screen.queryByText("No Receipts yet.")).toBeNull();
+  expect(screen.queryByText(/verified but not shown/)).toBeNull();
 
   rerender(
     <BriefingReceipts
-      page={null}
+      page={page({ runsVerifiedExcludedInWindow: 1 })}
       loading={false}
       failure="Beacon could not read recent Run and Receipt state."
       disabled={false}
@@ -213,6 +310,7 @@ it("keeps loading, empty and failed apart, and stays accessible", async () => {
   // A read that failed is not a Workspace with no Receipts.
   expect(screen.getByText(/could not be read/)).toBeVisible();
   expect(screen.queryByText("No Receipts yet.")).toBeNull();
+  expect(screen.queryByText(/verified but not shown/)).toBeNull();
 
   rerender(
     <BriefingReceipts
@@ -228,6 +326,50 @@ it("keeps loading, empty and failed apart, and stays accessible", async () => {
   expect(onRefresh).toHaveBeenCalledTimes(1);
 
   await expectNoWcagViolations(container);
+});
+
+it("keeps Refresh disabled while busy or loading and keyboard-operable otherwise", async () => {
+  const user = userEvent.setup();
+  const onRefresh = vi.fn();
+  const { rerender } = render(
+    <BriefingReceipts
+      page={page()}
+      loading={false}
+      failure=""
+      disabled
+      onRefresh={onRefresh}
+      onOpenProject={vi.fn()}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Refresh Receipts" })).toBeDisabled();
+
+  rerender(
+    <BriefingReceipts
+      page={page()}
+      loading
+      failure=""
+      disabled={false}
+      onRefresh={onRefresh}
+      onOpenProject={vi.fn()}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Refreshing…" })).toBeDisabled();
+
+  rerender(
+    <BriefingReceipts
+      page={page()}
+      loading={false}
+      failure=""
+      disabled={false}
+      onRefresh={onRefresh}
+      onOpenProject={vi.fn()}
+    />,
+  );
+  const ready = screen.getByRole("button", { name: "Refresh Receipts" });
+  ready.focus();
+  expect(ready).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(onRefresh).toHaveBeenCalledTimes(1);
 });
 
 it("does not take the panel down on an instant it cannot render", async () => {
