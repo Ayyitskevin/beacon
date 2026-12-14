@@ -479,3 +479,473 @@ it("C7.VIEW.THE_DECODER_SPY_OBSERVES_A_REAL_READ: the instrument works before it
     decode.mockRestore();
   }
 });
+
+it("C7.FIND.LITERAL_CASE_INSENSITIVE_NAVIGATION_AND_COPYABILITY: finds repeated matches, reveals current, keeps preview usable", async () => {
+  const user = userEvent.setup();
+  const doc =
+    "# Outcome\n\nCorrection: starts at [10:30] (a.m.).\n" +
+    "Second CORRECTION with <em>literal</em> tag.\n" +
+    "Final correction line.\n";
+  const previewClick = vi.fn();
+  const scrollIntoView = vi.fn();
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = scrollIntoView;
+
+  try {
+    invokeMock.mockResolvedValue(reply(doc));
+    render(
+      <OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })}>
+        <button type="button" onClick={previewClick}>
+          Existing preview action
+        </button>
+      </OutcomeCandidateDocument>,
+    );
+
+    expect(screen.queryByLabelText("Find in candidate document")).toBeNull();
+    await view(user);
+    await screen.findByText(doc, { collapseWhitespace: false, trim: false });
+
+    const input = screen.getByLabelText("Find in candidate document");
+    const prevBtn = screen.getByRole("button", { name: "Previous match" });
+    const nextBtn = screen.getByRole("button", { name: "Next match" });
+    const clearBtn = screen.getByRole("button", { name: "Clear find" });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeDisabled();
+    expect(clearBtn).toBeDisabled();
+
+    // Case-insensitive repeated literal matches + exact text preserved + no HTML injection.
+    await user.type(input, "correction");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3");
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("em")).toBeNull();
+
+    const pre = screen.getByLabelText("Stored candidate text");
+    expect(pre.textContent).toBe(doc);
+    const marks = pre.querySelectorAll("mark");
+    expect(marks).toHaveLength(3);
+    expect(marks[0]).toHaveAttribute("data-match-state", "current");
+    expect(marks[0].textContent).toBe("Correction");
+    // jsdom has no line layout. Check that the document reserves context around
+    // the active mark without asking the outer page to center it.
+    expect(input).toHaveFocus();
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(marks[0]);
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "nearest", inline: "nearest" });
+    expect(getComputedStyle(pre).scrollPaddingBlock).toBe("25%");
+
+    // Next button + Enter wrap around; Previous button + Shift+Enter wrap backward.
+    await user.click(nextBtn);
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 3");
+    expect(pre.querySelectorAll("mark")[1]).toHaveAttribute("data-match-state", "current");
+    expect(pre.querySelectorAll("mark")[1].textContent).toBe("CORRECTION");
+
+    input.focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("3 of 3");
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3");
+    await user.keyboard("{Shift>}{Enter}{/Shift}");
+    expect(screen.getByRole("status")).toHaveTextContent("3 of 3");
+    expect(input).toHaveFocus();
+    await user.click(prevBtn);
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 3");
+
+    // Existing sibling preview child remains usable during active search.
+    await user.click(screen.getByRole("button", { name: "Existing preview action" }));
+    expect(previewClick).toHaveBeenCalledTimes(1);
+
+    // Literal regex metacharacters match literally rather than as regex syntax.
+    await user.clear(input);
+    await user.type(input, "[[10:30] (a.m.)");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+    expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("[10:30] (a.m.)");
+    expect(pre.textContent).toBe(doc);
+
+    // Nonmatching search shows "No matches" and disables navigation while keeping text intact.
+    await user.clear(input);
+    await user.type(input, "absent-term");
+    expect(screen.getByRole("status")).toHaveTextContent("No matches");
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeDisabled();
+    expect(pre.querySelectorAll("mark")).toHaveLength(0);
+    expect(pre.textContent).toBe(doc);
+
+    // Clear find resets query and highlights.
+    await user.click(clearBtn);
+    expect(input).toHaveValue("");
+    expect(clearBtn).toBeDisabled();
+    expect(pre.querySelectorAll("mark")).toHaveLength(0);
+    expect(pre.textContent).toBe(doc);
+
+    // Escape clears active find query from keyboard.
+    await user.type(input, "correction");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3");
+    await user.keyboard("{Escape}");
+    expect(input).toHaveValue("");
+    expect(pre.querySelectorAll("mark")).toHaveLength(0);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
+
+it("C7.FIND.CLEARS_ON_IDENTITY_CHANGE: switching candidates clears prior find query and highlights", async () => {
+  const user = userEvent.setup();
+  const docA = "Candidate A correction note.\n";
+  const docB = "Candidate B correction note.\n";
+  const receiptA = held({ candidateContentBytes: byteLength(docA) });
+  const receiptB = held({
+    manifestId: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+    manifestDigest: {
+      algorithm: "sha256",
+      canonicalizer: "beacon.outcome.manifest.v2",
+      value: "e".repeat(64),
+    },
+    candidateContentBytes: byteLength(docB),
+  });
+
+  invokeMock
+    .mockResolvedValueOnce(reply(docA))
+    .mockResolvedValueOnce(
+      reply(docB, {
+        manifestId: receiptB.manifestId,
+        manifestDigest: receiptB.manifestDigest,
+      }),
+    );
+
+  const rendered = render(<OutcomeCandidateDocument receipt={receiptA} />);
+  await view(user);
+  await screen.findByText(docA, { collapseWhitespace: false, trim: false });
+
+  const inputA = screen.getByLabelText("Find in candidate document");
+  await user.type(inputA, "correction");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+
+  rendered.rerender(<OutcomeCandidateDocument receipt={receiptB} />);
+  expect(screen.queryByLabelText("Find in candidate document")).toBeNull();
+
+  await view(user);
+  await screen.findByText(docB, { collapseWhitespace: false, trim: false });
+  const inputB = screen.getByLabelText("Find in candidate document");
+  expect(inputB).toHaveValue("");
+  expect(screen.getByLabelText("Stored candidate text").querySelectorAll("mark")).toHaveLength(0);
+});
+
+it("C7.FIND.BOUNDED_RENDERING_AND_WCAG: caps DOM marks on large repeated input and stays accessible", async () => {
+  const user = userEvent.setup();
+  const largeDoc = "Correction item.\n".repeat(1_250);
+  invokeMock.mockResolvedValue(reply(largeDoc));
+
+  render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(largeDoc) })} />);
+  await view(user);
+  await screen.findByLabelText("Stored candidate text");
+
+  const input = screen.getByLabelText("Find in candidate document");
+  await user.type(input, "correction");
+
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1000+ (showing first 1000)");
+  const pre = screen.getByLabelText("Stored candidate text");
+  expect(pre.textContent).toBe(largeDoc);
+  const marksAtStart = pre.querySelectorAll("mark");
+  expect(marksAtStart.length).toBeGreaterThan(0);
+  expect(marksAtStart.length).toBeLessThanOrEqual(200);
+  expect(pre.querySelectorAll('mark[data-match-state="current"]')).toHaveLength(1);
+
+  // Wrapping backward to match 1000 keeps the current match highlighted inside the bounded window.
+  await user.click(screen.getByRole("button", { name: "Previous match" }));
+  expect(screen.getByRole("status")).toHaveTextContent("1000 of 1000+ (showing first 1000)");
+  expect(pre.textContent).toBe(largeDoc);
+  expect(pre.querySelectorAll("mark").length).toBeLessThanOrEqual(200);
+  expect(pre.querySelectorAll('mark[data-match-state="current"]')).toHaveLength(1);
+
+  await expectNoWcag22Violations(document.body);
+});
+
+it("C7.FIND.MIXED_UNICODE_EXPANSION_AND_FINAL_SIGMA: finds exact visible İ and ΟΔΟΣ with text preserved", async () => {
+  const user = userEvent.setup();
+  const doc = "İstanbul route ΟΔΟΣ 🧭 ΟΔΟΣ note.\n";
+  invokeMock.mockResolvedValue(reply(doc));
+
+  render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+  await view(user);
+  await screen.findByText(doc, { collapseWhitespace: false, trim: false });
+
+  const input = screen.getByLabelText("Find in candidate document");
+  const pre = screen.getByLabelText("Stored candidate text");
+
+  // Context-sensitive final sigma (ΟΔΟΣ -> οδος) must match even when İ expands UTF-16 length.
+  await user.type(input, "ΟΔΟΣ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.textContent).toBe(doc);
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΟΔΟΣ");
+
+  await user.click(screen.getByRole("button", { name: "Next match" }));
+  expect(screen.getByRole("status")).toHaveTextContent("2 of 2");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΟΔΟΣ");
+
+  // Lowercase final-sigma query also matches uppercase ΟΔΟΣ.
+  await user.clear(input);
+  await user.type(input, "οδος");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.textContent).toBe(doc);
+
+  // Expanding character İ matches literally and preserves exact textContent.
+  await user.clear(input);
+  await user.type(input, "İ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("İ");
+  expect(pre.textContent).toBe(doc);
+
+  // Text after both İ and surrogate pair 🧭 maps to exact original offsets.
+  await user.clear(input);
+  await user.type(input, "NOTE");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("note");
+  expect(pre.textContent).toBe(doc);
+});
+
+it("C7.FIND.FINAL_SIGMA_LITERAL_PARTIAL: uppercase prefix ΚΟΣ and case variants match ΚΟΣΜΟΣ alongside İ", async () => {
+  const user = userEvent.setup();
+  const doc = "İstanbul ΚΟΣΜΟΣ and κοσμος note.\n";
+  invokeMock.mockResolvedValue(reply(doc));
+
+  render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+  await view(user);
+  await screen.findByText(doc, { collapseWhitespace: false, trim: false });
+
+  const input = screen.getByLabelText("Find in candidate document");
+  const pre = screen.getByLabelText("Stored candidate text");
+
+  // Literal uppercase prefix ΚΟΣ must match both ΚΟΣΜΟΣ and κοσμος despite final-sigma folding.
+  await user.type(input, "ΚΟΣ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΚΟΣ");
+  expect(pre.textContent).toBe(doc);
+
+  await user.click(screen.getByRole("button", { name: "Next match" }));
+  expect(screen.getByRole("status")).toHaveTextContent("2 of 2");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("κοσ");
+  expect(pre.textContent).toBe(doc);
+
+  // Lowercase final-sigma query κος and full-word ΚΟΣΜΟΣ both match cleanly with İ preserved.
+  await user.clear(input);
+  await user.type(input, "κος");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.textContent).toBe(doc);
+
+  await user.clear(input);
+  await user.type(input, "ΚΟΣΜΟΣ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 2");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΚΟΣΜΟΣ");
+  expect(pre.textContent).toBe(doc);
+
+  await user.clear(input);
+  await user.type(input, "İ");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("İ");
+  expect(pre.textContent).toBe(doc);
+});
+
+it("C7.FIND.REMOUNTS_HIGHLIGHT_SUBTREE_ON_PREFIX_AND_WINDOW_CHANGES: replaces the inline highlight container across prefix narrowing, window shifts, and clear", async () => {
+  const user = userEvent.setup();
+  const doc =
+    "Section summary: status records.\n" +
+    "Correction: the workshop starts at 10:30 a.m.; update notes to use the corrected time.\n" +
+    "Rulings and Proposal lineage: absent reason is cited at this boundary.\n" +
+    "Manifest digest sha256 sequence lines.\n".repeat(60);
+
+  invokeMock.mockResolvedValue(reply(doc));
+  render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+  await view(user);
+  const pre = await screen.findByLabelText("Stored candidate text");
+  expect(pre.firstElementChild).toBeNull();
+
+  const input = screen.getByLabelText("Find in candidate document");
+
+  // Single-character prefix "s" exceeds the 200-mark window cap and wraps highlighted content in a span.
+  await user.type(input, "s");
+  expect(pre.querySelectorAll("mark")).toHaveLength(200);
+  const spanAtS = pre.firstElementChild;
+  expect(spanAtS?.tagName).toBe("SPAN");
+
+  // Wrapping backward shifts the 200-mark window and must remount the highlight container.
+  await user.click(screen.getByRole("button", { name: "Previous match" }));
+  const spanAtShiftedWindow = pre.firstElementChild;
+  expect(spanAtShiftedWindow?.tagName).toBe("SPAN");
+  expect(spanAtShiftedWindow).not.toBe(spanAtS);
+  expect(pre.textContent).toBe(doc);
+
+  // Narrowing the prefix to "start" remounts the highlight container again and leaves only one mark.
+  await user.type(input, "tart");
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  const spanAtStart = pre.firstElementChild;
+  expect(spanAtStart?.tagName).toBe("SPAN");
+  expect(spanAtStart).not.toBe(spanAtShiftedWindow);
+  expect(spanAtStart).not.toBe(spanAtS);
+  const marksAtStart = pre.querySelectorAll("mark");
+  expect(marksAtStart).toHaveLength(1);
+  expect(marksAtStart[0]).toHaveAttribute("data-match-state", "current");
+  expect(marksAtStart[0].textContent).toBe("start");
+  expect(pre.textContent).toBe(doc);
+  expect(invokeMock).toHaveBeenCalledTimes(1);
+
+  // Narrowing to a non-matching query removes the highlight wrapper and restores bare document text.
+  await user.type(input, "z");
+  expect(screen.getByRole("status")).toHaveTextContent("No matches");
+  expect(pre.firstElementChild).toBeNull();
+  expect(pre.querySelectorAll("mark")).toHaveLength(0);
+  expect(pre.textContent).toBe(doc);
+});
+
+it("C7.FIND.REMOUNTS_HIGHLIGHT_SUBTREE_ON_ACTIVE_MATCH_STEP: replaces the inline highlight container on in-window Previous/Next steps while preserving pre, focus, and scroll", async () => {
+  const user = userEvent.setup();
+  const doc =
+    "## 1. Mission identity\n| Mission | Workshop facilitation brief |\n\n" +
+    "## 2. Success conditions\nA workshop briefing is retained.\n\n" +
+    "## 6. Unfinished work\nCorrection: the workshop starts at 10:30 a.m.\n";
+  const scrollIntoView = vi.fn();
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = scrollIntoView;
+
+  try {
+    invokeMock.mockResolvedValue(reply(doc));
+    render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+    await view(user);
+    const pre = await screen.findByLabelText("Stored candidate text");
+
+    const input = screen.getByLabelText("Find in candidate document");
+    const prevBtn = screen.getByRole("button", { name: "Previous match" });
+    const nextBtn = screen.getByRole("button", { name: "Next match" });
+
+    await user.type(input, "workshop");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3");
+    const spanAt1 = pre.firstElementChild;
+    expect(spanAt1?.tagName).toBe("SPAN");
+    expect(pre.querySelectorAll("mark")[0]).toHaveAttribute("data-match-state", "current");
+
+    // Previous wraps 1 -> 3 within the same window: must remount the span, keep <pre> & button focus, and scroll.
+    prevBtn.focus();
+    scrollIntoView.mockClear();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("3 of 3");
+    expect(prevBtn).toHaveFocus();
+    expect(screen.getByLabelText("Stored candidate text")).toBe(pre);
+    const spanAt3 = pre.firstElementChild;
+    expect(spanAt3?.tagName).toBe("SPAN");
+    expect(spanAt3).not.toBe(spanAt1);
+    expect(pre.querySelectorAll("mark")[2]).toHaveAttribute("data-match-state", "current");
+    expect(pre.querySelectorAll('mark[data-match-state="current"]')).toHaveLength(1);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+    // Next wraps 3 -> 1, then steps 1 -> 2 -> 3: each active-match transition remounts the span cleanly.
+    nextBtn.focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3");
+    expect(nextBtn).toHaveFocus();
+    const spanBackAt1 = pre.firstElementChild;
+    expect(spanBackAt1).not.toBe(spanAt3);
+    expect(pre.querySelectorAll("mark")[0]).toHaveAttribute("data-match-state", "current");
+
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 3");
+    const spanAt2 = pre.firstElementChild;
+    expect(spanAt2).not.toBe(spanBackAt1);
+    expect(pre.querySelectorAll("mark")[1]).toHaveAttribute("data-match-state", "current");
+
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("3 of 3");
+    const spanBackAt3 = pre.firstElementChild;
+    expect(spanBackAt3).not.toBe(spanAt2);
+    expect(pre.querySelectorAll("mark")[2]).toHaveAttribute("data-match-state", "current");
+    expect(pre.textContent).toBe(doc);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    // Single-match query: stepping leaves currentMatchIndex unchanged (0), so no redundant remount occurs.
+    await user.clear(input);
+    await user.type(input, "10:30");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+    const spanSingle = pre.firstElementChild;
+    await user.click(nextBtn);
+    expect(pre.firstElementChild).toBe(spanSingle);
+    expect(pre.textContent).toBe(doc);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
+
+it("C7.FIND.CLEAR_RESTORES_FOCUS_TO_INPUT: keyboard and pointer Clear find keep the empty input focused for immediate typing", async () => {
+  const user = userEvent.setup();
+  const doc =
+    "Workshop correction: the workshop starts at 10:30 a.m., not 10:00 a.m.\n" +
+    "ΚΟΣΜΟΣ is the workshop reference.\n";
+  const scrollIntoView = vi.fn();
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = scrollIntoView;
+
+  try {
+    invokeMock.mockResolvedValue(reply(doc));
+    render(
+      <OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })}>
+        <button type="button">Existing preview action</button>
+      </OutcomeCandidateDocument>,
+    );
+    await view(user);
+    const pre = await screen.findByLabelText("Stored candidate text");
+
+    const input = screen.getByLabelText("Find in candidate document");
+    const prevBtn = screen.getByRole("button", { name: "Previous match" });
+    const nextBtn = screen.getByRole("button", { name: "Next match" });
+    const clearBtn = screen.getByRole("button", { name: "Clear find" });
+    const previewBtn = screen.getByRole("button", { name: "Existing preview action" });
+
+    // Enter on Clear find clears highlights, disables Clear find, and restores focus to the input.
+    await user.type(input, "10:30 a.m.");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+    await user.tab();
+    expect(prevBtn).toHaveFocus();
+    await user.tab();
+    expect(nextBtn).toHaveFocus();
+    await user.tab();
+    expect(clearBtn).toHaveFocus();
+
+    scrollIntoView.mockClear();
+    await user.keyboard("{Enter}");
+    expect(input).toHaveValue("");
+    expect(clearBtn).toBeDisabled();
+    expect(pre.querySelectorAll("mark")).toHaveLength(0);
+    expect(pre.textContent).toBe(doc);
+    expect(input).toHaveFocus();
+    expect(scrollIntoView).not.toHaveBeenCalled();
+
+    // Immediate typing without re-focusing enters the new query into Find.
+    await user.keyboard("ΚΟΣΜΟΣ");
+    expect(input).toHaveValue("ΚΟΣΜΟΣ");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+    expect(pre.querySelector('mark[data-match-state="current"]')?.textContent).toBe("ΚΟΣΜΟΣ");
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+
+    // Space on Clear find also leaves the input empty, focused, and keeps Tab order anchored at Find.
+    await user.tab();
+    await user.tab();
+    await user.tab();
+    expect(clearBtn).toHaveFocus();
+    await user.keyboard(" ");
+    expect(input).toHaveValue("");
+    expect(clearBtn).toBeDisabled();
+    expect(input).toHaveFocus();
+    await user.tab();
+    expect(previewBtn).toHaveFocus();
+
+    // Pointer Clear find and Escape both leave the empty input focused.
+    await user.type(input, "10:30");
+    await user.click(clearBtn);
+    expect(input).toHaveValue("");
+    expect(clearBtn).toBeDisabled();
+    expect(input).toHaveFocus();
+
+    await user.keyboard("10:00{Escape}");
+    expect(input).toHaveValue("");
+    expect(input).toHaveFocus();
+    expect(pre.querySelectorAll("mark")).toHaveLength(0);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
