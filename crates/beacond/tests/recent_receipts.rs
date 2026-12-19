@@ -636,6 +636,49 @@ fn recent_a_unconfirmed_dispatch_ending_before_start_is_invalid() {
 }
 
 #[test]
+fn recent_a_dispatch_keeps_the_exact_stored_run_key() {
+    let fixture = enrolled("recent-a-run-key");
+    let project = fixture.project("Dispatch keys");
+    let id = fixture.run(project, "proposal_dispatch", "unconfirmed", 10, None);
+    assert_eq!(
+        fixture.recent.recent(1).unwrap().runs_unconfirmed_in_window,
+        1
+    );
+
+    // SQL orders these two distinct TEXT keys independently. Parsing them as
+    // the same UUID would make the reader ask the owner about the wrong row.
+    fixture
+        .store
+        .connection()
+        .execute(
+            "INSERT INTO runs (workspace_id, id, project_id, kind, repository_revision,
+         charter_revision, state, lease_expires_at_ms, started_at_ms, ended_at_ms)
+         VALUES (?1, ?2, ?3, 'proposal_dispatch', 1, 1, 'dispatching', 100, 10, NULL)",
+            params![
+                fixture.workspace_id.to_string(),
+                id.simple().to_string(),
+                project.to_string()
+            ],
+        )
+        .unwrap();
+    for window in [1, 2] {
+        assert!(
+            matches!(
+                fixture.recent.recent(window),
+                Err(RecentReceiptError::InvalidStore)
+            ),
+            "selected noncanonical Run key, window {window}"
+        );
+    }
+
+    // When the malformed key is only lookahead it must not affect the count.
+    fixture.run(project, "proposal_dispatch", "unconfirmed", 20, None);
+    let page = fixture.recent.recent(1).unwrap();
+    assert!(page.more_runs_exist);
+    assert_eq!(page.runs_unconfirmed_in_window, 1);
+}
+
+#[test]
 fn recent_a_open_dispatch_with_terminal_event_is_invalid() {
     let fixture = enrolled("recent-a-open-event");
     let project = fixture.project("Open with terminal event");

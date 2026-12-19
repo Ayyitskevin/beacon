@@ -49,7 +49,9 @@ version and times. A preflight reports admissibility. A completed execution mean
 The result of each command establishes whether it passed.
 
 The dispatch owner checks the actual terminal Event, Receipt and Run together using the same
-version 3 and 4 replay rules as startup. It checks the Project, stored timestamps and whether
+version 3 and 4 replay rules as startup. Selected dispatch Run and Project keys must match the
+lowercase hyphenated UUIDs the writer stores. This keeps the evidence lookup on the exact
+keys the window selected. The owner checks the Project, stored timestamps and whether
 there is exactly one matching terminal Event. Open and unconfirmed dispatches require the
 corresponding receiptless state and no terminal Event. An inconsistent selected record makes the
 reading unavailable. Briefing clears any stale page and offers a refresh.

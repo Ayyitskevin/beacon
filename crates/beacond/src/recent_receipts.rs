@@ -325,8 +325,8 @@ impl StoredRun {
     fn classify(self, workspace_id: Uuid) -> Result<Classified, RecentReceiptError> {
         if self.kind == "proposal_dispatch" {
             return Ok(Classified::Dispatch(RecentDispatchRun {
-                id: parse_uuid(&self.run_id)?,
-                project_id: parse_uuid(&self.project_id)?,
+                id: parse_dispatch_key(&self.run_id)?,
+                project_id: parse_dispatch_key(&self.project_id)?,
                 started: self.started_at_ms,
                 ended: self.ended_at_ms,
                 lease_expires: self.lease_expires_at_ms,
@@ -448,6 +448,16 @@ fn parse_uuid(value: &str) -> Result<Uuid, RecentReceiptError> {
     Uuid::parse_str(value).map_err(|_| RecentReceiptError::InvalidStore)
 }
 
+// The owner looks up evidence by the UUID's canonical text. Preserve the
+// exact SQLite key selected by the window, even when parsing accepts aliases.
+fn parse_dispatch_key(value: &str) -> Result<Uuid, RecentReceiptError> {
+    let id = parse_uuid(value)?;
+    if id.to_string() != value {
+        return Err(RecentReceiptError::InvalidStore);
+    }
+    Ok(id)
+}
+
 fn nonnegative(value: i64) -> Result<u64, RecentReceiptError> {
     u64::try_from(value).map_err(|_| RecentReceiptError::InvalidStore)
 }
@@ -456,6 +466,36 @@ fn nonnegative(value: i64) -> Result<u64, RecentReceiptError> {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn dispatch_requires_the_exact_stored_project_key() {
+        let project = Uuid::from_u128(0xabcdef);
+        let classify = |project_id| {
+            StoredRun {
+                run_id: Uuid::new_v4().to_string(),
+                project_id,
+                project_name: "Project".into(),
+                kind: "proposal_dispatch".into(),
+                state: "dispatching".into(),
+                started_at_ms: 10,
+                ended_at_ms: None,
+                version: None,
+                outcome: None,
+                recorded_at_ms: None,
+                receipt_json: None,
+                lease_expires_at_ms: 20,
+            }
+            .classify(Uuid::nil())
+        };
+        assert!(matches!(
+            classify(project.to_string()),
+            Ok(Classified::Dispatch(_))
+        ));
+        assert!(matches!(
+            classify(project.to_string().to_uppercase()),
+            Err(RecentReceiptError::InvalidStore)
+        ));
+    }
 
     /// A store at the current schema, in memory, so the plan below is measured
     /// against the indexes migrations actually create.
