@@ -722,7 +722,7 @@ function ProjectRecord({
           {charter.autonomyProfile === "supervised" ? "Supervised" : "Observe"}
         </p>
         <CharterGuard />
-        <p className={classes.body}>No work has started.</p>
+        <p className={classes.body}>The Charter itself starts no work.</p>
       </section>
       <section className={classes.history} aria-label="Charter revision history">
         <details>

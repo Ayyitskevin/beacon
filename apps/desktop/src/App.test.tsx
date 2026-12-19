@@ -1111,6 +1111,13 @@ describe("Beacon desktop shell", () => {
 
     await vi.waitFor(() => expect(asked).toEqual([{ projectId: N11_B_ID }]));
     expect(await screen.findByRole("heading", { name: "Bravo Project" })).toBeVisible();
+    expect(screen.getByText("Charter revision 1")).toBeVisible();
+    expect(screen.getAllByText(N11_B_PURPOSE)[0]).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Authority envelope" })).toBeVisible();
+    expect(screen.getByText("No spend")).toBeVisible();
+    expect(screen.getByText("External effects prohibited")).toBeVisible();
+    expect(screen.queryByText(/no work has started/i)).toBeNull();
+    expect(screen.getByText("The Charter itself starts no work.")).toBeVisible();
     expect(receiptReads).toBe(readsBefore);
     await expectNoWcagViolations(container);
   });
@@ -1462,7 +1469,11 @@ describe("Beacon desktop shell", () => {
     });
     expect(await screen.findByRole("heading", { name: "Beacon Alpha" })).toBeVisible();
     expect(screen.getByText("Charter revision 1")).toBeVisible();
-    expect(screen.getByText("No work has started.")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Authority envelope" })).toBeVisible();
+    expect(screen.getByText("No spend")).toBeVisible();
+    expect(screen.getByText("External effects prohibited")).toBeVisible();
+    expect(screen.queryByText(/no work has started/i)).toBeNull();
+    expect(screen.getByText("The Charter itself starts no work.")).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "Revise Charter" }));
     const purpose = screen.getByLabelText("Purpose");
@@ -2963,6 +2974,10 @@ describe("Beacon desktop shell", () => {
     ).toBeVisible();
     // Measured through App, not through a component callback: opening read no Receipts again.
     expect(receiptReads, "N11.OPEN.NO_RECEIPT_RELOAD").toBe(readsBefore);
+    expect(screen.getByText("Charter revision 1")).toBeVisible();
+    expect(screen.getByText("No spend")).toBeVisible();
+    expect(screen.getByText("External effects prohibited")).toBeVisible();
+    expect(screen.queryByText(/no work has started/i)).toBeNull();
   });
 
   it("stays on Briefing and shows the error when the Project behind a Receipt cannot be read", async () => {
