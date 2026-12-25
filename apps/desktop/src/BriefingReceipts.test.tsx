@@ -93,6 +93,10 @@ it("never says a Declared Check passed", async () => {
   expect(upgrades).toHaveLength(1);
   expect(row.textContent).toMatch(/this does not say they passed/);
   expect(screen.getByText(/Only individual results tell you whether the checks passed/)).toBeVisible();
+  // Preflight never looks for a check's program: it can be admissible while no command can start.
+  const standing = screen.getByText(/Only individual results tell you/).textContent;
+  expect(standing).toMatch(/does not run them or confirm that they can start/);
+  expect(standing).not.toMatch(/whether commands can run/);
 });
 
 it("states every count the reading carries, not a bare 'and more'", async () => {

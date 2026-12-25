@@ -174,8 +174,9 @@ export function BriefingReceipts({
         Recent Receipts
       </h2>
       <p className={styles.body}>
-        Preflight checks whether commands can run. A completed execution means the checks ran.
-        Only individual results tell you whether the checks passed.
+        Preflight checks whether Beacon would allow the checks to run. It does not run them or
+        confirm that they can start. A completed execution means the checks ran. Only individual
+        results tell you whether the checks passed.
       </p>
 
       {failure ? (
