@@ -6548,6 +6548,36 @@ recent_a_corruption!(
 );
 
 #[test]
+fn recent_a_a_failed_event_lookup_is_a_store_failure_not_a_corrupt_store() {
+    // The dispatch owner separates "SQLite could not answer" from "the records disagree". Recent
+    // has the same two arms, and the daemon's diagnostics name them apart, so an unreadable table
+    // must not be reported as an inconsistent history.
+    let fixture = admitted_mission("recent-a-lookup-failure");
+    let (_repository, ruling_digest) = fixture.approved("recent-a-lookup-failure");
+    fixture
+        .dispatches
+        .dispatch(&ruling_digest, &content_for(NEW_BYTES))
+        .unwrap();
+    assert_eq!(
+        recent_a_query(&fixture)
+            .expect("the control reading must succeed, or this proves nothing")
+            .runs_verified_excluded_in_window,
+        1
+    );
+
+    fixture
+        .store
+        .connect()
+        .execute_batch("ALTER TABLE events RENAME TO events_out_of_reach")
+        .unwrap();
+    let refusal = recent_a_query(&fixture).unwrap_err();
+    assert!(
+        matches!(refusal, beacond::RecentReceiptError::Store(_)),
+        "a lookup SQLite could not run was reported as {refusal:?}"
+    );
+}
+
+#[test]
 fn recent_a_sql_project_must_equal_verified_receipt() {
     let fixture = admitted_mission("recent-a-project");
     let (_repository, ruling) = fixture.approved("recent-a-project");

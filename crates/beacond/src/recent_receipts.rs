@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::check_preflight::{PreflightOutcome, decode_preflight_receipt};
 use crate::declared_checks::{ExecutionSummary, decode_execution_receipt_projection};
-use crate::dispatch::{RecentDispatchRun, verify_recent_dispatches};
+use crate::dispatch::{DispatchError, RecentDispatchRun, verify_recent_dispatches};
 use crate::operator_account::{OperatorAccountError, OperatorAccountService};
 
 /// The largest Run window one reading may walk. A request above it is clamped
@@ -268,8 +268,12 @@ fn read_recent(
         }
     }
 
-    let counts = verify_recent_dispatches(connection, workspace_id, &dispatches)
-        .map_err(|_| RecentReceiptError::InvalidStore)?;
+    let counts = verify_recent_dispatches(connection, workspace_id, &dispatches).map_err(
+        |error| match error {
+            DispatchError::Store(error) => RecentReceiptError::Store(error),
+            _ => RecentReceiptError::InvalidStore,
+        },
+    )?;
     Ok(RecentReceiptPage {
         receipts,
         runs_in_flight_in_window: runs_in_flight_in_window + counts.recorded_open,
