@@ -1,7 +1,8 @@
 import { Button, makeStyles, shorthands, tokens } from "@fluentui/react-components";
 
 import { preflightOutcomeCopy } from "./preflightOutcomes";
-import type { PreflightReceipt, Recorded } from "./session";
+import type { Recorded } from "./session";
+import type { PreflightView } from "./useProjectPreflight";
 
 const useStyles = makeStyles({
   section: {
@@ -51,17 +52,19 @@ function RecordedValue({ value }: { value: Recorded<string> }) {
 }
 
 export function CheckPreflightSection({
-  receipt,
+  preflight,
   busy,
   canPreflight,
   onPreflight,
 }: {
-  receipt: PreflightReceipt | null;
+  preflight: PreflightView;
   busy: boolean;
   canPreflight: boolean;
   onPreflight: () => void;
 }) {
   const styles = useStyles();
+  const pending = preflight.kind === "pending";
+  const receipt = preflight.kind === "recorded" ? preflight.receipt : null;
   const copy = receipt ? preflightOutcomeCopy[receipt.outcome] : null;
 
   return (
@@ -70,18 +73,31 @@ export function CheckPreflightSection({
         <h2 id="check-preflight-heading" className={styles.heading}>
           Check preflight
         </h2>
-        <Button appearance="secondary" disabled={!canPreflight || busy} onClick={onPreflight}>
-          {busy ? "Preflighting…" : "Preflight checks"}
+        <Button appearance="secondary" disabled={!canPreflight || busy || pending} onClick={onPreflight}>
+          {pending ? "Preflighting…" : "Preflight checks"}
         </Button>
       </div>
       <p className={styles.body}>
-        Preflight establishes whether running this Project's Declared Checks would be admissible. It
-        reads the repository and refuses to execute anything.
+        Preflight checks whether running this Project&apos;s Declared Checks would be admissible. It
+        runs no checks and cannot confirm that the commands will start.
       </p>
 
       {!canPreflight ? (
         <p className={styles.body}>Bind a repository to this Project to preflight its checks.</p>
       ) : null}
+
+      {preflight.kind === "unknown" && (
+        <p className={styles.body} role="status">
+          Preflight status unknown. Open Briefing and refresh Receipts before trying again.
+          A missing Run in the recent list does not tell you whether it was recorded.
+        </p>
+      )}
+      {preflight.kind === "other-revision" && (
+        <p className={styles.body} role="status">
+          Preflight recorded for a different revision. Open Briefing and refresh Receipts
+          to look for the Run.
+        </p>
+      )}
 
       {receipt && copy ? (
         <>

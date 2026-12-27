@@ -14,6 +14,7 @@ import { LiveDataEncryptionStatus } from "./LiveDataEncryption";
 
 import {
   BriefingReceipts,
+  type RecentReceiptFreshness,
 } from "./BriefingReceipts";
 
 import {
@@ -53,7 +54,6 @@ import {
   type RecentReceiptPage,
   preflightProjectChecks,
   loadProjectRepositoryHistory,
-  loadProjects,
   loadResidentCapabilityCatalog,
   loadResidentConfigurations,
   loadResidents,
@@ -75,7 +75,6 @@ import {
   type PreflightReceipt,
   type ProjectRepository,
   type RepositoryDraft,
-  type ProjectSummary,
   type ProjectView,
   type MissionDraft,
   type MissionView,
@@ -99,15 +98,25 @@ import {
 } from "./session";
 import { LocalModels } from "./LocalModels";
 import {
-  formatObjectLink,
   parseObjectLink,
   routeObjectLink,
-  type AddressableObjectLink,
   type LinkContext,
   type LinkOutcome,
   type ObjectLink,
 } from "./objectLinks";
+import { useObjectLinkField } from "./useObjectLinkField";
+import { belongsToProject, useProjectPreflight } from "./useProjectPreflight";
 import { ProjectsWorkspace } from "./Projects";
+import { useProjectPortfolio } from "./useProjectPortfolio";
+import { useSampleInstallation } from "./SampleProject";
+import {
+  type ActionErrorOwner,
+  type EditorOperation,
+  unconfirmedSaveMessage,
+  useActionFeedback,
+} from "./useActionFeedback";
+import { charterEditor, missionEditor, policyEditor, repositoryEditor, teamEditor } from "./projectDrafts";
+import { useProjectEditor } from "./useProjectEditor";
 import { ResidentConfigurations } from "./ResidentConfigurations";
 import { darkTheme, lightTheme } from "./theme";
 
@@ -122,6 +131,54 @@ const themeChoices = [
 
 type ThemeChoice = (typeof themeChoices)[number]["value"];
 type SessionViewState = "loading" | "ready" | "error";
+type PreflightSignalToken = {
+  workspaceId: string | null;
+  lockEpoch: number;
+};
+type ProjectNavigationChoice =
+  | { origin: "portfolio"; projectId: string }
+  | { origin: "receipt"; projectId: string }
+  | {
+      origin: "link";
+      projectId: string;
+      linkEpoch: number;
+      linkKind: "project" | "mission";
+    };
+type PendingLinkPhase = "idle" | "waiting_prerequisite" | "in_flight";
+type PendingProjectCreation = {
+  attemptId: number;
+  composerSessionId: number;
+  workspaceId: string;
+  lockEpoch: number;
+  foregroundEpoch: number;
+  selectionSuperseded: boolean;
+  refusalSuperseded: boolean;
+};
+function isPrerequisiteWaitOutcome(
+  outcome: LinkOutcome,
+): outcome is
+  | Extract<LinkOutcome, { outcome: "awaitSetup" | "awaitUnlock" }>
+  | { outcome: "notLoaded"; awaiting: "workspace" | "projects" } {
+  return (
+    outcome.outcome === "awaitSetup" ||
+    outcome.outcome === "awaitUnlock" ||
+    (outcome.outcome === "notLoaded" &&
+      (outcome.awaiting === "workspace" || outcome.awaiting === "projects"))
+  );
+}
+
+function mergeRecentReceiptFreshness(
+  current: RecentReceiptFreshness,
+  next: Exclude<RecentReceiptFreshness, "current">,
+): Exclude<RecentReceiptFreshness, "current"> {
+  if (current === "receipts_may_have_changed" || next === "receipts_may_have_changed") {
+    return "receipts_may_have_changed";
+  }
+  if (current === "preflight_unknown" || next === "preflight_unknown") {
+    return "preflight_unknown";
+  }
+  return "preflight_recorded";
+}
 
 const useStyles = makeStyles({
   provider: {
@@ -292,7 +349,10 @@ export function App() {
   const [recoveryMode, setRecoveryMode] = useState(false);
   const [replacementKey, setReplacementKey] = useState("");
   const [busy, setBusy] = useState(false);
-  const [actionError, setActionError] = useState("");
+  const {
+    actionError, projectNotes, creationErrorAttempt, briefingErrors, briefingNavigation,
+    beginFeedback, clearActionErrorIf, clearPageFeedback, transitionEditor,
+  } = useActionFeedback();
   const [timeoutMinutes, setTimeoutMinutes] = useState("30");
   const [platformMonitor, setPlatformMonitor] =
     useState<PlatformSessionMonitorStatus | null>(null);
@@ -300,48 +360,72 @@ export function App() {
     useState<StarterOrganizationView | null>(null);
   const [residents, setResidents] = useState<ResidentAgentView[] | null>(null);
   const [activeApplication, setActiveApplication] = useState<Application>("Briefing");
-  const [objectLinkInput, setObjectLinkInput] = useState("");
+  const linkField = useObjectLinkField();
   const [pendingObjectLink, setPendingObjectLink] = useState<ObjectLink | null>(null);
-  const [objectLinkMessage, setObjectLinkMessage] = useState("");
+  const pendingObjectLinkRef = useRef<ObjectLink | null>(null);
   const objectLinkEpoch = useRef(0);
   const openingLinkedProject = useRef("");
+  const activeWorkspaceIdRef = useRef<string | null>(null);
+  // Synchronous owner of the latest operator Project/navigation choice. Kept strictly separate
+  // from `projectSelectionEpoch` (adopted selection) so any superseding choice, rail switch,
+  // close, create mode, concealment, lock, or Workspace change immediately retires in-flight
+  // opens and errors without discarding the currently adopted Project when a newer switch fails.
+  const projectNavigation = useRef({
+    attemptId: 0,
+    inFlightAttemptId: null as number | null,
+    openActionEpoch: null as number | null,
+    linkPhase: "idle" as PendingLinkPhase,
+  });
   const [linkedMissionId, setLinkedMissionId] = useState<string | null>(null);
-  const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
+  const projectComposerSession = useRef(0);
+  const projectDraftRevision = useRef(0);
+  const [createdProjectName, setCreatedProjectName] = useState<string | null>(null);
+  const activeProjectComposerSession = useRef<number | null>(null);
+  const [projectComposerSessionId, setProjectComposerSessionId] = useState<number | null>(null);
+  const projectCreationAttempt = useRef(0);
+  const pendingProjectCreations = useRef<Map<number, PendingProjectCreation>>(new Map());
+  const [submittingProjectComposerIds, setSubmittingProjectComposerIds] = useState<
+    readonly number[]
+  >([]);
   const [selectedProject, setSelectedProject] = useState<ProjectView | null>(null);
+  const [projectSelectionVersion, setProjectSelectionVersion] = useState(0);
   const [charterHistory, setCharterHistory] = useState<ProjectCharter[] | null>(null);
   const [projectPolicy, setProjectPolicy] = useState<ProjectPolicy | null>(null);
   const [projectPolicyHistory, setProjectPolicyHistory] = useState<ProjectPolicy[] | null>(null);
   const [projectRepository, setProjectRepository] = useState<ProjectRepository | null>(null);
-  const [preflightReceipt, setPreflightReceipt] = useState<PreflightReceipt | null>(null);
-  // Which adoption the displayed preflight belongs to. Bumped only where a Project is actually
-  // adopted, and read again after the await, so a response that was already in flight when the
-  // operator moved on cannot publish itself over the Project now on screen.
-  //
-  // A generation and NOT the Project id: a same-id re-open is a fresh read under this component's
-  // own unconditional invalidation, so an observation started before that re-open would pass an
-  // id comparison and republish itself anyway. A counter cannot collide with itself.
-  //
-  // A ref and NOT a captured value: the whole point is to read the CURRENT state after awaiting,
-  // which a value captured in the closure cannot do.
-  const preflightGeneration = useRef(0);
+  const preflight = useProjectPreflight(selectedProject, projectRepository);
+  // Which adopted Project selection is currently open. Kept separate from individual preflight
+  // generations so starting or retiring a preflight on the same Project does not change selection
+  // identity, whereas adopting a Project (including re-opening the same one), leaving it, creating
+  // a new Project, concealing/locking, or changing Workspaces retires in-flight Project writes.
+  const projectSelectionEpoch = useRef(0);
+  const displayedCharterRevision = useRef<number | null>(null);
+  const displayedBinding = useRef<Pick<ProjectRepository, "revision" | "charterRevision"> | null>(null);
+  const latestCharterAttempt = useRef(0);
+  const adoptedCharterAttempt = useRef(0);
+  const latestBindingAttempt = useRef(0);
+  const adoptedBindingAttempt = useRef(0);
+  // Which `runAction` invocation currently owns `busy`, so an abandoned earlier action cannot
+  // release `busy` while a newer action is still in flight.
+  const actionRunEpoch = useRef(0);
+  const preflightActionEpoch = useRef<number | null>(null);
   const [projectRepositoryHistory, setProjectRepositoryHistory] = useState<
     ProjectRepository[] | null
   >(null);
   const [teams, setTeams] = useState<TeamView[] | null>(null);
   const [missions, setMissions] = useState<MissionView[] | null>(null);
-  const [teamConfigurations, setTeamConfigurations] =
-    useState<ResidentConfiguration[] | null>(null);
+  const [missionsProjectId, setMissionsProjectId] = useState<string | null>(null);
   // The Teams+Missions bundle's own failure text, and the operator's explicit retry counter. The
   // counter is a dependency of that read's effect and is bumped by the Retry control and nothing
   // else -- no timer, no poll, no automatic loop.
   const [projectReadFailure, setProjectReadFailure] = useState("");
   const [projectReadAttempt, setProjectReadAttempt] = useState(0);
   const [projectComposerOpen, setProjectComposerOpen] = useState(false);
-  const [charterComposerOpen, setCharterComposerOpen] = useState(false);
-  const [policyComposerOpen, setPolicyComposerOpen] = useState(false);
-  const [repositoryComposerOpen, setRepositoryComposerOpen] = useState(false);
-  const [teamComposerOpen, setTeamComposerOpen] = useState(false);
-  const [missionComposerOpen, setMissionComposerOpen] = useState(false);
+
+  function clearTransientFeedback(next?: ActionErrorOwner | (() => ActionErrorOwner)) {
+    clearPageFeedback(editor.form !== null || projectComposerOpen, next);
+  }
+
   const [localModelDiscovery, setLocalModelDiscovery] =
     useState<LocalModelDiscoveryReport | null>(null);
   const [localModelActivations, setLocalModelActivations] =
@@ -351,9 +435,22 @@ export function App() {
   const [discoveringLocalModels, setDiscoveringLocalModels] = useState(false);
   const localModelDiscoveryEpoch = useRef(0);
   const [recentReceiptPage, setRecentReceiptPage] = useState<RecentReceiptPage | null>(null);
+  const [recentReceiptFreshness, setRecentReceiptFreshness] =
+    useState<RecentReceiptFreshness>("current");
   const [loadingRecentReceipts, setLoadingRecentReceipts] = useState(false);
   const [recentReceiptFailure, setRecentReceiptFailure] = useState("");
-  const recentReceiptEpoch = useRef(0);
+  const [workspaceVerifiedForReceipts, setWorkspaceVerifiedForReceipts] = useState(false);
+  // Explicit owner for Recent Receipts freshness and ordering across conceal/refocus, real locks,
+  // Workspace changes, and delayed preflight settlements.
+  const receiptSignal = useRef({
+    readEpoch: 0,
+    lockEpoch: 0,
+    sessionWasUnlocked: false,
+    unlocked: false,
+    workspaceId: null as string | null,
+    lastWorkspaceId: null as string | null,
+    readingStartedInView: false,
+  });
   const [liveDataEncryption, setLiveDataEncryption] =
     useState<LiveDataEncryptionReport | null>(null);
   const [recheckingLiveDataEncryption, setRecheckingLiveDataEncryption] = useState(false);
@@ -371,166 +468,412 @@ export function App() {
   );
   const resolvedTheme =
     themeChoice === "system" ? (systemPrefersDark ? "dark" : "light") : themeChoice;
-  const unlocked = session?.phase === "unlocked" && foregroundVerified;
+  const sessionUnlocked = session?.phase === "unlocked";
+  const unlocked = sessionUnlocked && foregroundVerified;
+  const projectComposerBusy =
+    projectComposerOpen &&
+    projectComposerSessionId !== null &&
+    submittingProjectComposerIds.includes(projectComposerSessionId);
+  const verifiedWorkspace =
+    unlocked && workspaceVerifiedForReceipts ? (starterOrganization?.workspaceId ?? null) : null;
+  activeWorkspaceIdRef.current = verifiedWorkspace;
+  const editor = useProjectEditor(
+    transitionEditor,
+    activeApplication === "Projects" ? verifiedWorkspace : null,
+    busy,
+  );
+  const portfolio = useProjectPortfolio(
+    activeApplication === "Projects" && starterOrganization?.decision !== "proposed"
+      ? verifiedWorkspace
+      : null,
+    activeWorkspaceIdRef,
+  );
+  const {
+    projects,
+    workspaceId: projectsWorkspaceId,
+    failure: projectsListFailure,
+    setFailure: setProjectsListFailure,
+  } = portfolio;
+  const sampleLockEpoch = receiptSignal.current.lockEpoch;
+  const sampleInstallation = useSampleInstallation(verifiedWorkspace, (workspaceId, outcome) => {
+    if (!isVerifiedCurrentWorkspace(workspaceId)) return false;
+    if (outcome !== null) portfolio.refresh(workspaceId);
+    return receiptSignal.current.lockEpoch === sampleLockEpoch;
+  }, portfolio.confirmSample);
+
+  function openProjectComposer() {
+    setCreatedProjectName(null);
+    const nextSession = ++projectComposerSession.current;
+    activeProjectComposerSession.current = nextSession;
+    setProjectComposerSessionId(nextSession);
+    setProjectComposerOpen(true);
+  }
+
+  function closeProjectComposer() {
+    clearActionErrorIf((owner) => owner.kind === "project" && owner.surface === "creation");
+    setCreatedProjectName(null);
+    activeProjectComposerSession.current = null;
+    setProjectComposerSessionId(null);
+    setProjectComposerOpen(false);
+  }
+
+  function supersedePendingProjectCreations() {
+    for (const pending of pendingProjectCreations.current.values()) {
+      pending.selectionSuperseded = true;
+      pending.refusalSuperseded = true;
+    }
+  }
+
+  function supersedePendingProjectCreationSelection() {
+    for (const pending of pendingProjectCreations.current.values()) {
+      pending.selectionSuperseded = true;
+    }
+  }
+
+  function updatePendingObjectLink(next: ObjectLink | null) {
+    pendingObjectLinkRef.current = next;
+    setPendingObjectLink(next);
+  }
+
+  function cancelPendingObjectLink() {
+    const currentEpoch = objectLinkEpoch.current;
+    objectLinkEpoch.current += 1;
+    openingLinkedProject.current = "";
+    projectNavigation.current.linkPhase = "idle";
+    updatePendingObjectLink(null);
+    linkField.leave(currentEpoch);
+  }
+
+  function retirePendingNavigation(options?: {
+    cancelPendingLink?: boolean;
+    preserveUnstartedLink?: boolean;
+  }) {
+    projectNavigation.current.attemptId += 1;
+    projectNavigation.current.inFlightAttemptId = null;
+    if (
+      projectNavigation.current.openActionEpoch !== null &&
+      actionRunEpoch.current === projectNavigation.current.openActionEpoch
+    ) {
+      actionRunEpoch.current += 1;
+      setBusy(false);
+    }
+    projectNavigation.current.openActionEpoch = null;
+    const shouldCancelLink =
+      options?.cancelPendingLink === true ||
+      (options?.preserveUnstartedLink === true &&
+        projectNavigation.current.linkPhase !== "waiting_prerequisite");
+    if (shouldCancelLink) {
+      cancelPendingObjectLink();
+    } else {
+      openingLinkedProject.current = "";
+    }
+  }
+
+  function isVerifiedCurrentWorkspace(expectedWorkspaceId: string): boolean {
+    return (
+      receiptSignal.current.unlocked &&
+      foregroundEligible.current &&
+      document.visibilityState !== "hidden" &&
+      activeWorkspaceIdRef.current !== null &&
+      activeWorkspaceIdRef.current === expectedWorkspaceId
+    );
+  }
 
   function linkContext(): LinkContext {
     const phase =
       session?.phase === "unlocked" && !foregroundVerified ? "locked" : (session?.phase ?? "locked");
-    const workspaceId = starterOrganization?.workspaceId ?? null;
+    const workspaceId =
+      unlocked && workspaceVerifiedForReceipts ? (starterOrganization?.workspaceId ?? null) : null;
     return {
       phase,
       workspaceId,
       projects:
-        workspaceId !== null && projects !== null
-          ? { workspaceId, items: projects }
+        workspaceId !== null && projects !== null && projectsWorkspaceId === workspaceId
+          ? { workspaceId: projectsWorkspaceId, items: projects }
           : null,
       missions:
-        selectedProject !== null && missions !== null
-          ? { projectId: selectedProject.id, items: missions }
+        workspaceId !== null &&
+        selectedProject !== null &&
+        selectedProject.workspaceId === workspaceId &&
+        missions !== null &&
+        missionsProjectId === selectedProject.id
+          ? { projectId: missionsProjectId, items: missions }
           : null,
     };
   }
 
   function submitObjectLink(event: FormEvent) {
     event.preventDefault();
-    const link = parseObjectLink(objectLinkInput.trim());
-    objectLinkEpoch.current += 1;
-    setPendingObjectLink(link);
-    setObjectLinkMessage(describeObjectLinkOutcome(routeObjectLink(link, linkContext())));
-  }
-
-  async function copyObjectLink(link: AddressableObjectLink) {
-    const text = formatObjectLink(link);
-    setObjectLinkInput(text);
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
-      await navigator.clipboard.writeText(text);
-      setObjectLinkMessage(
-        `Copied ${link.kind === "project" ? "Project" : link.kind === "mission" ? "Mission" : "Briefing"} link.`,
-      );
-    } catch {
-      setObjectLinkMessage("Beacon could not copy the link. You can copy it from the link field.");
-    }
-  }
-
-  useEffect(() => {
-    if (pendingObjectLink === null) return;
-    const outcome = routeObjectLink(pendingObjectLink, linkContext());
-    setObjectLinkMessage(describeObjectLinkOutcome(outcome));
-
-    if (outcome.outcome === "awaitSetup" || outcome.outcome === "awaitUnlock") return;
+    const link = parseObjectLink(linkField.input.trim());
+    const nextEpoch = ++objectLinkEpoch.current;
+    openingLinkedProject.current = "";
+    retirePendingNavigation({ cancelPendingLink: false });
+    const outcome = routeObjectLink(link, linkContext());
     if (
       outcome.outcome === "malformed" ||
       outcome.outcome === "otherWorkspace" ||
       outcome.outcome === "absent" ||
       outcome.outcome === "wrongScope"
     ) {
-      setPendingObjectLink(null);
+      projectNavigation.current.linkPhase = "idle";
+      updatePendingObjectLink(null);
+      linkField.show(describeObjectLinkOutcome(outcome), { kind: "refusal", epoch: nextEpoch });
+      return;
+    }
+    if (isPrerequisiteWaitOutcome(outcome)) {
+      supersedePendingProjectCreationSelection();
+    } else {
+      supersedePendingProjectCreations();
+    }
+    const waitingForOpenProjectMissions =
+      outcome.outcome === "notLoaded" &&
+      outcome.awaiting === "missions" &&
+      link.kind === "mission" &&
+      selectedProject !== null &&
+      selectedProject.id === link.projectId &&
+      selectedProject.workspaceId === activeWorkspaceIdRef.current;
+    projectNavigation.current.linkPhase =
+      isPrerequisiteWaitOutcome(outcome) || waitingForOpenProjectMissions
+        ? "waiting_prerequisite"
+        : "in_flight";
+    updatePendingObjectLink(link);
+    linkField.show(describeObjectLinkOutcome(outcome), { kind: "pending", epoch: nextEpoch });
+    if (
+      outcome.outcome === "notLoaded" &&
+      outcome.awaiting === "projects" &&
+      activeApplication === "Projects" &&
+      projects === null &&
+      portfolio.failed
+    ) {
+      portfolio.retry();
+    }
+  }
+
+  useEffect(() => {
+    if (pendingObjectLink === null) return;
+    const linkEpoch = objectLinkEpoch.current;
+    const outcome = routeObjectLink(pendingObjectLink, linkContext());
+
+    if (isPrerequisiteWaitOutcome(outcome)) {
+      if (projectNavigation.current.linkPhase !== "in_flight") {
+        projectNavigation.current.linkPhase = "waiting_prerequisite";
+      }
+      linkField.show(describeObjectLinkOutcome(outcome), { kind: "pending", epoch: linkEpoch });
+      if (outcome.outcome === "notLoaded" && outcome.awaiting === "projects") {
+        setActiveApplication("Projects");
+      }
+      return;
+    }
+
+    if (
+      outcome.outcome === "malformed" ||
+      outcome.outcome === "otherWorkspace" ||
+      outcome.outcome === "absent" ||
+      outcome.outcome === "wrongScope"
+    ) {
+      projectNavigation.current.linkPhase = "idle";
+      if (outcome.outcome === "otherWorkspace") linkField.changeContext();
+      linkField.refusePending(describeObjectLinkOutcome(outcome), linkEpoch);
+      updatePendingObjectLink(null);
       return;
     }
 
     if (outcome.outcome === "notLoaded") {
-      if (outcome.awaiting === "workspace") return;
+      linkField.show(describeObjectLinkOutcome(outcome), { kind: "pending", epoch: linkEpoch });
       setActiveApplication("Projects");
       if (
         outcome.awaiting === "missions" &&
         pendingObjectLink.kind === "mission" &&
         selectedProject?.id !== pendingObjectLink.projectId
       ) {
-        openLinkedProject(pendingObjectLink.projectId, objectLinkEpoch.current);
+        projectNavigation.current.linkPhase = "in_flight";
+        openLinkedProject(pendingObjectLink.projectId, linkEpoch, "mission");
       }
       return;
     }
 
     if (outcome.link.kind === "briefing") {
+      projectNavigation.current.linkPhase = "idle";
+      editor.leaveProjects();
+      clearTransientFeedback();
+      supersedePendingProjectCreations();
+      closeProjectComposer();
       setActiveApplication("Briefing");
       setLinkedMissionId(null);
-      setObjectLinkMessage("Opened Briefing from the Beacon link.");
-      setPendingObjectLink(null);
+      linkField.show("Opened Briefing from the Beacon link.", { kind: "destination", epoch: linkEpoch });
+      updatePendingObjectLink(null);
       return;
     }
 
     setActiveApplication("Projects");
     if (selectedProject?.id !== outcome.link.projectId) {
-      openLinkedProject(outcome.link.projectId, objectLinkEpoch.current);
+      projectNavigation.current.linkPhase = "in_flight";
+      linkField.show(describeObjectLinkOutcome(outcome), { kind: "pending", epoch: linkEpoch });
+      openLinkedProject(outcome.link.projectId, linkEpoch, outcome.link.kind);
       return;
     }
 
+    projectNavigation.current.linkPhase = "idle";
     if (outcome.link.kind === "mission") {
       setLinkedMissionId(outcome.link.missionId);
-      setObjectLinkMessage("Opened the named Mission from the Beacon link.");
+      linkField.show(
+        "Opened the named Mission from the Beacon link.",
+        { kind: "destination", epoch: linkEpoch },
+      );
     } else {
       setLinkedMissionId(null);
-      setObjectLinkMessage("Opened the named Project from the Beacon link.");
+      linkField.show(
+        "Opened the named Project from the Beacon link.",
+        { kind: "destination", epoch: linkEpoch },
+      );
     }
-    setPendingObjectLink(null);
+    updatePendingObjectLink(null);
   }, [
     foregroundVerified,
     missions,
+    missionsProjectId,
     pendingObjectLink,
     projects,
+    projectsWorkspaceId,
     selectedProject?.id,
+    selectedProject?.workspaceId,
     session?.phase,
     starterOrganization?.workspaceId,
+    unlocked,
+    workspaceVerifiedForReceipts,
   ]);
 
-  function openLinkedProject(projectId: string, expectedEpoch: number) {
+  function openLinkedProject(
+    projectId: string,
+    expectedEpoch: number,
+    linkKind: "project" | "mission",
+  ) {
     const requestKey = `${expectedEpoch}:${projectId}`;
     if (openingLinkedProject.current === requestKey) return;
     openingLinkedProject.current = requestKey;
-    void openProject(projectId).then((opened) => {
-      if (objectLinkEpoch.current !== expectedEpoch) return;
-      if (!opened) {
-        setObjectLinkMessage("Beacon could not open the Project named by that link.");
-        setPendingObjectLink(null);
-      }
-    }).finally(() => {
-      if (openingLinkedProject.current === requestKey) openingLinkedProject.current = "";
+    void openProjectChoice({
+      origin: "link",
+      projectId,
+      linkEpoch: expectedEpoch,
+      linkKind,
     });
   }
 
   // Briefing's Receipts already carry the Project id they were recorded against. Opening one is
-  // the existing `openProject` read and nothing else: no extra Receipt request, no refresh, no
-  // synthesised link. Only a successful, fully validated read moves the operator to Projects; a
-  // refusal leaves them on Briefing with `runAction`'s error already on screen and no Project lens
-  // drawn, because `openProject` writes no state until every join has agreed.
+  // routed through the single navigation owner with no extra Receipt request, no refresh, and no
+  // delayed caller-side page switch: only a validated adoption of this current choice moves the
+  // operator to Projects; a current refusal stays on Briefing with the error visible.
   function openProjectFromReceipt(projectId: string) {
-    void openProject(projectId).then((opened) => {
-      if (opened) setActiveApplication("Projects");
-    });
+    void openProjectChoice({ origin: "receipt", projectId });
+  }
+
+  function retirePreflight() {
+    preflight.retire();
+    if (
+      preflightActionEpoch.current !== null &&
+      actionRunEpoch.current === preflightActionEpoch.current
+    ) {
+      actionRunEpoch.current += 1;
+      setBusy(false);
+    }
+    preflightActionEpoch.current = null;
+  }
+
+  function retireProjectSelection() {
+    projectSelectionEpoch.current += 1;
+    displayedCharterRevision.current = null;
+    displayedBinding.current = null;
+    adoptedCharterAttempt.current = 0;
+    adoptedBindingAttempt.current = 0;
+    // A refused open is feedback about the requested destination. It can
+    // survive All Projects, unlike the previous selection's work.
+    clearActionErrorIf((owner) => owner.kind === "project" &&
+      owner.surface !== "selection" && owner.surface !== "creation");
+    editor.close();
+    retirePreflight();
+  }
+
+  function clearRecentReceiptsView() {
+    receiptSignal.current.readEpoch += 1;
+    receiptSignal.current.readingStartedInView = false;
+    setRecentReceiptPage(null);
+    setRecentReceiptFreshness("current");
+    setLoadingRecentReceipts(false);
+    setRecentReceiptFailure("");
+  }
+
+  function markRecentReceiptsStale(freshness: Exclude<RecentReceiptFreshness, "current">) {
+    receiptSignal.current.readEpoch += 1;
+    setLoadingRecentReceipts(false);
+    setRecentReceiptFailure("");
+    setRecentReceiptFreshness((current) => mergeRecentReceiptFreshness(current, freshness));
+  }
+
+  function settlePreflightSignal(
+    token: PreflightSignalToken,
+    outcome: "recorded" | "unknown",
+  ) {
+    const signal = receiptSignal.current;
+    if (
+      !signal.unlocked ||
+      signal.workspaceId === null ||
+      signal.workspaceId !== token.workspaceId
+    ) {
+      return;
+    }
+    const crossedRealLock = signal.lockEpoch !== token.lockEpoch;
+    if (signal.readingStartedInView) {
+      markRecentReceiptsStale(
+        crossedRealLock
+          ? "receipts_may_have_changed"
+          : outcome === "recorded"
+            ? "preflight_recorded"
+            : "preflight_unknown",
+      );
+    }
   }
 
   function applyVerifiedSession(nextSession: DesktopSessionStatus, expectedEpoch: number) {
     setSession(nextSession);
     if (nextSession.phase !== "unlocked") {
+      activeWorkspaceIdRef.current = null;
+      setWorkspaceVerifiedForReceipts(false);
+      retirePendingNavigation({ preserveUnstartedLink: true });
+      supersedePendingProjectCreations();
+      retireProjectSelection();
       setStarterOrganization(null);
       setResidents(null);
-      setProjects(null);
+      portfolio.clear();
+      setProjectsListFailure(null);
       setSelectedProject(null);
       setCharterHistory(null);
       setProjectPolicy(null);
       setProjectPolicyHistory(null);
       setProjectRepository(null);
-    setPreflightReceipt(null);
-      setPreflightReceipt(null);
       setProjectRepositoryHistory(null);
       setTeams(null);
       setMissions(null);
-      setTeamConfigurations(null);
-      setProjectComposerOpen(false);
-      setCharterComposerOpen(false);
-      setPolicyComposerOpen(false);
-      setRepositoryComposerOpen(false);
-      setTeamComposerOpen(false);
-      setMissionComposerOpen(false);
+      setMissionsProjectId(null);
+      closeProjectComposer();
       setActiveApplication("Briefing");
     }
-    setForegroundVerified(
+    const nextForegroundVerified =
       nextSession.phase === "unlocked" &&
-        foregroundEligible.current &&
-        foregroundEpoch.current === expectedEpoch &&
-        document.visibilityState !== "hidden",
-    );
+      foregroundEligible.current &&
+      foregroundEpoch.current === expectedEpoch &&
+      document.visibilityState !== "hidden";
+    setForegroundVerified(nextForegroundVerified);
+    if (nextForegroundVerified && pendingObjectLinkRef.current !== null) {
+      const outcome = routeObjectLink(pendingObjectLinkRef.current, {
+        phase: "unlocked",
+        workspaceId: activeWorkspaceIdRef.current,
+        projects: null,
+        missions: null,
+      });
+      if (isPrerequisiteWaitOutcome(outcome)) {
+        linkField.show(describeObjectLinkOutcome(outcome), { kind: "pending", epoch: objectLinkEpoch.current });
+      }
+    }
   }
 
   useEffect(() => {
@@ -556,25 +899,22 @@ export function App() {
   useEffect(() => {
     if (!unlocked) return;
     let active = true;
+    setWorkspaceVerifiedForReceipts(false);
     setStarterOrganization(null);
     setResidents(null);
-    setProjects(null);
+    portfolio.clear();
     setSelectedProject(null);
     setCharterHistory(null);
     setProjectPolicy(null);
     setProjectPolicyHistory(null);
     setProjectRepository(null);
-    setPreflightReceipt(null);
+    preflight.retire();
     setProjectRepositoryHistory(null);
     setTeams(null);
     setMissions(null);
-    setTeamConfigurations(null);
-    setProjectComposerOpen(false);
-    setCharterComposerOpen(false);
-    setPolicyComposerOpen(false);
-    setRepositoryComposerOpen(false);
-    setTeamComposerOpen(false);
-    setMissionComposerOpen(false);
+    setMissionsProjectId(null);
+    closeProjectComposer();
+    editor.close();
     setActiveApplication("Briefing");
     Promise.all([
       loadSessionPolicy(),
@@ -587,32 +927,53 @@ export function App() {
         setTimeoutMinutes(String(policy.inactivityTimeoutMinutes));
         setPlatformMonitor(monitor);
         setStarterOrganization(organization);
+        setWorkspaceVerifiedForReceipts(true);
         setResidents(loadedResidents);
+        setProjectsListFailure((current) =>
+          current !== null && current.workspaceId !== organization.workspaceId ? null : current,
+        );
+        const pending = pendingObjectLinkRef.current;
+        if (
+          pending !== null &&
+          pending.kind !== "malformed" &&
+          pending.workspaceId !== organization.workspaceId
+        ) {
+          const linkEpoch = objectLinkEpoch.current;
+          projectNavigation.current.linkPhase = "idle";
+          updatePendingObjectLink(null);
+          linkField.changeContext();
+          linkField.show(
+            describeObjectLinkOutcome({
+              outcome: "otherWorkspace",
+              workspaceId: pending.workspaceId,
+            }),
+            { kind: "refusal", epoch: linkEpoch },
+          );
+        }
       },
       () => {
         if (!active) return;
+        activeWorkspaceIdRef.current = null;
+        setWorkspaceVerifiedForReceipts(false);
+        retirePendingNavigation({ preserveUnstartedLink: true });
+        supersedePendingProjectCreations();
+        retireProjectSelection();
         setSession(null);
         setForegroundVerified(false);
         setStarterOrganization(null);
         setResidents(null);
-        setProjects(null);
+        portfolio.clear();
+        setProjectsListFailure(null);
         setSelectedProject(null);
         setCharterHistory(null);
         setProjectPolicy(null);
         setProjectPolicyHistory(null);
         setProjectRepository(null);
-    setPreflightReceipt(null);
-      setPreflightReceipt(null);
         setProjectRepositoryHistory(null);
         setTeams(null);
         setMissions(null);
-        setTeamConfigurations(null);
-        setProjectComposerOpen(false);
-        setCharterComposerOpen(false);
-        setPolicyComposerOpen(false);
-        setRepositoryComposerOpen(false);
-        setTeamComposerOpen(false);
-        setMissionComposerOpen(false);
+        setMissionsProjectId(null);
+        closeProjectComposer();
         setViewState("error");
       },
     );
@@ -621,14 +982,69 @@ export function App() {
     };
   }, [unlocked]);
 
+  useEffect(() => {
+    const signal = receiptSignal.current;
+    if (sessionUnlocked) {
+      signal.sessionWasUnlocked = true;
+      return;
+    }
+    if (signal.sessionWasUnlocked) {
+      signal.lockEpoch += 1;
+      signal.sessionWasUnlocked = false;
+    }
+  }, [sessionUnlocked]);
+
+  useEffect(() => {
+    const signal = receiptSignal.current;
+    if (!unlocked) {
+      signal.unlocked = false;
+      signal.workspaceId = null;
+      activeWorkspaceIdRef.current = null;
+      setWorkspaceVerifiedForReceipts(false);
+      retirePendingNavigation({ preserveUnstartedLink: true });
+      supersedePendingProjectCreations();
+      closeProjectComposer();
+      actionRunEpoch.current += 1;
+      preflightActionEpoch.current = null;
+      setBusy(false);
+      retireProjectSelection();
+      portfolio.clear();
+      clearRecentReceiptsView();
+      return;
+    }
+    signal.unlocked = true;
+    if (!workspaceVerifiedForReceipts || starterOrganization === null) {
+      signal.workspaceId = null;
+      return;
+    }
+    const nextWorkspaceId = starterOrganization.workspaceId;
+    if (signal.lastWorkspaceId !== null && signal.lastWorkspaceId !== nextWorkspaceId) {
+      linkField.changeContext();
+      clearActionErrorIf((owner) => owner.kind === "project");
+      retirePendingNavigation({ preserveUnstartedLink: true });
+      supersedePendingProjectCreations();
+      closeProjectComposer();
+      retireProjectSelection();
+      portfolio.clear();
+      setProjectsListFailure((current) =>
+        current !== null && current.workspaceId !== nextWorkspaceId ? null : current,
+      );
+      clearRecentReceiptsView();
+    }
+    signal.workspaceId = nextWorkspaceId;
+    signal.lastWorkspaceId = nextWorkspaceId;
+  }, [unlocked, workspaceVerifiedForReceipts, starterOrganization]);
+
   // Loaded once when the Workspace opens and re-read only on the explicit
   // control. Nothing polls, so nothing can move focus under a keyboard user.
   useEffect(() => {
     if (
       !unlocked ||
+      !workspaceVerifiedForReceipts ||
       activeApplication !== "Briefing" ||
       !starterOrganization ||
       starterOrganization.decision === "proposed" ||
+      recentReceiptFreshness !== "current" ||
       recentReceiptPage !== null ||
       loadingRecentReceipts ||
       recentReceiptFailure !== ""
@@ -642,9 +1058,11 @@ export function App() {
     activeApplication,
     loadingRecentReceipts,
     recentReceiptFailure,
+    recentReceiptFreshness,
     recentReceiptPage,
     starterOrganization,
     unlocked,
+    workspaceVerifiedForReceipts,
   ]);
 
   // The Installation's live-data encryption diagnostic. Read once the
@@ -676,10 +1094,6 @@ export function App() {
 
   useEffect(() => {
     if (unlocked) return;
-    recentReceiptEpoch.current += 1;
-    setRecentReceiptPage(null);
-    setLoadingRecentReceipts(false);
-    setRecentReceiptFailure("");
     localModelDiscoveryEpoch.current += 1;
     setLocalModelDiscovery(null);
     setLocalModelActivations(null);
@@ -696,47 +1110,29 @@ export function App() {
   useEffect(() => {
     if (
       !unlocked ||
+      !workspaceVerifiedForReceipts ||
       activeApplication !== "Projects" ||
-      !starterOrganization ||
-      starterOrganization.decision === "proposed" ||
-      projects !== null
+      !selectedProject
     ) {
       return;
     }
     let active = true;
-    void loadProjects().then(
-      (loaded) => {
-        if (active) setProjects(loaded);
-      },
-      (error) => {
-        if (active) setActionError(describeLocalAccountError(error));
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [activeApplication, projects, starterOrganization, unlocked]);
-
-  useEffect(() => {
-    if (!unlocked || activeApplication !== "Projects" || !selectedProject) return;
-    let active = true;
-    setTeams(null);
-    setMissions(null);
-    setTeamConfigurations(null);
-    setPolicyComposerOpen(false);
-    setRepositoryComposerOpen(false);
-    setTeamComposerOpen(false);
-    setMissionComposerOpen(false);
+    const selectionEpoch = projectSelectionEpoch.current;
+    const loadedProjectId = selectedProject.id;
+    // Adopting a Project already retired the last selection. Retrying a failed
+    // read on this selection must not close a draft or drop a confirmed write.
+    setMissionsProjectId(null);
     // This read's OWN failure, cleared at the start of every attempt. It is not the global action
     // error: that one belongs to whatever Command the operator last ran, and writing a failed
     // background read into it left both panels claiming to be loading while an unrelated banner
     // carried the only trace of what happened.
     setProjectReadFailure("");
-    void Promise.all([loadTeams(selectedProject.id), loadMissions(selectedProject.id)]).then(
+    void Promise.all([loadTeams(loadedProjectId), loadMissions(loadedProjectId)]).then(
       ([loadedTeams, loadedMissions]) => {
-        if (!active) return;
-        setTeams(loadedTeams);
-        setMissions(loadedMissions);
+        if (!active || projectSelectionEpoch.current !== selectionEpoch) return;
+        setTeams((current) => mergeProjectRows(current, loadedTeams, (row) => row.formedAtMs));
+        setMissions((current) => mergeProjectRows(current, loadedMissions, (row) => row.admittedAtMs));
+        setMissionsProjectId(loadedProjectId);
         setProjectReadFailure("");
       },
       (error) => {
@@ -744,14 +1140,21 @@ export function App() {
         // earlier attempt finds `active` false and writes nothing -- it cannot overwrite the
         // current result, cannot plant a failure over a healthy read, and cannot release the
         // loading state of a read that is still running.
-        if (!active) return;
+        if (!active || projectSelectionEpoch.current !== selectionEpoch) return;
         setProjectReadFailure(describeLocalAccountError(error));
       },
     );
     return () => {
       active = false;
     };
-  }, [activeApplication, selectedProject?.id, unlocked, projectReadAttempt]);
+  }, [
+    activeApplication,
+    selectedProject?.id,
+    projectSelectionVersion,
+    unlocked,
+    workspaceVerifiedForReceipts,
+    projectReadAttempt,
+  ]);
 
   useEffect(() => {
     if (!unlocked) return;
@@ -765,55 +1168,53 @@ export function App() {
           if (!active) return;
           setSession(nextSession);
           if (nextSession.phase !== "unlocked") {
+            activeWorkspaceIdRef.current = null;
+            setWorkspaceVerifiedForReceipts(false);
+            retirePendingNavigation({ preserveUnstartedLink: true });
+            supersedePendingProjectCreations();
+            retireProjectSelection();
             setForegroundVerified(false);
             setStarterOrganization(null);
             setResidents(null);
-            setProjects(null);
+            portfolio.clear();
+            setProjectsListFailure(null);
             setSelectedProject(null);
             setCharterHistory(null);
             setProjectPolicy(null);
             setProjectPolicyHistory(null);
             setProjectRepository(null);
-    setPreflightReceipt(null);
-      setPreflightReceipt(null);
             setProjectRepositoryHistory(null);
             setTeams(null);
             setMissions(null);
-            setTeamConfigurations(null);
-            setProjectComposerOpen(false);
-            setCharterComposerOpen(false);
-            setPolicyComposerOpen(false);
-            setRepositoryComposerOpen(false);
-            setTeamComposerOpen(false);
-            setMissionComposerOpen(false);
+            setMissionsProjectId(null);
+            closeProjectComposer();
             setActiveApplication("Briefing");
           }
           setPlatformMonitor(monitor);
         },
         () => {
           if (!active) return;
+          activeWorkspaceIdRef.current = null;
+          setWorkspaceVerifiedForReceipts(false);
+          retirePendingNavigation({ preserveUnstartedLink: true });
+          supersedePendingProjectCreations();
+          retireProjectSelection();
           setSession(null);
           setForegroundVerified(false);
           setStarterOrganization(null);
           setResidents(null);
-          setProjects(null);
+          portfolio.clear();
+          setProjectsListFailure(null);
           setSelectedProject(null);
           setCharterHistory(null);
           setProjectPolicy(null);
           setProjectPolicyHistory(null);
           setProjectRepository(null);
-    setPreflightReceipt(null);
-      setPreflightReceipt(null);
           setProjectRepositoryHistory(null);
           setTeams(null);
           setMissions(null);
-          setTeamConfigurations(null);
-          setProjectComposerOpen(false);
-          setCharterComposerOpen(false);
-          setPolicyComposerOpen(false);
-          setRepositoryComposerOpen(false);
-          setTeamComposerOpen(false);
-          setMissionComposerOpen(false);
+          setMissionsProjectId(null);
+          closeProjectComposer();
           setViewState("error");
         },
       ).finally(() => {
@@ -841,28 +1242,27 @@ export function App() {
         },
         () => {
           if (!active) return;
+          activeWorkspaceIdRef.current = null;
+          setWorkspaceVerifiedForReceipts(false);
+          retirePendingNavigation({ preserveUnstartedLink: true });
+          supersedePendingProjectCreations();
+          retireProjectSelection();
           setSession(null);
           setForegroundVerified(false);
           setStarterOrganization(null);
           setResidents(null);
-          setProjects(null);
+          portfolio.clear();
+          setProjectsListFailure(null);
           setSelectedProject(null);
           setCharterHistory(null);
           setProjectPolicy(null);
           setProjectPolicyHistory(null);
           setProjectRepository(null);
-    setPreflightReceipt(null);
-      setPreflightReceipt(null);
           setProjectRepositoryHistory(null);
           setTeams(null);
           setMissions(null);
-          setTeamConfigurations(null);
-          setProjectComposerOpen(false);
-          setCharterComposerOpen(false);
-          setPolicyComposerOpen(false);
-          setRepositoryComposerOpen(false);
-          setTeamComposerOpen(false);
-          setMissionComposerOpen(false);
+          setMissionsProjectId(null);
+          closeProjectComposer();
           setViewState("error");
         },
       ).finally(() => {
@@ -883,6 +1283,13 @@ export function App() {
     const conceal = () => {
       foregroundEligible.current = false;
       foregroundEpoch.current += 1;
+      activeWorkspaceIdRef.current = null;
+      setWorkspaceVerifiedForReceipts(false);
+      retirePendingNavigation({ preserveUnstartedLink: true });
+      supersedePendingProjectCreations();
+      closeProjectComposer();
+      retireProjectSelection();
+      portfolio.clear();
       setForegroundVerified(false);
     };
     const verifyBeforeReveal = () => {
@@ -989,27 +1396,26 @@ export function App() {
   async function lockSession() {
     await runAction(async () => {
       setSession(await lockLocalSession());
+      activeWorkspaceIdRef.current = null;
+      setWorkspaceVerifiedForReceipts(false);
+      retirePendingNavigation({ preserveUnstartedLink: true });
+      supersedePendingProjectCreations();
+      retireProjectSelection();
       setForegroundVerified(false);
       setStarterOrganization(null);
       setResidents(null);
-      setProjects(null);
+      portfolio.clear();
+      setProjectsListFailure(null);
       setSelectedProject(null);
       setCharterHistory(null);
       setProjectPolicy(null);
       setProjectPolicyHistory(null);
       setProjectRepository(null);
-    setPreflightReceipt(null);
-      setPreflightReceipt(null);
       setProjectRepositoryHistory(null);
       setTeams(null);
       setMissions(null);
-      setTeamConfigurations(null);
-      setProjectComposerOpen(false);
-      setCharterComposerOpen(false);
-      setPolicyComposerOpen(false);
-      setRepositoryComposerOpen(false);
-      setTeamComposerOpen(false);
-      setMissionComposerOpen(false);
+      setMissionsProjectId(null);
+      closeProjectComposer();
       setLocalModelDiscovery(null);
       setLocalModelActivations(null);
       setLocalModelReview(null);
@@ -1021,9 +1427,10 @@ export function App() {
   }
 
   async function checkLocalModels() {
+    const publishActionError = beginFeedback();
     const requestEpoch = ++localModelDiscoveryEpoch.current;
     setDiscoveringLocalModels(true);
-    setActionError("");
+    clearActionErrorIf((owner) => owner.kind === "discovery");
     try {
       const [report, activations] = await Promise.all([
         discoverLocalModels(),
@@ -1036,7 +1443,7 @@ export function App() {
       }
     } catch (error) {
       if (requestEpoch === localModelDiscoveryEpoch.current) {
-        setActionError(describeLocalAccountError(error));
+        publishActionError(describeLocalAccountError(error), { kind: "discovery" });
       }
     } finally {
       if (requestEpoch === localModelDiscoveryEpoch.current) {
@@ -1046,8 +1453,10 @@ export function App() {
   }
 
   async function recheckLiveDataEncryption() {
+    const publishActionError = beginFeedback();
     const requestEpoch = ++liveDataEncryptionEpoch.current;
     setRecheckingLiveDataEncryption(true);
+    clearActionErrorIf((owner) => owner.kind === "recheck");
     try {
       const report = await liveDataEncryptionStatus();
       if (requestEpoch === liveDataEncryptionEpoch.current) {
@@ -1058,7 +1467,7 @@ export function App() {
         // Both surfaces: the action error for the operator's current gesture,
         // and the panel's own report so the failure outlives the click.
         setLiveDataEncryption(failedReadReport(error, Date.now()));
-        setActionError(describeLocalAccountError(error));
+        publishActionError(describeLocalAccountError(error), { kind: "recheck" });
       }
     } finally {
       if (requestEpoch === liveDataEncryptionEpoch.current) {
@@ -1163,29 +1572,31 @@ export function App() {
    *  renders what one Query answered and adds nothing to it.
    */
   async function loadRecentReceipts() {
-    const requestEpoch = ++recentReceiptEpoch.current;
+    receiptSignal.current.readingStartedInView = true;
+    const requestEpoch = ++receiptSignal.current.readEpoch;
     setLoadingRecentReceipts(true);
     setRecentReceiptFailure("");
     try {
       const page = await readRecentReceipts(RECENT_RECEIPT_RUN_WINDOW);
-      if (requestEpoch !== recentReceiptEpoch.current) return;
+      if (requestEpoch !== receiptSignal.current.readEpoch) return;
       setRecentReceiptPage(page);
+      setRecentReceiptFreshness("current");
     } catch (error) {
-      if (requestEpoch !== recentReceiptEpoch.current) return;
+      if (requestEpoch !== receiptSignal.current.readEpoch) return;
       // Kept where the panel can show it, so a failed read is never mistaken
       // for a Workspace with no Receipts.
       setRecentReceiptPage(null);
       // `preflight_unavailable` is reused by the daemon for this read, and its
       // shared copy says "Beacon could not record the preflight" -- false for a
-      // Query that records nothing. Translated at this seam rather than
-      // reworded globally, so the preflight command keeps its own sentence.
+      // Query that records nothing. A failed read and an unconfirmed
+      // preflight submission need different explanations.
       setRecentReceiptFailure(
         isPreflightUnavailable(error)
           ? "Beacon could not read recent Run and Receipt state."
           : describeLocalAccountError(error),
       );
     } finally {
-      if (requestEpoch === recentReceiptEpoch.current) setLoadingRecentReceipts(false);
+      if (requestEpoch === receiptSignal.current.readEpoch) setLoadingRecentReceipts(false);
     }
   }
 
@@ -1251,72 +1662,181 @@ export function App() {
     });
   }
 
-  async function openProject(projectId: string): Promise<boolean> {
-    let opened = false;
-    await runAction(async () => {
-      const [project, history, policy, policyHistory, repository, repositoryHistory] =
-        await Promise.all([
-          loadProject(projectId),
-          loadProjectCharterHistory(projectId),
-          loadProjectPolicy(projectId),
-          loadProjectPolicyHistory(projectId),
-          loadProjectRepository(projectId),
-          loadProjectRepositoryHistory(projectId),
-        ]);
-      if (history.at(-1)?.revision !== project.charter.revision) {
-        throw new Error("Beacon received inconsistent Project Charter history.");
+  async function openProjectChoice(choice: ProjectNavigationChoice): Promise<void> {
+    const { projectId } = choice;
+    supersedePendingProjectCreations();
+    if (choice.origin !== "link") {
+      cancelPendingObjectLink();
+    } else {
+      projectNavigation.current.linkPhase = "in_flight";
+    }
+
+    const expectedWorkspaceId = activeWorkspaceIdRef.current;
+    if (expectedWorkspaceId === null) {
+      if (choice.origin === "link") {
+        openingLinkedProject.current = "";
       }
-      if ((policyHistory.at(-1)?.revision ?? null) !== (policy?.revision ?? null)) {
-        throw new Error("Beacon received inconsistent Project Policy history.");
+      return;
+    }
+
+    const attemptId = ++projectNavigation.current.attemptId;
+    projectNavigation.current.inFlightAttemptId = attemptId;
+    const requestKey = choice.origin === "link" ? `${choice.linkEpoch}:${projectId}` : "";
+    const expectedForegroundEpoch = foregroundEpoch.current;
+    const expectedLockEpoch = receiptSignal.current.lockEpoch;
+
+    const isCurrentChoice = () =>
+      projectNavigation.current.attemptId === attemptId &&
+      foregroundEligible.current &&
+      foregroundEpoch.current === expectedForegroundEpoch &&
+      receiptSignal.current.lockEpoch === expectedLockEpoch &&
+      expectedWorkspaceId !== null &&
+      activeWorkspaceIdRef.current === expectedWorkspaceId &&
+      (choice.origin !== "link" || objectLinkEpoch.current === choice.linkEpoch);
+
+    let runEpoch: number | null = null;
+    try {
+      await runAction(
+        async () => {
+          runEpoch = actionRunEpoch.current;
+          projectNavigation.current.openActionEpoch = runEpoch;
+          const [project, history, policy, policyHistory, repository, repositoryHistory] =
+            await Promise.all([
+              loadProject(projectId),
+              loadProjectCharterHistory(projectId),
+              loadProjectPolicy(projectId),
+              loadProjectPolicyHistory(projectId),
+              loadProjectRepository(projectId),
+              loadProjectRepositoryHistory(projectId),
+            ]);
+          if (!isCurrentChoice()) return;
+
+          if (
+            expectedWorkspaceId === null ||
+            project.id !== projectId ||
+            project.workspaceId !== expectedWorkspaceId
+          ) {
+            throw new Error("Beacon received an unexpected Project or Workspace.");
+          }
+          if (history.at(-1)?.revision !== project.charter.revision) {
+            throw new Error("Beacon received inconsistent Project Charter history.");
+          }
+          if (
+            policy !== null &&
+            (policy.projectId !== projectId || policy.workspaceId !== expectedWorkspaceId)
+          ) {
+            throw new Error("Beacon received inconsistent Project Policy identity.");
+          }
+          if (
+            policyHistory.some(
+              (entry) =>
+                entry.projectId !== projectId || entry.workspaceId !== expectedWorkspaceId,
+            )
+          ) {
+            throw new Error("Beacon received inconsistent Project Policy history identity.");
+          }
+          if ((policyHistory.at(-1)?.revision ?? null) !== (policy?.revision ?? null)) {
+            throw new Error("Beacon received inconsistent Project Policy history.");
+          }
+          if (
+            repository !== null &&
+            (repository.projectId !== projectId ||
+              repository.workspaceId !== expectedWorkspaceId)
+          ) {
+            throw new Error("Beacon received inconsistent Project Repository identity.");
+          }
+          if (
+            repositoryHistory.some(
+              (entry) =>
+                entry.projectId !== projectId || entry.workspaceId !== expectedWorkspaceId,
+            )
+          ) {
+            throw new Error("Beacon received inconsistent Project Repository history identity.");
+          }
+          if ((repositoryHistory.at(-1)?.revision ?? null) !== (repository?.revision ?? null)) {
+            throw new Error("Beacon received inconsistent Project Repository history.");
+          }
+          if (!isCurrentChoice()) return;
+
+          // A verified detail can advance the list after a lost save reply.
+          // It says nothing about which submission produced that revision.
+          portfolio.revised(expectedWorkspaceId, project);
+          linkField.changeContext();
+          setSelectedProject(project);
+          setProjectSelectionVersion((version) => version + 1);
+          setCharterHistory(history);
+          setProjectPolicy(policy);
+          setProjectPolicyHistory(policyHistory);
+          setProjectRepository(repository);
+          setProjectRepositoryHistory(repositoryHistory);
+          setTeams(null);
+          setMissions(null);
+          setMissionsProjectId(null);
+          setProjectReadFailure("");
+          closeProjectComposer();
+          setLinkedMissionId(null);
+          // Only an accepted open replaces the selection and its pending requests.
+          // Even a same-ID reopen starts a fresh view.
+          retireProjectSelection();
+          displayedCharterRevision.current = project.charter.revision;
+          displayedBinding.current = repository;
+          clearActionErrorIf(
+            (owner) =>
+              owner.kind === "project" &&
+              (owner.selectionEpoch < projectSelectionEpoch.current ||
+                owner.surface === "selection"),
+          );
+          if (choice.origin === "receipt") {
+            setActiveApplication("Projects");
+          } else if (choice.origin === "link") {
+            setActiveApplication("Projects");
+            if (choice.linkKind === "project") {
+              setLinkedMissionId(null);
+              linkField.show(
+                "Opened the named Project from the Beacon link.",
+                { kind: "destination", epoch: choice.linkEpoch },
+              );
+              updatePendingObjectLink(null);
+              projectNavigation.current.linkPhase = "idle";
+            }
+          }
+        },
+        {
+          clearError: (owner) => owner.kind === "project" && owner.surface === "selection",
+          canPublishError: isCurrentChoice,
+          onError: () => {
+            if (choice.origin === "link" && isCurrentChoice()) {
+              linkField.show(
+                "Beacon could not open the Project named by that link.",
+                { kind: "refusal", epoch: choice.linkEpoch },
+              );
+              updatePendingObjectLink(null);
+              projectNavigation.current.linkPhase = "idle";
+            }
+          },
+          errorOwner: () => ({
+            kind: "project",
+            selectionEpoch: projectSelectionEpoch.current,
+            charterRevision: null,
+            repositoryRevision: null,
+            attemptId: null,
+            surface: "selection",
+          }),
+        },
+      );
+    } finally {
+      if (projectNavigation.current.inFlightAttemptId === attemptId) {
+        projectNavigation.current.inFlightAttemptId = null;
       }
-      if ((repositoryHistory.at(-1)?.revision ?? null) !== (repository?.revision ?? null)) {
-        throw new Error("Beacon received inconsistent Project Repository history.");
+      if (runEpoch !== null && projectNavigation.current.openActionEpoch === runEpoch) {
+        projectNavigation.current.openActionEpoch = null;
       }
-      setSelectedProject(project);
-      setCharterHistory(history);
-      setProjectPolicy(policy);
-      setProjectPolicyHistory(policyHistory);
-      setProjectRepository(repository);
-      setProjectRepositoryHistory(repositoryHistory);
-      setTeams(null);
-      setMissions(null);
-      setTeamConfigurations(null);
-      setProjectComposerOpen(false);
-      setCharterComposerOpen(false);
-      setPolicyComposerOpen(false);
-      setRepositoryComposerOpen(false);
-      setTeamComposerOpen(false);
-      setMissionComposerOpen(false);
-      setLinkedMissionId(null);
-      // The preflight Receipt on screen is Project-scoped and ephemeral: CheckPreflightSection
-      // speaks about "this Project" (CheckPreflight.tsx:78) and renders the stored commands and
-      // repository revision without ever receiving a Project key, so leaving it in place showed
-      // the Project just closed underneath the one just opened. Cleared beside the other
-      // Project-scoped state, and unconditionally -- re-opening the SAME Project is a fresh read
-      // too, and a Receipt from before it is stale in the same way, only harder to notice.
-      //
-      // Placement matters: this runs only after every Charter, Policy and Repository join has
-      // agreed, so a failed or refused open leaves the existing display untouched rather than
-      // blanking it on the way to an error.
-      setPreflightReceipt(null);
-      // Same place, same condition: this runs only after every Charter, Policy and Repository join
-      // has agreed, so a REFUSED open bumps nothing and a valid A observation still in flight stays
-      // publishable under A. Only an actual adoption retires the older observation.
-      preflightGeneration.current += 1;
-      opened = true;
-    });
-    return opened;
+      if (choice.origin === "link" && openingLinkedProject.current === requestKey) {
+        openingLinkedProject.current = "";
+      }
+    }
   }
 
-  // Leave the open Project for the portfolio the owner already holds. It reads nothing: no
-  // Projects re-fetch and no new navigation policy -- the list state is untouched, so returning to
-  // it is free and the rows are the ones already on screen.
-  //
-  // It resets the transient per-Project detail and form state, plus the preflight display. That is
-  // the same FAMILY `openProject` replaces when it adopts a Project, but not a literal equivalence:
-  // on main `openProject` did not clear the preflight display at all -- that is a separate pending
-  // change -- and neither the membership nor the order is asserted to match. Stored records are not
-  // touched.
   // Re-runs BOTH existing reads for the SAME selected Project: the bundle stays all-or-nothing and
   // no panel gets an independent fetch. Clearing the failure is what removes the Retry control while
   // the attempt is in flight, so a second click cannot start a second live request -- the pattern
@@ -1326,7 +1846,11 @@ export function App() {
     setProjectReadAttempt((attempt) => attempt + 1);
   }
 
+  // Return to the existing portfolio without a new read. Retire the
+  // detail, its editor and its preflight display together.
   function closeProject() {
+    retirePendingNavigation({ cancelPendingLink: true });
+    supersedePendingProjectCreations();
     setSelectedProject(null);
     setCharterHistory(null);
     setProjectPolicy(null);
@@ -1335,189 +1859,573 @@ export function App() {
     setProjectRepositoryHistory(null);
     setTeams(null);
     setMissions(null);
-    setTeamConfigurations(null);
+    setMissionsProjectId(null);
     setProjectReadFailure("");
-    setPreflightReceipt(null);
-    setProjectComposerOpen(false);
-    setCharterComposerOpen(false);
-    setPolicyComposerOpen(false);
-    setRepositoryComposerOpen(false);
-    setTeamComposerOpen(false);
-    setMissionComposerOpen(false);
+    retireProjectSelection();
+    closeProjectComposer();
     setLinkedMissionId(null);
   }
 
   async function createProjectFromCharter(draft: ProjectDraft) {
-    await runAction(async () => {
+    const expectedWorkspaceId = activeWorkspaceIdRef.current;
+    const composerSessionId = activeProjectComposerSession.current;
+    const draftRevision = projectDraftRevision.current;
+    if (
+      expectedWorkspaceId === null ||
+      composerSessionId === null ||
+      createdProjectName !== null ||
+      pendingProjectCreations.current.has(composerSessionId)
+    ) {
+      return;
+    }
+    cancelPendingObjectLink();
+    retirePendingNavigation({ cancelPendingLink: false });
+    const publishActionError = beginFeedback();
+    const attemptId = ++projectCreationAttempt.current;
+    const expectedForegroundEpoch = foregroundEpoch.current;
+    const expectedLockEpoch = receiptSignal.current.lockEpoch;
+    const pending: PendingProjectCreation = {
+      attemptId,
+      composerSessionId,
+      workspaceId: expectedWorkspaceId,
+      lockEpoch: expectedLockEpoch,
+      foregroundEpoch: expectedForegroundEpoch,
+      selectionSuperseded: false,
+      refusalSuperseded: false,
+    };
+    pendingProjectCreations.current.set(composerSessionId, pending);
+    setSubmittingProjectComposerIds((current) =>
+      current.includes(composerSessionId) ? current : [...current, composerSessionId],
+    );
+    clearActionErrorIf((owner) =>
+      owner.kind === "project" && (owner.surface === "selection" || owner.surface === "creation"),
+    );
+
+    const isSameWorkspaceWithoutLock = () =>
+      isVerifiedCurrentWorkspace(expectedWorkspaceId) &&
+      receiptSignal.current.lockEpoch === expectedLockEpoch;
+
+    const isOriginalComposerStillMounted = () =>
+      activeProjectComposerSession.current === composerSessionId &&
+      foregroundEpoch.current === expectedForegroundEpoch &&
+      isSameWorkspaceWithoutLock();
+
+    const canSelectCreatedProject = () =>
+      !pending.selectionSuperseded && isOriginalComposerStillMounted();
+
+    try {
       const created = await createProject(draft);
-      setProjects((current) => [
-        {
-          id: created.id,
-          name: created.name,
-          charterRevision: created.charter.revision,
-          autonomyProfile: created.charter.autonomyProfile,
-          createdAtMs: created.createdAtMs,
-        },
-        ...(current ?? []),
-      ]);
+      if (!isSameWorkspaceWithoutLock()) {
+        if (isVerifiedCurrentWorkspace(expectedWorkspaceId)) portfolio.refresh(expectedWorkspaceId);
+        return;
+      }
+      if (created.workspaceId !== expectedWorkspaceId) {
+        throw new Error("Beacon received a Project for another Workspace.");
+      }
+      portfolio.created(expectedWorkspaceId, {
+        id: created.id,
+        name: created.name,
+        charterRevision: created.charter.revision,
+        autonomyProfile: created.charter.autonomyProfile,
+        createdAtMs: created.createdAtMs,
+      });
+      if (!isOriginalComposerStillMounted()) return;
+      if (draftRevision !== projectDraftRevision.current) {
+        setCreatedProjectName(created.name);
+        return;
+      }
+      if (!canSelectCreatedProject()) {
+        closeProjectComposer();
+        return;
+      }
+
+      linkField.changeContext();
       setSelectedProject(created);
+      setProjectSelectionVersion((version) => version + 1);
       setCharterHistory([created.charter]);
       setProjectPolicy(null);
       setProjectPolicyHistory([]);
       setProjectRepository(null);
-    setPreflightReceipt(null);
-      setPreflightReceipt(null);
+      retireProjectSelection();
+      displayedCharterRevision.current = created.charter.revision;
+      displayedBinding.current = null;
+      clearActionErrorIf(
+        (owner) =>
+          owner.kind === "project" &&
+          (owner.selectionEpoch < projectSelectionEpoch.current ||
+            owner.surface === "selection"),
+      );
       setProjectRepositoryHistory([]);
       setTeams([]);
       setMissions([]);
-      setTeamConfigurations(null);
-      setProjectComposerOpen(false);
-      setCharterComposerOpen(false);
-      setPolicyComposerOpen(false);
-      setRepositoryComposerOpen(false);
-      setTeamComposerOpen(false);
-      setMissionComposerOpen(false);
-    });
+      setMissionsProjectId(created.id);
+      setProjectReadFailure("");
+      setLinkedMissionId(null);
+      closeProjectComposer();
+    } catch (error) {
+      if (!isSameWorkspaceWithoutLock()) return;
+      // Only draft validation is known to precede the write. A transport
+      // error (including local_request_failed) can follow a committed row.
+      // A newer open supersedes ordinary refusals, but if the form is still
+      // here the operator needs to know that submitting could duplicate it.
+      const refused = typeof error === "object" && error !== null &&
+        "code" in error && error.code === "invalid_project";
+      if (!refused) portfolio.unconfirmedCreate(expectedWorkspaceId, attemptId, draft.name);
+      if (!isOriginalComposerStillMounted() || (refused && pending.refusalSuperseded)) return;
+      const message = refused
+        ? describeLocalAccountError(error)
+        : `Beacon could not confirm whether the Project was created. It may already exist. Reopen Beacon and look for “${draft.name}” in Projects before trying again.`;
+      publishActionError(message, {
+        kind: "project",
+        selectionEpoch: projectSelectionEpoch.current,
+        charterRevision: null,
+        repositoryRevision: null,
+        attemptId,
+        surface: "creation",
+      });
+    } finally {
+      if (pendingProjectCreations.current.get(composerSessionId)?.attemptId === attemptId) {
+        pendingProjectCreations.current.delete(composerSessionId);
+      }
+      setSubmittingProjectComposerIds((current) =>
+        current.filter((id) => id !== composerSessionId),
+      );
+    }
+  }
+
+  function adoptCurrentCharterForDraft() {
+    const revision = displayedCharterRevision.current;
+    if (revision !== null) editor.adoptCharter(revision);
   }
 
   async function publishCharterRevision(draft: ProjectCharterDraft) {
-    if (!selectedProject) return;
-    await runAction(async () => {
-      const revised = await reviseProjectCharter(
-        selectedProject.id,
-        selectedProject.charter.revision,
-        draft,
-      );
-      setSelectedProject(revised);
-      setCharterHistory((current) => [...(current ?? []), revised.charter]);
-      setProjectPolicy((current) =>
-        current ? { ...current, appliesToCurrentCharter: false } : null,
-      );
-      setProjectPolicyHistory((current) =>
-        current?.map((policy) => ({ ...policy, appliesToCurrentCharter: false })) ?? null,
-      );
-      setProjectRepository((current) =>
-        current ? { ...current, appliesToCurrentCharter: false } : null,
-      );
-      setProjectRepositoryHistory((current) =>
-        current?.map((repository) => ({ ...repository, appliesToCurrentCharter: false })) ?? null,
-      );
-      setProjects((current) =>
-        current?.map((project) =>
-          project.id === revised.id
+    if (!selectedProject || editor.form?.kind !== "charter") return;
+    if (editor.form.charterRevision !== displayedCharterRevision.current) return;
+    const submission = editor.captureDraft();
+    const attemptId = ++latestCharterAttempt.current;
+    const selectionEpoch = projectSelectionEpoch.current;
+    const expectedCharterRevision = editor.form.charterRevision;
+    const expectedWorkspaceId = receiptSignal.current.workspaceId;
+    const expectedLockEpoch = receiptSignal.current.lockEpoch;
+    const expectedForegroundEpoch = foregroundEpoch.current;
+    const isSameWorkspaceWithoutLock = () =>
+      expectedWorkspaceId !== null &&
+      isVerifiedCurrentWorkspace(expectedWorkspaceId) &&
+      receiptSignal.current.lockEpoch === expectedLockEpoch;
+    const isSameWorkspaceSession = () =>
+      isSameWorkspaceWithoutLock() && foregroundEpoch.current === expectedForegroundEpoch;
+    const isCurrentSelection = () =>
+      projectSelectionEpoch.current === selectionEpoch && isSameWorkspaceSession();
+    const canPublishCharterError = (unconfirmed: boolean) =>
+      isCurrentSelection() &&
+      (submission.ownsFeedback() || unconfirmed) &&
+      attemptId > adoptedCharterAttempt.current;
+    await runAction(
+      async () => {
+        const revised = await reviseProjectCharter(
+          selectedProject.id,
+          expectedCharterRevision,
+          draft,
+        );
+        if (revised.workspaceId !== expectedWorkspaceId || revised.id !== selectedProject.id) {
+          throw new Error("Beacon received a Charter for another Project.");
+        }
+        if (!isSameWorkspaceWithoutLock()) {
+          if (expectedWorkspaceId !== null && isVerifiedCurrentWorkspace(expectedWorkspaceId)) {
+            portfolio.refresh(expectedWorkspaceId);
+          }
+          return;
+        }
+        if (expectedWorkspaceId !== null) {
+          portfolio.revised(expectedWorkspaceId, revised);
+        }
+        if (!isCurrentSelection()) return;
+        const previousCharterRevision = displayedCharterRevision.current ?? 0;
+        const advancesDisplayedCharter = revised.charter.revision > previousCharterRevision;
+        setCharterHistory((current) => mergeProjectCharterHistory(current, revised.charter));
+        if (!advancesDisplayedCharter) return;
+        displayedCharterRevision.current = revised.charter.revision;
+        adoptedCharterAttempt.current = Math.max(adoptedCharterAttempt.current, attemptId);
+        setSelectedProject(revised);
+        setProjectPolicy((current) =>
+          current
             ? {
-                ...project,
-                charterRevision: revised.charter.revision,
-                autonomyProfile: revised.charter.autonomyProfile,
+                ...current,
+                appliesToCurrentCharter:
+                  current.appliesToCurrentCharter &&
+                  current.charterRevision === revised.charter.revision,
               }
-            : project,
-        ) ?? null,
+            : null,
+        );
+        setProjectPolicyHistory((current) =>
+          current?.map((policy) => ({
+            ...policy,
+            appliesToCurrentCharter:
+              policy.appliesToCurrentCharter &&
+              policy.charterRevision === revised.charter.revision,
+          })) ?? null,
+        );
+        setProjectRepository((current) =>
+          current
+            ? {
+                ...current,
+                appliesToCurrentCharter:
+                  current.appliesToCurrentCharter &&
+                  current.charterRevision === revised.charter.revision,
+              }
+            : null,
+        );
+        setProjectRepositoryHistory((current) =>
+          current?.map((repository) => ({
+            ...repository,
+            appliesToCurrentCharter:
+              repository.appliesToCurrentCharter &&
+              repository.charterRevision === revised.charter.revision,
+          })) ?? null,
+        );
+        // The saved revision changes which detail may be shown. It cannot
+        // settle a separate preflight or authorize a second one.
+        clearActionErrorIf(
+          (owner) =>
+            owner.kind === "project" &&
+            owner.selectionEpoch === selectionEpoch &&
+            ((owner.surface === "charter" &&
+              owner.attemptId !== null &&
+              owner.attemptId < attemptId) ||
+              ((owner.surface === "preflight" ||
+                (owner.surface === "binding" && !owner.unconfirmed && !editor.ownsBinding(owner.charterRevision))) &&
+                owner.charterRevision !== null &&
+                owner.charterRevision < revised.charter.revision)),
+        );
+        if (attemptId === latestCharterAttempt.current) submission.closeIfUnchanged();
+      },
+      {
+        canPublishError: canPublishCharterError,
+        errorOwner: {
+          kind: "project",
+          selectionEpoch,
+          charterRevision: expectedCharterRevision,
+          repositoryRevision: null,
+          attemptId,
+          surface: "charter",
+        },
+      },
+    );
+  }
+
+  // A failed navigation does not revoke the displayed Project. Only replacing the
+  // selection or its editor retires these results, including configuration reads.
+  async function runEditorRequest<T>(
+    operation: EditorOperation,
+    load: () => Promise<T>,
+    accept: (result: T) => void,
+  ) {
+    if (!selectedProject) return;
+    const request = editor.beginRequest(operation === "prepare" ? "prepare" : "submit");
+    if (!request) return;
+    const selectionEpoch = projectSelectionEpoch.current;
+    const current = () =>
+      request.current() &&
+      selectionEpoch === projectSelectionEpoch.current &&
+      activeWorkspaceIdRef.current === selectedProject.workspaceId;
+    try {
+      await runAction(
+        async () => {
+          const result = await load();
+          if (!current()) return;
+          accept(result);
+          if (operation !== "prepare") editor.closeAfterSave();
+        },
+        {
+          canPublishError: current,
+          errorOwner: {
+            kind: "project",
+            selectionEpoch,
+            charterRevision: selectedProject.charter.revision,
+            repositoryRevision: null,
+            attemptId: null,
+            surface: "editor",
+            operation,
+          },
+        },
       );
-      setCharterComposerOpen(false);
-    });
+    } finally {
+      request.finish();
+    }
   }
 
   async function publishTeamLeadPolicy(draft: ProjectPolicyDraft) {
-    if (!selectedProject) return;
-    await runAction(async () => {
-      const published = await publishProjectPolicy(
-        selectedProject.id,
-        selectedProject.charter.revision,
-        projectPolicy?.revision ?? null,
-        draft,
-      );
-      setProjectPolicy(published);
-      setProjectPolicyHistory((current) => [...(current ?? []), published]);
-      setPolicyComposerOpen(false);
-      setRepositoryComposerOpen(false);
-    });
+    if (!selectedProject || editor.form?.kind !== "policy") return;
+    const expectedCharterRevision = editor.form.charterRevision;
+    if (expectedCharterRevision !== displayedCharterRevision.current) return;
+    const prior = projectPolicy?.revision ?? null;
+    await runEditorRequest(
+      "policy",
+      () => publishProjectPolicy(selectedProject.id, expectedCharterRevision, prior, draft),
+      (published) => {
+        if (
+          published.workspaceId !== selectedProject.workspaceId ||
+          published.projectId !== selectedProject.id ||
+          published.charterRevision !== expectedCharterRevision ||
+          published.revision !== (prior ?? 0) + 1
+        ) throw new Error("Beacon received an inconsistent Policy revision.");
+        // A publication compares the prior revision before advancing it.
+        // This settles a lost reply on that basis. Team and Mission saves
+        // have no equivalent guarantee.
+        clearActionErrorIf((owner) =>
+          owner.kind === "project" && owner.selectionEpoch === projectSelectionEpoch.current &&
+          owner.surface === "editor" && owner.operation === "policy" && owner.unconfirmed === true
+        );
+        const policy = {
+          ...published,
+          appliesToCurrentCharter:
+            published.appliesToCurrentCharter &&
+            published.charterRevision === displayedCharterRevision.current,
+        };
+        setProjectPolicy(policy);
+        setProjectPolicyHistory((current) => [...(current ?? []), policy]);
+      },
+    );
   }
 
   async function bindRepository(draft: RepositoryDraft) {
-    if (!selectedProject) return;
-    await runAction(async () => {
-      const bound = await bindProjectRepository(
-        selectedProject.id,
-        selectedProject.charter.revision,
-        projectRepository?.revision ?? null,
-        draft,
-      );
-      setProjectRepository(bound);
-      setProjectRepositoryHistory((current) => [...(current ?? []), bound]);
-      // The Receipt described the previous binding, so it no longer applies.
-      setPreflightReceipt(null);
-      setRepositoryComposerOpen(false);
-    });
+    if (!selectedProject || editor.form?.kind !== "repository") return;
+    if (editor.form.charterRevision !== displayedCharterRevision.current) return;
+    editor.cancelPreparation();
+    const attemptId = ++latestBindingAttempt.current;
+    const submission = editor.captureDraft();
+    const selectionEpoch = projectSelectionEpoch.current;
+    const expectedCharterRevision = editor.form.charterRevision;
+    const expectedPriorRepositoryRevision = editor.form.baseRevision;
+    const expectedPriorRepositoryRevisionArg =
+      expectedPriorRepositoryRevision === 0 ? null : expectedPriorRepositoryRevision;
+    const expectedWorkspaceId = receiptSignal.current.workspaceId;
+    const expectedLockEpoch = receiptSignal.current.lockEpoch;
+    const expectedForegroundEpoch = foregroundEpoch.current;
+    const isCurrentSelection = () =>
+      projectSelectionEpoch.current === selectionEpoch &&
+      receiptSignal.current.unlocked &&
+      receiptSignal.current.workspaceId !== null &&
+      receiptSignal.current.workspaceId === expectedWorkspaceId &&
+      receiptSignal.current.lockEpoch === expectedLockEpoch &&
+      foregroundEpoch.current === expectedForegroundEpoch;
+    const canPublishBindingError = (unconfirmed: boolean, code: unknown) =>
+      isCurrentSelection() &&
+      (submission.ownsFeedback() || unconfirmed) &&
+      (code !== "stale_charter_revision" || !submission.bindingAdoptedCharter()) &&
+      attemptId > adoptedBindingAttempt.current;
+    await runAction(
+      async () => {
+        const bound = await bindProjectRepository(
+          selectedProject.id,
+          expectedCharterRevision,
+          expectedPriorRepositoryRevisionArg,
+          draft,
+        );
+        if (!isCurrentSelection()) return;
+        if (bound.workspaceId !== selectedProject.workspaceId || bound.projectId !== selectedProject.id) {
+          throw new Error("Beacon received a Repository for another Project.");
+        }
+        const currentCharterRevision = displayedCharterRevision.current;
+        const appliesToCurrentCharter =
+          bound.appliesToCurrentCharter &&
+          currentCharterRevision !== null &&
+          bound.charterRevision === currentCharterRevision;
+        const normalizedBound: ProjectRepository = {
+          ...bound,
+          appliesToCurrentCharter,
+        };
+        const previousRepositoryRevision = displayedBinding.current?.revision ?? 0;
+        const advancesDisplayedRepository = normalizedBound.revision > previousRepositoryRevision;
+        setProjectRepositoryHistory((current) =>
+          mergeProjectRepositoryHistory(current, normalizedBound),
+        );
+        if (advancesDisplayedRepository) {
+          displayedBinding.current = normalizedBound;
+          adoptedBindingAttempt.current = Math.max(adoptedBindingAttempt.current, attemptId);
+          setProjectRepository(normalizedBound);
+          clearActionErrorIf((owner) => {
+            if (owner.kind !== "project" || owner.selectionEpoch !== selectionEpoch) return false;
+            const current = appliesToCurrentCharter && owner.charterRevision === normalizedBound.charterRevision;
+            if (owner.surface === "binding") {
+              return (owner.unconfirmed || current) && owner.attemptId !== null && owner.attemptId < attemptId;
+            }
+            return current && owner.surface === "preflight" &&
+              (owner.repositoryRevision === null || owner.repositoryRevision < normalizedBound.revision);
+          });
+          if (appliesToCurrentCharter && attemptId === latestBindingAttempt.current) submission.closeIfUnchanged();
+        }
+      },
+      {
+        canPublishError: canPublishBindingError,
+        errorOwner: {
+          kind: "project",
+          selectionEpoch,
+          charterRevision: expectedCharterRevision,
+          repositoryRevision: expectedPriorRepositoryRevision,
+          attemptId,
+          surface: "binding",
+        },
+      },
+    );
   }
 
   async function preflightChecks() {
     if (!selectedProject) return;
-    const generation = preflightGeneration.current;
-    await runAction(async () => {
-      const receipt = await preflightProjectChecks(selectedProject.id);
-      // The observation is published only if the Project it was started for is still the adopted
-      // one. Nothing is filtered by text and no valid result is overwritten first: a retired
-      // observation simply never becomes the display.
-      if (preflightGeneration.current !== generation) return;
-      setPreflightReceipt(receipt);
-    });
+    const request = preflight.begin();
+    if (!request) return;
+    const selectionEpoch = projectSelectionEpoch.current;
+    const charterRevision = selectedProject.charter.revision;
+    const repositoryRevision = projectRepository?.revision ?? null;
+    const token: PreflightSignalToken = {
+      workspaceId: receiptSignal.current.workspaceId,
+      lockEpoch: receiptSignal.current.lockEpoch,
+    };
+    const current = () =>
+      request.current() &&
+      receiptSignal.current.unlocked &&
+      receiptSignal.current.workspaceId === selectedProject.workspaceId &&
+      receiptSignal.current.lockEpoch === token.lockEpoch;
+
+    try {
+      await runAction(
+        async () => {
+          preflightActionEpoch.current = actionRunEpoch.current;
+          let receipt: PreflightReceipt;
+          try {
+            receipt = await preflightProjectChecks(selectedProject.id);
+            if (!belongsToProject(receipt, selectedProject)) {
+              throw new Error("Beacon could not match the preflight Receipt to this Project.");
+            }
+          } catch (error) {
+            settlePreflightSignal(token, "unknown");
+            if (current()) request.settle(null);
+            throw error;
+          }
+          settlePreflightSignal(token, "recorded");
+          if (current()) request.settle(receipt);
+        },
+        {
+          // Preserve the unknown status, but never put an old action error
+          // against a new Charter or a newer binding for this Charter.
+          canPublishError: () =>
+            current() &&
+            displayedCharterRevision.current === charterRevision &&
+            (displayedBinding.current?.charterRevision !== charterRevision ||
+              displayedBinding.current.revision === repositoryRevision),
+          errorOwner: {
+            kind: "project",
+            selectionEpoch,
+            charterRevision,
+            repositoryRevision,
+            attemptId: null,
+            surface: "preflight",
+          },
+        },
+      );
+    } finally {
+      if (request.current()) preflightActionEpoch.current = null;
+      request.finish();
+    }
   }
 
   async function prepareTeamFormation() {
-    await runAction(async () => {
-      setTeamConfigurations(await loadResidentConfigurations());
-      setCharterComposerOpen(false);
-      setPolicyComposerOpen(false);
-      setRepositoryComposerOpen(false);
-      setMissionComposerOpen(false);
-      setTeamComposerOpen(true);
-    });
+    if (editor.form?.kind === "team") {
+      editor.recheckTeam();
+      return;
+    }
+    await runEditorRequest(
+      "prepare",
+      loadResidentConfigurations,
+      (configurations) => editor.open(teamEditor(configurations)),
+    );
   }
 
   async function formProjectTeam(draft: TeamDraft) {
-    await runAction(async () => {
-      const formed = await formTeam(draft);
-      setTeams((current) =>
-        [...(current ?? []), formed].sort(
-          (left, right) => left.formedAtMs - right.formedAtMs || left.id.localeCompare(right.id),
-        ),
-      );
-      setTeamComposerOpen(false);
-      setTeamConfigurations(null);
-    });
-  }
-
-  function openMissionComposer() {
-    setCharterComposerOpen(false);
-    setPolicyComposerOpen(false);
-    setRepositoryComposerOpen(false);
-    setTeamComposerOpen(false);
-    setTeamConfigurations(null);
-    setMissionComposerOpen(true);
+    if (!selectedProject || editor.form?.kind !== "team" || editor.form.roster.status !== "ready") return;
+    await runEditorRequest(
+      "team",
+      () => formTeam(draft),
+      (formed) => {
+        if (formed.projectId !== selectedProject.id || formed.workspaceId !== selectedProject.workspaceId) {
+          throw new Error("Beacon received a Team for another Project.");
+        }
+        // A read that already includes this Team may have newer eligibility
+        // than the formation reply. Only fill a missing row.
+        setTeams((current) => current?.some((team) => team.id === formed.id)
+          ? current
+          : mergeProjectRows(current, [formed], (row) => row.formedAtMs));
+      },
+    );
   }
 
   async function admitProjectMission(draft: MissionDraft) {
-    await runAction(async () => {
-      const admitted = await admitMission(draft);
-      setMissions((current) =>
-        [...(current ?? []), admitted].sort(
-          (left, right) =>
-            left.admittedAtMs - right.admittedAtMs || left.id.localeCompare(right.id),
-        ),
-      );
-      setMissionComposerOpen(false);
-    });
+    if (!selectedProject || editor.form?.kind !== "mission" || missionsProjectId !== selectedProject.id) return;
+    if (
+      draft.expectedCharterRevision !== editor.form.charterRevision ||
+      draft.expectedCharterRevision !== displayedCharterRevision.current
+    ) return;
+    await runEditorRequest(
+      "mission",
+      () => admitMission(draft),
+      (admitted) => {
+        if (admitted.projectId !== selectedProject.id || admitted.workspaceId !== selectedProject.workspaceId) {
+          throw new Error("Beacon received a Mission for another Project.");
+        }
+        setMissions((current) => mergeProjectRows(current, [admitted], (row) => row.admittedAtMs));
+      },
+    );
   }
 
-  async function runAction(action: () => Promise<void>) {
+  async function runAction(
+    action: () => Promise<void>,
+    options?: {
+      clearError?: (owner: ActionErrorOwner) => boolean;
+      canPublishError?: (unconfirmed: boolean, code: unknown) => boolean;
+      onError?: () => void;
+      errorOwner?: ActionErrorOwner | (() => ActionErrorOwner);
+    },
+  ) {
+    const publishActionError = beginFeedback();
+    const epoch = ++actionRunEpoch.current;
     setBusy(true);
-    setActionError("");
+    if (options?.clearError) {
+      clearActionErrorIf(options.clearError);
+    } else {
+      clearTransientFeedback(options?.errorOwner);
+    }
     try {
       await action();
     } catch (error) {
-      setActionError(describeLocalAccountError(error));
+      const code = typeof error === "object" && error !== null && "code" in error ? error.code : null;
+      // Store errors cannot tell the operator whether a submitted save
+      // took effect. Keep them distinct from a stale or invalid draft.
+      const unconfirmed = typeof code !== "string" || code === "local_request_failed" ||
+        code === "project_unavailable" || code === "project_repository_unavailable";
+      if (options?.canPublishError && !options.canPublishError(unconfirmed, code)) return;
+      options?.onError?.();
+      const owner =
+        typeof options?.errorOwner === "function"
+          ? options.errorOwner()
+          : (options?.errorOwner ?? { kind: "other" });
+      let message = describeLocalAccountError(error);
+      if (owner.kind === "project" && owner.surface === "preflight" && isPreflightUnavailable(error)) {
+        message = "Beacon could not confirm the preflight.";
+      }
+      if (owner.kind === "project") {
+        if (owner.surface === "binding" && code === "stale_charter_revision") {
+          publishActionError(message, { ...owner, staleCharter: true });
+          return;
+        }
+        const notice = unconfirmedSaveMessage(owner, code, unconfirmed);
+        if (notice) {
+          publishActionError(notice, { ...owner, unconfirmed: true });
+          return;
+        }
+      }
+      publishActionError(message, owner);
     } finally {
-      setBusy(false);
+      if (actionRunEpoch.current === epoch) setBusy(false);
     }
   }
 
@@ -1545,7 +2453,23 @@ export function App() {
                 starterOrganization.decision === "proposed"
               }
               onClick={() => {
-                setActionError("");
+                const sameApplication = activeApplication === application;
+                if (sameApplication && application === "Projects") {
+                  retirePendingNavigation({ cancelPendingLink: true });
+                  if (projects === null && portfolio.failed) {
+                    portfolio.retry();
+                  } else if (projects !== null) {
+                    clearTransientFeedback();
+                  }
+                  return;
+                }
+                retirePendingNavigation({ cancelPendingLink: true });
+                if (application !== "Projects") {
+                  editor.leaveProjects();
+                  supersedePendingProjectCreations();
+                  closeProjectComposer();
+                }
+                clearTransientFeedback();
                 setActiveApplication(application);
               }}
             >
@@ -1663,7 +2587,7 @@ export function App() {
                 </form>
               )}
             </section>
-          ) : !starterOrganization ? (
+          ) : !starterOrganization || !workspaceVerifiedForReceipts ? (
             <p role="status">Loading Briefing</p>
           ) : starterOrganization.decision === "proposed" ? (
             <StarterOrganizationStep
@@ -1676,96 +2600,107 @@ export function App() {
               onDiscard={discardStarterRoster}
             />
           ) : activeApplication === "Projects" ? (
-            <ProjectsWorkspace
-              projects={projects}
-              selectedProject={selectedProject}
-              charterHistory={charterHistory}
-              projectPolicy={projectPolicy}
-              projectPolicyHistory={projectPolicyHistory}
-              projectRepository={projectRepository}
-              projectRepositoryHistory={projectRepositoryHistory}
-              teams={teams}
-              missions={missions}
-              linkedMissionId={linkedMissionId}
-              residents={residents}
-              teamConfigurations={teamConfigurations}
-              composerOpen={projectComposerOpen}
-              charterComposerOpen={charterComposerOpen}
-              policyComposerOpen={policyComposerOpen}
-              repositoryComposerOpen={repositoryComposerOpen}
-              preflightReceipt={preflightReceipt}
-              teamComposerOpen={teamComposerOpen}
-              missionComposerOpen={missionComposerOpen}
-              busy={busy}
-              error={actionError}
-              onCreate={() => {
-                setSelectedProject(null);
-                setCharterHistory(null);
-                setProjectPolicy(null);
-                setProjectPolicyHistory(null);
-                setProjectRepository(null);
-    setPreflightReceipt(null);
-      setPreflightReceipt(null);
-                setProjectRepositoryHistory(null);
-                setTeams(null);
-                setMissions(null);
-                setTeamConfigurations(null);
-                setProjectComposerOpen(true);
-                setCharterComposerOpen(false);
-                setPolicyComposerOpen(false);
-                setRepositoryComposerOpen(false);
-                setTeamComposerOpen(false);
-                setMissionComposerOpen(false);
-              }}
-              onCancelCreate={() => setProjectComposerOpen(false)}
-              onOpenProject={openProject}
-              onCloseProject={closeProject}
-              projectReadFailure={projectReadFailure}
-              onRetryProjectRead={retryProjectRead}
-              onCopyObjectLink={(link) => void copyObjectLink(link)}
-              onSubmitProject={createProjectFromCharter}
-              onReviseCharter={() => {
-                setPolicyComposerOpen(false);
-                setRepositoryComposerOpen(false);
-                setTeamComposerOpen(false);
-                setTeamConfigurations(null);
-                setMissionComposerOpen(false);
-                setCharterComposerOpen(true);
-              }}
-              onCancelCharterRevision={() => setCharterComposerOpen(false)}
-              onSubmitCharterRevision={publishCharterRevision}
-              onOpenPolicyComposer={() => {
-                setCharterComposerOpen(false);
-                setRepositoryComposerOpen(false);
-                setTeamComposerOpen(false);
-                setTeamConfigurations(null);
-                setMissionComposerOpen(false);
-                setPolicyComposerOpen(true);
-              }}
-              onCancelPolicyComposer={() => setPolicyComposerOpen(false)}
-              onSubmitProjectPolicy={(draft) => void publishTeamLeadPolicy(draft)}
-              onOpenRepositoryComposer={() => {
-                setCharterComposerOpen(false);
-                setPolicyComposerOpen(false);
-                setTeamComposerOpen(false);
-                setTeamConfigurations(null);
-                setMissionComposerOpen(false);
-                setRepositoryComposerOpen(true);
-              }}
-              onCancelRepositoryComposer={() => setRepositoryComposerOpen(false)}
-              onSubmitProjectRepository={(draft) => void bindRepository(draft)}
-              onPreflightChecks={() => void preflightChecks()}
-              onOpenTeamComposer={() => void prepareTeamFormation()}
-              onCancelTeamComposer={() => {
-                setTeamComposerOpen(false);
-                setTeamConfigurations(null);
-              }}
-              onSubmitTeam={(draft) => void formProjectTeam(draft)}
-              onOpenMissionComposer={openMissionComposer}
-              onCancelMissionComposer={() => setMissionComposerOpen(false)}
-              onSubmitMission={(draft) => void admitProjectMission(draft)}
-              onSampleProjectInstalled={() => setProjects(null)}
-            />
+            <>
+              {projectsListFailure && (
+                <p className={classes.actionError} role="alert">
+                  {projectsListFailure.message}
+                </p>
+              )}
+              <ProjectsWorkspace
+                projects={projects}
+                previousRows={portfolio.previousRows}
+                listFailed={portfolio.failed}
+                selectedProject={selectedProject}
+                charterHistory={charterHistory}
+                projectPolicy={projectPolicy}
+                projectPolicyHistory={projectPolicyHistory}
+                projectRepository={projectRepository}
+                projectRepositoryHistory={projectRepositoryHistory}
+                teams={teams}
+                teamsCurrent={missionsProjectId === selectedProject?.id}
+                missions={missions}
+                linkedMissionId={linkedMissionId}
+                residents={residents}
+                creation={projectComposerOpen ? {
+                  createdProjectName,
+                  onEdited: () => { projectDraftRevision.current += 1; },
+                  onUseEdits: () => setCreatedProjectName(null),
+                } : null}
+                editor={editor.view(adoptCurrentCharterForDraft)}
+                preflight={preflight.view}
+                preparingTeam={editor.preparingTeam}
+                busy={busy || projectComposerBusy || editor.submitting}
+                error={actionError}
+                feedbackNotes={selectedProject ? projectNotes : [
+                  ...projectNotes,
+                  ...portfolio.earlierCreationNotes(creationErrorAttempt),
+                ]}
+                onCreate={() => {
+                  retirePendingNavigation({ cancelPendingLink: true });
+                  supersedePendingProjectCreations();
+                  setSelectedProject(null);
+                  setCharterHistory(null);
+                  setProjectPolicy(null);
+                  setProjectPolicyHistory(null);
+                  setProjectRepository(null);
+                  setProjectReadFailure("");
+                  setLinkedMissionId(null);
+                  retireProjectSelection();
+                  setProjectRepositoryHistory(null);
+                  setTeams(null);
+                  setMissions(null);
+                  setMissionsProjectId(null);
+
+                  openProjectComposer();
+                }}
+                onCancelCreate={() => {
+                  retirePendingNavigation({ cancelPendingLink: false });
+                  supersedePendingProjectCreations();
+                  closeProjectComposer();
+                }}
+                onOpenProject={(projectId) =>
+                  void openProjectChoice({ origin: "portfolio", projectId })
+                }
+                onCloseProject={closeProject}
+                projectReadFailure={projectReadFailure}
+                onRetryProjectRead={retryProjectRead}
+                onCopyObjectLink={(link) => void linkField.copy(link)}
+                onSubmitProject={createProjectFromCharter}
+                onReviseCharter={() => {
+                  if (selectedProject) {
+                    editor.open(charterEditor(selectedProject.charter));
+                  }
+                }}
+                onCancelEditor={editor.close}
+                onSubmitCharterRevision={publishCharterRevision}
+                onOpenPolicyComposer={() => {
+                  if (selectedProject) {
+                    editor.open(policyEditor(selectedProject.charter.revision, projectPolicy));
+                  }
+                }}
+                onSubmitProjectPolicy={(draft) => void publishTeamLeadPolicy(draft)}
+                onOpenRepositoryComposer={() => {
+                  if (selectedProject) {
+                    editor.open(repositoryEditor(
+                      selectedProject.charter.revision,
+                      displayedBinding.current?.revision ?? projectRepository?.revision ?? 0,
+                      projectRepository,
+                    ));
+                  }
+                }}
+                onSubmitProjectRepository={(draft) => void bindRepository(draft)}
+                onPreflightChecks={() => void preflightChecks()}
+                onOpenTeamComposer={() => void prepareTeamFormation()}
+                onSubmitTeam={(draft) => void formProjectTeam(draft)}
+                onOpenMissionComposer={() => {
+                  if (selectedProject) {
+                    editor.open(missionEditor(selectedProject.charter.revision));
+                  }
+                }}
+                onSubmitMission={(draft) => void admitProjectMission(draft)}
+                sampleInstallation={sampleInstallation}
+              />
+            </>
           ) : (
             <Briefing
               classes={classes}
@@ -1773,7 +2708,8 @@ export function App() {
               residents={residents}
               replacementKey={replacementKey}
               busy={busy}
-              error={actionError}
+              errors={briefingErrors}
+              navigationNote={briefingNavigation}
               localModelDiscovery={localModelDiscovery}
               localModelActivations={localModelActivations}
               localModelReview={localModelReview}
@@ -1796,6 +2732,7 @@ export function App() {
               onRefreshResidents={refreshResidents}
               onOpenReceiptProject={openProjectFromReceipt}
               recentReceiptPage={recentReceiptPage}
+              recentReceiptFreshness={recentReceiptFreshness}
               loadingRecentReceipts={loadingRecentReceipts}
               recentReceiptFailure={recentReceiptFailure}
               onRefreshReceipts={loadRecentReceipts}
@@ -1878,15 +2815,18 @@ export function App() {
             >
               <Input
                 aria-label="Beacon link"
-                value={objectLinkInput}
-                onChange={(_, data) => setObjectLinkInput(data.value)}
+                value={linkField.input}
+                onChange={(_, data) => linkField.edit(data.value)}
               />
             </Field>
-            <Button type="submit" size="small" disabled={!session || objectLinkInput.trim() === ""}>
+            <Button type="submit" size="small" disabled={!session || linkField.input.trim() === ""}>
               Open Beacon link
             </Button>
           </form>
-          {objectLinkMessage && <p role="status">{objectLinkMessage}</p>}
+          {linkField.message && <p role="status">{linkField.message}</p>}
+          {linkField.earlierRefusal && (
+            <p role="status">The earlier link did not open. {linkField.earlierRefusal}</p>
+          )}
         </aside>
       </div>
     </FluentProvider>
@@ -2052,6 +2992,39 @@ function StarterOrganizationStep({
   );
 }
 
+// Teams and Missions are append-only for a selection. The paired read can
+// observe a write before its own confirmation, or finish with an older snapshot.
+function mergeProjectRows<T extends { id: string }>(
+  current: T[] | null,
+  incoming: T[],
+  timestamp: (row: T) => number,
+): T[] {
+  if (!current?.length) return incoming;
+  const rows = new Map(current.map((row) => [row.id, row]));
+  for (const row of incoming) rows.set(row.id, row);
+  return [...rows.values()].sort(
+    (left, right) => timestamp(left) - timestamp(right) || left.id.localeCompare(right.id),
+  );
+}
+
+function mergeProjectCharterHistory(
+  current: ProjectCharter[] | null,
+  entry: ProjectCharter,
+): ProjectCharter[] {
+  const existing = current ?? [];
+  if (existing.some((item) => item.revision === entry.revision)) return existing;
+  return [...existing, entry].sort((left, right) => left.revision - right.revision);
+}
+
+function mergeProjectRepositoryHistory(
+  current: ProjectRepository[] | null,
+  entry: ProjectRepository,
+): ProjectRepository[] {
+  const existing = current ?? [];
+  if (existing.some((item) => item.revision === entry.revision)) return existing;
+  return [...existing, entry].sort((left, right) => left.revision - right.revision);
+}
+
 function replaceLocalModelActivation(
   current: LocalModelActivation[] | null,
   replacement: LocalModelActivation,
@@ -2088,7 +3061,8 @@ function Briefing({
   residents,
   replacementKey,
   busy,
-  error,
+  errors,
+  navigationNote,
   localModelDiscovery,
   localModelActivations,
   localModelReview,
@@ -2110,6 +3084,7 @@ function Briefing({
   onRetireResident,
   onRefreshResidents,
   recentReceiptPage,
+  recentReceiptFreshness,
   loadingRecentReceipts,
   recentReceiptFailure,
   onRefreshReceipts,
@@ -2121,7 +3096,8 @@ function Briefing({
   residents: ResidentAgentView[] | null;
   replacementKey: string;
   busy: boolean;
-  error: string;
+  errors: string[];
+  navigationNote: string;
   localModelDiscovery: LocalModelDiscoveryReport | null;
   localModelActivations: LocalModelActivation[] | null;
   localModelReview: LocalModelActivationReview | null;
@@ -2154,6 +3130,7 @@ function Briefing({
   onRetireResident: (resident: ResidentAgentView) => void;
   onRefreshResidents: () => void;
   recentReceiptPage: RecentReceiptPage | null;
+  recentReceiptFreshness: RecentReceiptFreshness;
   loadingRecentReceipts: boolean;
   recentReceiptFailure: string;
   onRefreshReceipts: () => void;
@@ -2238,12 +3215,14 @@ function Briefing({
       </Button>
       <BriefingReceipts
         page={recentReceiptPage}
+        freshness={recentReceiptFreshness}
         failure={recentReceiptFailure}
         loading={loadingRecentReceipts}
         disabled={busy}
         onRefresh={onRefreshReceipts}
         onOpenProject={onOpenReceiptProject}
       />
+      {navigationNote && <p role="alert" className={classes.actionError}>{navigationNote}</p>}
       {retirementCandidate && (
         <section
           className={classes.retirementConfirm}
@@ -2302,7 +3281,9 @@ function Briefing({
           <code className={classes.recoveryKey}>{replacementKey}</code>
         </>
       )}
-      {error && <p className={classes.actionError}>{error}</p>}
+      {errors.map((message) => (
+        <p key={message} className={classes.actionError}>{message}</p>
+      ))}
       <div className={classes.actions}>
         <Button onClick={onLock} disabled={busy}>
           Lock Beacon

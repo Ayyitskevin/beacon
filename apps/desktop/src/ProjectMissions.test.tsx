@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 
@@ -90,7 +90,7 @@ function renderMissions(missions: MissionView[], teams: TeamView[] | null = [tea
       teams={teams}
       missions={missions}
       linkedMissionId={null}
-      composerOpen={false}
+      draft={null}
       busy={false}
       onOpenComposer={() => {}}
       onCancel={() => {}}
@@ -120,8 +120,8 @@ beforeEach(() => {
   });
 });
 
-it("shows the exact saved success conditions, constraints and prohibitions in authored order", () => {
-  renderMissions([fullMission]);
+it("shows the exact saved success conditions, constraints and prohibitions in authored order", async () => {
+  await act(async () => renderMissions([fullMission]));
   const card = within(cardFor(fullMission.desiredOutcome));
 
   expect(
@@ -147,8 +147,8 @@ it("shows the exact saved success conditions, constraints and prohibitions in au
   ).not.toBeInTheDocument();
 });
 
-it("says None recorded for empty constraints and prohibitions instead of inventing them", () => {
-  renderMissions([bareMission]);
+it("says None recorded for empty constraints and prohibitions instead of inventing them", async () => {
+  await act(async () => renderMissions([bareMission]));
   const card = within(cardFor(bareMission.desiredOutcome));
 
   expect(
@@ -164,6 +164,25 @@ it("says None recorded for empty constraints and prohibitions instead of inventi
     "B9.MISSION.EMPTY_IS_HONEST",
   ).toBe(2);
 });
+
+it.each(["waiting", "empty"] as const)(
+  "distinguishes an unchecked Team from a checked mismatch in Recorded identities (%s)",
+  async (phase) => {
+    const user = userEvent.setup();
+    renderMissions([fullMission], phase === "waiting" ? null : []);
+    const card = within(cardFor(fullMission.desiredOutcome));
+    await user.click(card.getByText("Recorded identities"));
+    expect(card.getByText(fullMission.teamId)).toBeVisible();
+    const mismatch = /No Team in the loaded list matches/i;
+    if (phase === "waiting") {
+      expect(card.queryByText(mismatch)).toBeNull();
+      expect(card.getByText(/Team name has not been checked/i)).toBeVisible();
+    } else {
+      expect(card.getByText(mismatch)).toBeVisible();
+      expect(card.queryByText(/Team name has not been checked/i)).toBeNull();
+    }
+  },
+);
 
 it("retains the admitted Team and member identities, naming a Team only on an exact id match", async () => {
   const user = userEvent.setup();
@@ -202,8 +221,8 @@ it("retains the admitted Team and member identities, naming a Team only on an ex
   ).not.toBeInTheDocument();
 });
 
-it("keeps every Mission's sections inside its own card and adds no duplicate element ids", () => {
-  const { container } = renderMissions([fullMission, bareMission]);
+it("keeps every Mission's sections inside its own card and adds no duplicate element ids", async () => {
+  const { container } = await act(async () => renderMissions([fullMission, bareMission]));
 
   const full = within(cardFor(fullMission.desiredOutcome));
   const bare = within(cardFor(bareMission.desiredOutcome));
@@ -351,7 +370,7 @@ it("resets the search on Project change and distinguishes an empty Project", asy
       readFailure=""
       onRetryRead={vi.fn()}
       busy={false}
-      composerOpen={false}
+      draft={null}
       onOpenComposer={vi.fn()}
       onCancel={vi.fn()}
       onSubmit={vi.fn()}
