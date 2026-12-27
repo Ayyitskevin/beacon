@@ -660,14 +660,22 @@ describe("Beacon desktop shell", () => {
     expect(outcome).toHaveFocus();
     await user.tab({ shift: true });
     expect(second).toHaveFocus();
+    // WebKit can move focus past the visible end of the list. Reveal the whole labelled row.
+    const revealFirst = vi.fn();
+    const revealSecond = vi.fn();
+    Object.defineProperty(first.closest("label")!, "scrollIntoView", { value: revealFirst });
+    Object.defineProperty(second.closest("label")!, "scrollIntoView", { value: revealSecond });
     await user.keyboard("{ArrowUp}");
     expect(first).toHaveFocus();
     expect(first).toBeChecked();
     expect(second).not.toBeChecked();
+    expect(revealFirst).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+    expect(revealSecond).not.toHaveBeenCalled();
     await user.keyboard("{ArrowDown}");
     expect(second).toHaveFocus();
     expect(second).toBeChecked();
     expect(first).not.toBeChecked();
+    expect(revealSecond).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
     await user.tab();
     expect(outcome).toHaveFocus();
     expect(outcome).toHaveValue(mission.desiredOutcome);

@@ -448,7 +448,11 @@ function MissionComposer({
         <legend>Mission Team <span aria-hidden="true">*</span></legend>
         <div className={classes.teamList}>
           {teams.map((team) => (
-            <label key={team.id} className={classes.teamChoice}>
+            <label
+              key={team.id}
+              className={classes.teamChoice}
+              onFocus={(event) => event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" })}
+            >
               <input
                 type="radio"
                 name={teamGroup}
