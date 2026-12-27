@@ -348,9 +348,19 @@ fn assert_checks_pass(receipt: &ExecutionReceipt, revision: &str, row: &str) {
 // ---------------------------------------------------------------------------------------------
 
 fn git(repository: &Path, arguments: &[&str]) -> String {
+    // Like the product's Git runner, keep the caller's index and Git settings
+    // out of the disposable copy, even when this test runs from a Git hook.
     let output = Command::new("git")
         .args(arguments)
         .current_dir(repository)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null")
+        .env("GIT_SHALLOW_FILE", "/dev/null")
         .env("GIT_AUTHOR_NAME", "Beacon Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Beacon Test")

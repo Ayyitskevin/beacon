@@ -32,6 +32,8 @@ Read this before quoting the test as evidence of an agent building software.
 The checks come first because they need the Project bound to the check copy, and binding another
 repository after proposing makes the Proposal stale. They use their own copy because Cargo's build
 output makes Beacon keep the worktree, which leaves a record in the repository it came from.
+The test gives Git a clean environment so staging uses the copy's own index and commits use the
+fixture identity regardless of the caller's Git settings.
 
 ## Acceptance rows
 
@@ -47,23 +49,24 @@ output makes Beacon keep the worktree, which leaves a record in the repository i
 | B8 | the Sample Project's checks, as shipped, stop failing for the known reason |
 | B9 | the checks accept a `reopen` that changes a neighbour's state or title, or the order |
 
-B2 reads exit codes. An execution's summary is `Completed` when the checks ran, including when they
+B2 reads exit codes. In these v2 Receipts the summary is `Completed` when the checks ran, including when they
 failed. B1 and B9 send wrong versions of the change through the same sandboxed commands and require
 each to fail in the test that names its fault.
 
 ## What the checks need
 
-As shipped, the Sample Project's checks cannot do their job. They name `cargo`, Beacon clears the
-environment, and nothing says where the tools are. With no `PATH`, the C library still tries `/bin`
-and `/usr/bin`, so the result depends on the host:
+The Sample Project's checks failed on both host configurations we tested. They name `cargo`,
+Beacon clears the environment, and nothing says where the tools are. With no `PATH`, the C library
+still tries `/bin` and `/usr/bin`. We observed two outcomes.
 
-- **No `cargo` in those folders,** as with a rustup installation: neither check starts.
-- **A `cargo` there,** as with some system packages: both start and formatting can pass, but the
-  test check cannot build. `rustc` gives the linker a `PATH` holding only its own tools, so the
-  system's `cc` is not found.
+- Without `cargo` in either folder, neither check started.
+- With the system `cargo` we tested, both checks started. Formatting could pass, but the test
+  check failed to build. The linker's `PATH` contained only the Rust tools and excluded the
+  system's `cc`.
 
-Preflight reports `Verified` in both cases, because it never looks for a command. Row B8 pins the
-gap, and on each kind of host it requires that host's own failure.
+Preflight reported `Verified` in both cases because it never looks for a command. Row B8 checks
+these specific failure modes. Another toolchain may fail earlier, for example if its Cargo cannot
+read the project's edition. B8 reports that difference for investigation.
 
 The loop's checks run the same two commands through `/usr/bin/env` with these settings:
 
