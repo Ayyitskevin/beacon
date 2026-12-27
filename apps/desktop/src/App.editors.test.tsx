@@ -616,7 +616,79 @@ describe("Beacon desktop shell", () => {
     },
   );
 
-  it.each(["new Mission", "retained draft", "ineligible after retry"] as const)(
+  function secondTeam(name: string) {
+    const team = b12Team(N15_A, name);
+    return {
+      ...team, id: "44444444-4444-4444-8444-444444444444", formedAtMs: 126,
+      // The Resident is still eligible after a configuration change since formation.
+      members: [{ ...team.members[0], currentConfigurationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }],
+    };
+  }
+
+  function missionChoice(choice: { name: string; id: string }) {
+    return screen.getByRole("radio", { name: `${choice.name} ${choice.id}` });
+  }
+
+  it("moves between same-named Mission Teams without submitting and binds the chosen roster", async () => {
+    const user = userEvent.setup();
+    const { team, mission } = projectEditorFixture();
+    const other = secondTeam(team.name);
+    const writes = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "admit_mission");
+    installBcn300Adapter();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "teams") return Promise.resolve([team, other]);
+      if (cmd === "admit_mission") return Promise.reject({ code: "stale_mission_team" });
+      return base(cmd, args);
+    });
+    render(<App />);
+    await screen.findByText("No Receipts yet.");
+    await openAlphaFromBriefing(user);
+    const admit = () => screen.getByRole("button", { name: "Admit Mission" });
+    await user.click(admit());
+    const first = missionChoice(team);
+    const second = missionChoice(other);
+    const outcome = screen.getByLabelText("Desired outcome");
+    await user.type(screen.getByLabelText("Success conditions"), mission.successConditions[0]);
+    await user.type(outcome, mission.desiredOutcome);
+    expect(admit()).toBeDisabled();
+    expect(first).not.toBeChecked();
+    expect(second).not.toBeChecked();
+    await user.click(within(screen.getByRole("group", { name: "Mission Team" })).getByText(other.id));
+    expect(second).toBeChecked();
+    await user.tab();
+    expect(outcome).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(second).toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(first).toHaveFocus();
+    expect(first).toBeChecked();
+    expect(second).not.toBeChecked();
+    await user.keyboard("{ArrowDown}");
+    expect(second).toHaveFocus();
+    expect(second).toBeChecked();
+    expect(first).not.toBeChecked();
+    await user.tab();
+    expect(outcome).toHaveFocus();
+    expect(outcome).toHaveValue(mission.desiredOutcome);
+    // user-event selects the full textarea on Tab. Move the caret before adding to the draft.
+    await user.keyboard("{End}!");
+    expect(outcome).toHaveValue(mission.desiredOutcome + "!");
+    expect(writes()).toHaveLength(0);
+    await act(async () => expectNoWcagViolations(document.body));
+    await user.click(admit());
+    expect(writes()).toEqual([["admit_mission", { draft: {
+      projectId: N15_A, expectedCharterRevision: 1, teamId: other.id,
+      desiredOutcome: mission.desiredOutcome + "!", successConditions: mission.successConditions,
+      constraints: [], prohibitions: [],
+      members: other.members.map((member) => ({
+        residentId: member.residentId, expectedConfigurationId: member.currentConfigurationId,
+      })),
+    } }]]);
+    expect(second).toBeChecked();
+  });
+
+  it.each(["new Mission", "retained draft", "ineligible after retry", "another eligible Team"] as const)(
     "waits for current Team eligibility on return before admitting a Mission (%s)",
     async (route) => {
       const user = userEvent.setup();
@@ -627,7 +699,9 @@ describe("Beacon desktop shell", () => {
         ineligibilityReasons: ["resident_suspended"] satisfies TeamIneligibilityReason[],
       })) };
       const retained = route !== "new Mission";
-      const changed = route === "ineligible after retry";
+      const replacement = route === "another eligible Team";
+      const changed = route === "ineligible after retry" || replacement;
+      const other = secondTeam(team.name);
       const repeat = createDeferred<unknown>();
       let reads = 0;
       let submissions = 0;
@@ -637,7 +711,8 @@ describe("Beacon desktop shell", () => {
         if (cmd === "teams") {
           reads += 1;
           if (reads === 2) return repeat.promise;
-          return Promise.resolve([reads > 2 && changed ? ineligible : team]);
+          if (reads > 2 && changed) return Promise.resolve(replacement ? [ineligible, other] : [ineligible]);
+          return Promise.resolve([team]);
         }
         if (cmd === "residents") return Promise.resolve([resident]);
         if (cmd === "admit_mission") {
@@ -653,7 +728,9 @@ describe("Beacon desktop shell", () => {
         if (retained) {
           const form = screen.getByRole("form", { name: "Admit Mission" });
           expect(screen.getByLabelText("Desired outcome")).toHaveValue(mission.desiredOutcome);
-          expect(screen.getByLabelText("Mission Team")).toBeDisabled();
+          const group = screen.getByRole("group", { name: "Mission Team" });
+          expect(group).toBeDisabled();
+          expect(within(group).queryByRole("radio")).toBeNull();
           fireEvent.submit(form);
         }
         expect(submissions).toBe(0);
@@ -664,8 +741,16 @@ describe("Beacon desktop shell", () => {
       expect(button()).toBeEnabled();
       if (retained) {
         await click("Admit Mission");
-        await user.selectOptions(screen.getByLabelText("Mission Team"), team.id);
-        await user.type(screen.getByLabelText("Desired outcome"), mission.desiredOutcome);
+        const outcome = screen.getByLabelText("Desired outcome");
+        await user.type(outcome, mission.desiredOutcome);
+        await user.tab({ shift: true });
+        expect(missionChoice(team)).toHaveFocus();
+        expect(missionChoice(team)).not.toBeChecked();
+        await user.keyboard(" ");
+        expect(missionChoice(team)).toBeChecked();
+        await user.tab();
+        expect(outcome).toHaveFocus();
+        expect(submissions).toBe(0);
         await user.type(screen.getByLabelText("Success conditions"), mission.successConditions[0]);
         expect(button()).toBeEnabled();
       }
@@ -683,14 +768,24 @@ describe("Beacon desktop shell", () => {
       await user.click(screen.getAllByRole("button", { name: "Retry Teams and Missions" })[0]);
       expect(reads).toBe(3);
       expect(screen.queryByText("Beacon could not verify Team state.")).toBeNull();
-      if (changed) {
+      if (replacement) {
+        const form = screen.getByRole("form", { name: "Admit Mission" });
+        expect(within(form).getAllByRole("radio")).toEqual([missionChoice(other)]);
+        expect(missionChoice(other)).not.toBeChecked();
+        expect(button()).toBeDisabled();
+        fireEvent.submit(form);
+        expect(submissions).toBe(0);
+        await user.click(missionChoice(other));
+        expect(screen.getByLabelText("Desired outcome")).toHaveValue(mission.desiredOutcome);
+        expect(button()).toBeEnabled();
+      } else if (changed) {
         expect(screen.getByText(/No Team is currently eligible/)).toBeVisible();
         disabled();
         await click("Cancel");
       } else {
         expect(button()).toBeEnabled();
         if (retained) {
-          expect(screen.getByLabelText("Mission Team")).toHaveValue(team.id);
+          expect(missionChoice(team)).toBeChecked();
           expect(screen.getByLabelText("Desired outcome")).toHaveValue(mission.desiredOutcome);
           expect(submissions).toBe(0);
           await user.click(button());
@@ -896,7 +991,10 @@ describe("Beacon desktop shell", () => {
       const writes = () => invokeMock.mock.calls.filter(([cmd]) => cmd === command).map(([, args]) => args);
       invokeMock.mockImplementation((cmd, args) => {
         if (cmd === "revise_project_charter") return charter.promise;
-        if (cmd === "teams") return Promise.resolve([team]);
+        if (cmd === "teams") {
+          // The selected Mission Team is not the first available radio after Charter adoption.
+          return Promise.resolve(isPolicy ? [team] : [{ ...secondTeam("Earlier"), formedAtMs: 124 }, team]);
+        }
         if (cmd === command) {
           return Promise.resolve({
             ...(isPolicy ? bcn300Policy(N15_A) : mission),
@@ -927,7 +1025,7 @@ describe("Beacon desktop shell", () => {
         await user.click(screen.getByRole("checkbox", { name: "Evaluations" }));
       } else {
         await click("Admit Mission");
-        await user.selectOptions(screen.getByLabelText("Mission Team"), team.id);
+        await user.click(missionChoice(team));
         await user.type(screen.getByLabelText("Desired outcome"), mission.desiredOutcome);
       }
       const label = isPolicy ? "Evaluation minimum count" : "Success conditions";
@@ -949,7 +1047,7 @@ describe("Beacon desktop shell", () => {
       await click("Use Charter revision 2 for this draft");
       const editable = isPolicy
         ? screen.getByRole("checkbox", { name: "Create Missions" })
-        : screen.getByLabelText("Mission Team");
+        : missionChoice(team);
       expect(editable).toHaveFocus();
       expect(screen.getByLabelText(label)).toBe(input);
       expect(input).toHaveValue(isPolicy ? 2 : mission.successConditions[0]);
@@ -968,7 +1066,10 @@ describe("Beacon desktop shell", () => {
         });
       } else {
         expect(writes()[0]).toMatchObject({
-          draft: { projectId: N15_A, expectedCharterRevision: 2, successConditions: mission.successConditions },
+          draft: {
+            projectId: N15_A, expectedCharterRevision: 2,
+            teamId: team.id, successConditions: mission.successConditions,
+          },
         });
       }
       expect(input).not.toBeInTheDocument();
@@ -1321,7 +1422,7 @@ describe("Beacon desktop shell", () => {
       await click("Publish Policy revision 1");
     } else if (work === "Mission") {
       await click("Admit Mission");
-      await user.selectOptions(screen.getByLabelText("Mission Team"), team.id);
+      await user.click(missionChoice(team));
       await user.type(screen.getByLabelText("Desired outcome"), mission.desiredOutcome);
       await user.type(screen.getByLabelText("Success conditions"), mission.successConditions[0]);
       await click("Admit Mission");
@@ -1414,7 +1515,7 @@ describe("Beacon desktop shell", () => {
           expect(screen.getByLabelText("Team name")).toHaveValue(team.name);
           expect(screen.getByRole("checkbox", { name: "Northstar — lead" })).toBeChecked();
         } else if (work === "Mission") {
-          expect(screen.getByLabelText("Mission Team")).toHaveValue(team.id);
+          expect(missionChoice(team)).toBeChecked();
           expect(screen.getByLabelText("Desired outcome")).toHaveValue(mission.desiredOutcome);
           expect(screen.getByLabelText("Success conditions")).toHaveValue(mission.successConditions[0]);
         } else {
@@ -1451,7 +1552,7 @@ describe("Beacon desktop shell", () => {
       if (work === "Team") expect(field).toHaveAttribute("readonly");
       else if (field) expect(field).toBeDisabled();
       if (work === "Team") expect(screen.getByRole("checkbox", { name: "Northstar — lead" })).toBeDisabled();
-      if (work === "Mission") expect(screen.getByLabelText("Mission Team")).toBeDisabled();
+      if (work === "Mission") expect(missionChoice(team)).toBeDisabled();
       expect(action).toBeDisabled();
       await user.click(action);
       expect(count()).toBe(1);
@@ -1882,7 +1983,7 @@ describe("Beacon desktop shell", () => {
         await click("Publish Policy revision 1");
       } else {
         await click("Admit Mission");
-        await user.selectOptions(screen.getByLabelText("Mission Team"), team.id);
+        await user.click(missionChoice(team));
         await user.type(screen.getByLabelText("Desired outcome"), mission.desiredOutcome);
         await user.type(screen.getByLabelText("Success conditions"), mission.successConditions[0]);
         await click("Admit Mission");
@@ -2169,7 +2270,7 @@ describe("Beacon desktop shell", () => {
       await user.type(field, " draft");
       expect(field).toHaveValue("Kept draft");
       if (mission) {
-        await user.selectOptions(screen.getByLabelText("Mission Team"), team.id);
+        await user.click(missionChoice(team));
         for (const name of ["Success conditions", "Mission constraints", "Mission prohibitions"]) {
           await user.type(screen.getByLabelText(name), name);
           expect(screen.getByLabelText(name)).toHaveValue(name);

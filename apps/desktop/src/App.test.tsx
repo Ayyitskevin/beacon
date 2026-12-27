@@ -1884,13 +1884,23 @@ describe("Beacon desktop shell", () => {
     await user.click(screen.getByRole("button", { name: "Admit Mission" }));
 
     expect(await screen.findByRole("form", { name: "Admit Mission" })).toBeVisible();
-    await user.selectOptions(screen.getByLabelText("Mission Team"), team.id);
+    const choices = screen.getByRole("group", { name: "Mission Team" });
+    expect(screen.queryByRole("combobox", { name: "Mission Team" })).toBeNull();
+    const choice = within(choices).getByRole("radio", { name: `${team.name} ${team.id}` });
+    expect(choice).toBeRequired();
+    expect(choice).not.toBeChecked();
     await user.type(screen.getByLabelText("Desired outcome"), admitted.desiredOutcome);
     await user.type(screen.getByLabelText("Success conditions"), admitted.successConditions[0]);
     await user.type(screen.getByLabelText("Mission constraints"), admitted.constraints[0]);
     await user.type(screen.getByLabelText("Mission prohibitions"), admitted.prohibitions[0]);
+    const admit = screen.getByRole("button", { name: "Admit Mission" });
+    expect(admit).toBeDisabled();
+    await user.click(within(choices).getByText(team.name));
+    expect(choice).toBeChecked();
+    expect(admit).toBeEnabled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "admit_mission")).toBe(false);
     await act(async () => expectNoWcagViolations(container));
-    await user.click(screen.getByRole("button", { name: "Admit Mission" }));
+    await user.click(admit);
 
     expect(invokeMock).toHaveBeenCalledWith("admit_mission", {
       draft: {

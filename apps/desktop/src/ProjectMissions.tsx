@@ -7,7 +7,7 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import { type FormEvent, useMemo, useRef, useState } from "react";
+import { type FormEvent, useId, useMemo, useRef, useState } from "react";
 
 import { MissionClassification } from "./MissionClassification";
 import { MissionCompletion } from "./MissionCompletion";
@@ -80,13 +80,29 @@ const useStyles = makeStyles({
     maxWidth: "680px",
     marginTop: tokens.spacingVerticalL,
   },
-  select: {
-    minHeight: "32px",
-    color: tokens.colorNeutralForeground1,
-    backgroundColor: tokens.colorNeutralBackground1,
+  teamOptions: {
+    minWidth: 0,
+    margin: 0,
     ...shorthands.border(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke1),
     ...shorthands.borderRadius(tokens.borderRadiusMedium),
-    ...shorthands.padding(0, tokens.spacingHorizontalM),
+    ...shorthands.padding(tokens.spacingVerticalXS, tokens.spacingHorizontalM),
+  },
+  // Keep the rest of the brief within reach even at the Project's Team limit.
+  teamList: { maxHeight: "min(40vh, 16rem)", overflowY: "auto" },
+  teamChoice: {
+    display: "flex",
+    alignItems: "baseline",
+    columnGap: tokens.spacingHorizontalS,
+    minHeight: "32px",
+    ...shorthands.padding(tokens.spacingVerticalXS, tokens.spacingHorizontalXS),
+    overflowWrap: "anywhere",
+    ":focus-within": {
+      outlineStyle: "solid",
+      outlineWidth: tokens.strokeWidthThick,
+      outlineColor: tokens.colorStrokeFocus2,
+      outlineOffset: "-2px",
+      "@media (forced-colors: active)": { outlineColor: "Highlight" },
+    },
   },
   actions: { display: "flex", columnGap: tokens.spacingHorizontalS },
   jump: { justifyContent: "start", textAlign: "left", overflowWrap: "anywhere" },
@@ -399,6 +415,7 @@ function MissionComposer({
   const classes = useStyles();
   const changed = draft.charterRevision !== project.charter.revision;
   const { teamId, desiredOutcome, successConditions, constraints, prohibitions } = draft.fields;
+  const teamGroup = useId();
   const selectedTeam = teams.find((team) => team.id === teamId);
 
   function submit(event: FormEvent) {
@@ -427,23 +444,27 @@ function MissionComposer({
         busy={busy}
         className={classes.warning}
       />
-      <Field label="Mission Team" required>
-        <select
-          className={classes.select}
-          aria-label="Mission Team"
-          disabled={draft.submitting || teams.length === 0}
-          value={teamId}
-          onChange={(event) => draft.onEdited({ teamId: event.currentTarget.value })}
-          required
-        >
-          <option value="">Select an eligible Team</option>
+      <fieldset className={classes.teamOptions} disabled={draft.submitting || teams.length === 0}>
+        <legend>Mission Team <span aria-hidden="true">*</span></legend>
+        <div className={classes.teamList}>
           {teams.map((team) => (
-            <option key={team.id} value={team.id}>
-              {team.name}
-            </option>
+            <label key={team.id} className={classes.teamChoice}>
+              <input
+                type="radio"
+                name={teamGroup}
+                value={team.id}
+                checked={team.id === teamId}
+                data-draft-focus={team === (selectedTeam ?? teams[0]) ? "" : undefined}
+                onChange={() => draft.onEdited({ teamId: team.id })}
+                required
+              />
+              <span>
+                <bdi>{team.name}</bdi> <span className={classes.identity}>{team.id}</span>
+              </span>
+            </label>
           ))}
-        </select>
-      </Field>
+        </div>
+      </fieldset>
       <Field label="Desired outcome" required>
         <Textarea
           aria-label="Desired outcome"

@@ -19,7 +19,9 @@ export function DraftAction({
       type="button"
       disabled={disabled}
       onClick={(event) => {
+        // Only a group that marks its own entry point participates. Repository still starts at source.
         const field = event.currentTarget.closest("form")?.querySelector<HTMLElement>(
+          'input:enabled[type="radio"][data-draft-focus], ' +
           'input:enabled:not([type="radio"]):not([type="hidden"]), textarea:enabled, select:enabled',
         );
         onUse();
