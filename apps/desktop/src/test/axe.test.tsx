@@ -120,6 +120,17 @@ it("every surface test file runs the WCAG bar", () => {
     surfaceTests.map(({ entry }) => entry).sort(),
     "the surface derivation found no test files: it has stopped matching",
   ).toEqual([
+    "App.editors.test.tsx",
+    "App.freshness.test.tsx",
+    "App.links.test.tsx",
+    "App.overlap.test.tsx",
+    "App.portfolio.test.tsx",
+    "App.preflight.test.tsx",
+    "App.receipts.test.tsx",
+    "App.recovery.test.tsx",
+    "App.revision.test.tsx",
+    "App.selection.test.tsx",
+    "App.settlement.test.tsx",
     "App.test.tsx",
     "AstraC4Lifetimes.test.tsx",
     "AstraC4Recovery.test.tsx",
@@ -167,17 +178,22 @@ it("every rendered test body has a per-render WCAG witness", () => {
   }
   let total = 0;
   let headers = 0;
+  let renders = 0;
   for (const [path, raw] of Object.entries(SOURCES)) {
-    if (!path.endsWith("App.test.tsx")) continue;
+    if (!path.endsWith("App.test.tsx") && !/\/App\..+\.test\.tsx$/.test(path)) continue;
     const source = live(raw);
     headers += [...source.matchAll(/(?:^|\n)\s*(?:it|test)(?:\.each\s*\([\s\S]*?\))?\s*\(/gm)].length;
     for (const body of bodies(source)) {
       total += 1;
       if (/render\s*\(/.test(body)) {
+        renders += 1;
         expect(hasWcagWitness(body), `${baseName(path)} render lacks WCAG bar`).toBe(true);
       }
     }
   }
   expect(total, `bodies found ${total} / headers ${headers}`).toBe(headers);
-  expect(total).toBeGreaterThanOrEqual(52);
+  // Measured across the original shell and the Project workflow suites.
+  // A misplaced file or a parser regression must not silently shrink coverage.
+  expect(total).toBeGreaterThanOrEqual(180);
+  expect(renders).toBeGreaterThanOrEqual(152);
 });

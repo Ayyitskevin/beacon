@@ -7,7 +7,7 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import { type FormEvent, useMemo, useRef, useState } from "react";
+import { type FormEvent, useId, useMemo, useRef, useState } from "react";
 
 import { MissionClassification } from "./MissionClassification";
 import { MissionCompletion } from "./MissionCompletion";
@@ -15,6 +15,8 @@ import { MissionOutcomes } from "./MissionOutcomes";
 import { normalizeForFind } from "./normalizeForFind";
 import type { AddressableObjectLink } from "./objectLinks";
 import type { MissionDraft, MissionView, ProjectView, TeamView } from "./session";
+import { CharterDraftNotice } from "./CharterDraftNotice";
+import type { Draft } from "./useProjectEditor";
 
 const useStyles = makeStyles({
   section: {
@@ -78,13 +80,29 @@ const useStyles = makeStyles({
     maxWidth: "680px",
     marginTop: tokens.spacingVerticalL,
   },
-  select: {
-    minHeight: "32px",
-    color: tokens.colorNeutralForeground1,
-    backgroundColor: tokens.colorNeutralBackground1,
+  teamOptions: {
+    minWidth: 0,
+    margin: 0,
     ...shorthands.border(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke1),
     ...shorthands.borderRadius(tokens.borderRadiusMedium),
-    ...shorthands.padding(0, tokens.spacingHorizontalM),
+    ...shorthands.padding(tokens.spacingVerticalXS, tokens.spacingHorizontalM),
+  },
+  // Keep the rest of the brief within reach even at the Project's Team limit.
+  teamList: { maxHeight: "min(40vh, 16rem)", overflowY: "auto" },
+  teamChoice: {
+    display: "flex",
+    alignItems: "baseline",
+    columnGap: tokens.spacingHorizontalS,
+    minHeight: "32px",
+    ...shorthands.padding(tokens.spacingVerticalXS, tokens.spacingHorizontalXS),
+    overflowWrap: "anywhere",
+    ":focus-within": {
+      outlineStyle: "solid",
+      outlineWidth: tokens.strokeWidthThick,
+      outlineColor: tokens.colorStrokeFocus2,
+      outlineOffset: "-2px",
+      "@media (forced-colors: active)": { outlineColor: "Highlight" },
+    },
   },
   actions: { display: "flex", columnGap: tokens.spacingHorizontalS },
   jump: { justifyContent: "start", textAlign: "left", overflowWrap: "anywhere" },
@@ -97,7 +115,7 @@ export function ProjectMissions({
   readFailure,
   onRetryRead,
   linkedMissionId,
-  composerOpen,
+  draft,
   busy,
   onOpenComposer,
   onCancel,
@@ -113,7 +131,7 @@ export function ProjectMissions({
   onRetryRead: () => void;
   missions: MissionView[] | null;
   linkedMissionId: string | null;
-  composerOpen: boolean;
+  draft: Draft<"mission"> | null;
   busy: boolean;
   onOpenComposer: () => void;
   onCancel: () => void;
@@ -125,6 +143,10 @@ export function ProjectMissions({
     () => (teams ?? []).filter((team) => team.members.every((member) => member.eligibleNow)),
     [teams],
   );
+  // The draft and a failed refresh each replace the list, but neither invalidates
+  // the saved Mission already selected by a link in this Project.
+  const showList = !draft && !readFailure;
+  const cards = showList ? missions : missions?.filter((mission) => mission.id === linkedMissionId);
 
   return (
     <section className={classes.section} aria-labelledby="project-missions-heading">
@@ -138,7 +160,7 @@ export function ProjectMissions({
             Record evidence.
           </p>
         </div>
-        {!composerOpen && (
+        {!draft && (
           <Button
             onClick={onOpenComposer}
             disabled={busy || teams === null || eligibleTeams.length === 0}
@@ -147,13 +169,17 @@ export function ProjectMissions({
           </Button>
         )}
       </div>
+      {teams === null && missions !== null && !readFailure && (
+        <p role="status">Checking Team eligibility for Mission admission.</p>
+      )}
       {teams !== null && teams.length > 0 && eligibleTeams.length === 0 && (
         <p className={classes.warning}>
           No Team is currently eligible. Restore every member’s admitted configuration first.
         </p>
       )}
-      {composerOpen ? (
+      {draft ? (
         <MissionComposer
+          draft={draft}
           project={project}
           teams={eligibleTeams}
           busy={busy}
@@ -173,10 +199,11 @@ export function ProjectMissions({
         <p role="status">Loading Missions</p>
       ) : missions.length === 0 ? (
         <p className={classes.body}>No Missions have been admitted for this Project.</p>
-      ) : (
+      ) : null}
+      {cards && cards.length > 0 && (
         <div className={classes.list} aria-label="Project Missions">
-          <MissionFinder key={project.id} missions={missions} />
-          {missions.map((mission) => (
+          {showList && <MissionFinder key={project.id} missions={cards} />}
+          {cards.map((mission) => (
             <article
               id={`mission-${mission.id}`}
               tabIndex={-1}
@@ -351,8 +378,10 @@ function MissionBrief({ mission, teams }: { mission: MissionView; teams: TeamVie
           Team:{" "}
           {recordedTeam === null ? (
             <>
-              <span className={classes.identity}>{mission.teamId}</span> — the recorded Team id. No
-              Team in the loaded list matches it here.
+              <span className={classes.identity}>{mission.teamId}</span> — the recorded Team id.{" "}
+              {teams === null
+                ? "The Team name has not been checked yet."
+                : "No Team in the loaded list matches it here."}
             </>
           ) : (
             <>
@@ -374,12 +403,14 @@ function MissionBrief({ mission, teams }: { mission: MissionView; teams: TeamVie
 }
 
 function MissionComposer({
+  draft,
   project,
   teams,
   busy,
   onCancel,
   onSubmit,
 }: {
+  draft: Draft<"mission">;
   project: ProjectView;
   teams: TeamView[];
   busy: boolean;
@@ -387,19 +418,17 @@ function MissionComposer({
   onSubmit: (draft: MissionDraft) => void;
 }) {
   const classes = useStyles();
-  const [teamId, setTeamId] = useState("");
-  const [desiredOutcome, setDesiredOutcome] = useState("");
-  const [successConditions, setSuccessConditions] = useState("");
-  const [constraints, setConstraints] = useState("");
-  const [prohibitions, setProhibitions] = useState("");
+  const changed = draft.charterRevision !== project.charter.revision;
+  const { teamId, desiredOutcome, successConditions, constraints, prohibitions } = draft.fields;
+  const teamGroup = useId();
   const selectedTeam = teams.find((team) => team.id === teamId);
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!selectedTeam) return;
+    if (busy || changed || !selectedTeam) return;
     onSubmit({
       projectId: project.id,
-      expectedCharterRevision: project.charter.revision,
+      expectedCharterRevision: draft.charterRevision,
       teamId: selectedTeam.id,
       desiredOutcome: desiredOutcome.trim(),
       successConditions: lines(successConditions),
@@ -414,59 +443,78 @@ function MissionComposer({
 
   return (
     <form className={classes.form} aria-label="Admit Mission" onSubmit={submit}>
-      <Field label="Mission Team" required>
-        <select
-          className={classes.select}
-          aria-label="Mission Team"
-          value={teamId}
-          onChange={(event) => setTeamId(event.currentTarget.value)}
-          required
-        >
-          <option value="">Select an eligible Team</option>
+      <CharterDraftNotice
+        draft={draft}
+        revision={project.charter.revision}
+        busy={busy}
+        className={classes.warning}
+      />
+      <fieldset className={classes.teamOptions} disabled={draft.submitting || teams.length === 0}>
+        <legend>Mission Team <span aria-hidden="true">*</span></legend>
+        <div className={classes.teamList}>
           {teams.map((team) => (
-            <option key={team.id} value={team.id}>
-              {team.name}
-            </option>
+            <label
+              key={team.id}
+              className={classes.teamChoice}
+              onFocus={(event) => event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" })}
+            >
+              <input
+                type="radio"
+                name={teamGroup}
+                value={team.id}
+                checked={team.id === teamId}
+                data-draft-focus={team === (selectedTeam ?? teams[0]) ? "" : undefined}
+                onChange={() => draft.onEdited({ teamId: team.id })}
+                required
+              />
+              <span>
+                <bdi>{team.name}</bdi> <span className={classes.identity}>{team.id}</span>
+              </span>
+            </label>
           ))}
-        </select>
-      </Field>
+        </div>
+      </fieldset>
       <Field label="Desired outcome" required>
         <Textarea
           aria-label="Desired outcome"
+          disabled={draft.submitting}
           value={desiredOutcome}
           maxLength={2000}
           resize="vertical"
-          onChange={(_, data) => setDesiredOutcome(data.value)}
+          onChange={(_, data) => draft.onEdited({ desiredOutcome: data.value })}
           required
         />
       </Field>
       <Field label="Success conditions" hint="One observable condition per line, up to 20." required>
         <Textarea
           aria-label="Success conditions"
+          disabled={draft.submitting}
           value={successConditions}
           resize="vertical"
-          onChange={(_, data) => setSuccessConditions(data.value)}
+          onChange={(_, data) => draft.onEdited({ successConditions: data.value })}
           required
         />
       </Field>
       <Field label="Mission constraints" hint="Optional. One boundary per line, up to 20.">
         <Textarea
           aria-label="Mission constraints"
+          disabled={draft.submitting}
           value={constraints}
           resize="vertical"
-          onChange={(_, data) => setConstraints(data.value)}
+          onChange={(_, data) => draft.onEdited({ constraints: data.value })}
         />
       </Field>
       <Field label="Mission prohibitions" hint="Optional. One forbidden action per line, up to 20.">
         <Textarea
           aria-label="Mission prohibitions"
+          disabled={draft.submitting}
           value={prohibitions}
           resize="vertical"
-          onChange={(_, data) => setProhibitions(data.value)}
+          onChange={(_, data) => draft.onEdited({ prohibitions: data.value })}
         />
       </Field>
       <p className={classes.body}>
-        Beacon binds this admission to Charter revision {project.charter.revision} and every Team
+        Beacon binds this admission to Charter revision {draft.charterRevision} and every Team
         member’s exact current configuration. It creates no Team Lead, Assignment, Run, spending,
         model invocation, or external effect.
       </p>
@@ -476,6 +524,7 @@ function MissionComposer({
           type="submit"
           disabled={
             busy ||
+            changed ||
             !selectedTeam ||
             !desiredOutcome.trim() ||
             lines(successConditions).length === 0

@@ -9,9 +9,12 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import { type FormEvent, useState } from "react";
+import type { FormEvent } from "react";
 
 import type { ProjectRepository, RepositoryDraft, RepositorySourceKind } from "./session";
+import { CharterDraftNotice } from "./CharterDraftNotice";
+import type { CheckRow } from "./projectDrafts";
+import type { Draft } from "./useProjectEditor";
 
 const useStyles = makeStyles({
   section: {
@@ -76,16 +79,15 @@ const sourceKindChoices: readonly { value: RepositorySourceKind; label: string }
   { value: "git_url", label: "Git URL" },
 ];
 
-const declarationBoundary = "Declared, not verified — Beacon has not opened this repository.";
-
-type CheckRow = { name: string; argumentsText: string; workingDirectory: string };
+const declarationBoundary =
+  "This binding records which checks to run. It does not report their results.";
 
 export function ProjectRepositorySection({
   projectId,
   charterRevision,
   repository,
   history,
-  composerOpen,
+  draft,
   busy,
   onOpenComposer,
   onCancel,
@@ -95,14 +97,75 @@ export function ProjectRepositorySection({
   charterRevision: number;
   repository: ProjectRepository | null;
   history: ProjectRepository[] | null;
-  composerOpen: boolean;
+  draft: Draft<"repository"> | null;
   busy: boolean;
   onOpenComposer: () => void;
   onCancel: () => void;
   onSubmit: (draft: RepositoryDraft) => void;
 }) {
   const classes = useStyles();
-  const nextRevision = (repository?.revision ?? 0) + 1;
+  const composerBaseRevision = draft?.baseRevision ?? (repository?.revision ?? 0);
+  const nextRevision = composerBaseRevision + 1;
+  const savedRepositoryAdvanced =
+    draft !== null && repository !== null && repository.revision > composerBaseRevision;
+
+  function renderSavedRepository(saved: ProjectRepository) {
+    return (
+      <>
+        <p className={classes.meta}>
+          Repository revision {saved.revision} · Charter revision {saved.charterRevision}
+        </p>
+        {!saved.appliesToCurrentCharter && (
+          <p className={classes.warning}>
+            The Charter is now revision {charterRevision}. Bind a new Repository revision before
+            planning work against it.
+          </p>
+        )}
+        <div className={classes.summary} aria-label="Repository binding">
+          <div>
+            <p className={classes.summaryHeading}>{sourceKindLabel(saved.sourceKind)} source</p>
+            <p className={classes.summaryDetail}>{saved.source}</p>
+          </div>
+          <div>
+            <p className={classes.summaryHeading}>Pinned base revision</p>
+            <p className={classes.summaryDetail}>{saved.baseRevision}</p>
+          </div>
+          <div>
+            <p className={classes.summaryHeading}>Declared checks</p>
+            <p className={classes.summaryDetail}>
+              {saved.declaredChecks
+                .map(
+                  (check) =>
+                    `${check.name}: ${check.argv.join(" ")} (in ${check.workingDirectory})`,
+                )
+                .join(" · ")}
+            </p>
+          </div>
+          <div>
+            <p className={classes.summaryHeading}>Check results</p>
+            <p className={classes.summaryDetail}>{declarationBoundary}</p>
+          </div>
+        </div>
+        {history !== null && history.length > 0 && (
+          <details className={classes.history}>
+            <summary className={classes.historySummary}>
+              {history.length} preserved Repository{" "}
+              {history.length === 1 ? "revision" : "revisions"}
+            </summary>
+            <ol>
+              {[...history].reverse().map((revision) => (
+                <li key={revision.revision}>
+                  Revision {revision.revision} · Charter revision {revision.charterRevision} ·{" "}
+                  {revision.baseRevision.slice(0, 7)}
+                  {revision.revision === saved.revision ? " (current)" : ""}
+                </li>
+              ))}
+            </ol>
+          </details>
+        )}
+      </>
+    );
+  }
 
   return (
     <section className={classes.section} aria-labelledby="project-repository-heading">
@@ -117,111 +180,63 @@ export function ProjectRepositorySection({
             run.
           </p>
         </div>
-        {!composerOpen && (
+        {!draft && (
           <Button onClick={onOpenComposer} disabled={busy}>
             {repository ? "Revise Repository Binding" : "Bind Repository"}
           </Button>
         )}
       </div>
 
-      {composerOpen ? (
-        <ProjectRepositoryComposer
-          key={`${projectId}:${repository?.revision ?? 0}`}
-          repository={repository}
-          nextRevision={nextRevision}
-          busy={busy}
-          onCancel={onCancel}
-          onSubmit={onSubmit}
-        />
+      {draft ? (
+        <>
+          {savedRepositoryAdvanced && repository !== null && (
+            <>
+              <p className={classes.warning} role="status">
+                {composerBaseRevision === 0
+                  ? `Repository revision ${repository.revision} was saved while this draft was open. Your draft below was not changed.`
+                  : `Repository revision ${repository.revision} was saved while this draft was open. Your draft below is still based on revision ${composerBaseRevision} and was not changed.`}
+              </p>
+              {renderSavedRepository(repository)}
+            </>
+          )}
+          <ProjectRepositoryComposer
+            key={projectId}
+            draft={draft}
+            nextRevision={nextRevision}
+            busy={busy}
+            onCancel={onCancel}
+            onSubmit={onSubmit}
+            charterRevision={charterRevision}
+          />
+        </>
       ) : repository === null ? (
         <p className={classes.body}>No repository has been bound to this Project.</p>
       ) : (
-        <>
-          <p className={classes.meta}>
-            Repository revision {repository.revision} · Charter revision{" "}
-            {repository.charterRevision}
-          </p>
-          {!repository.appliesToCurrentCharter && (
-            <p className={classes.warning}>
-              The Charter is now revision {charterRevision}. Bind a new Repository revision before
-              planning work against it.
-            </p>
-          )}
-          <div className={classes.summary} aria-label="Repository binding">
-            <div>
-              <p className={classes.summaryHeading}>
-                {sourceKindLabel(repository.sourceKind)} source
-              </p>
-              <p className={classes.summaryDetail}>{repository.source}</p>
-            </div>
-            <div>
-              <p className={classes.summaryHeading}>Pinned base revision</p>
-              <p className={classes.summaryDetail}>{repository.baseRevision}</p>
-            </div>
-            <div>
-              <p className={classes.summaryHeading}>Declared checks</p>
-              <p className={classes.summaryDetail}>
-                {repository.declaredChecks
-                  .map((check) => `${check.name}: ${check.argv.join(" ")} (in ${check.workingDirectory})`)
-                  .join(" · ")}
-              </p>
-            </div>
-            <div>
-              <p className={classes.summaryHeading}>Not verified</p>
-              <p className={classes.summaryDetail}>{declarationBoundary}</p>
-            </div>
-          </div>
-          {history !== null && history.length > 0 && (
-            <details className={classes.history}>
-              <summary className={classes.historySummary}>
-                {history.length} preserved Repository{" "}
-                {history.length === 1 ? "revision" : "revisions"}
-              </summary>
-              <ol>
-                {[...history].reverse().map((revision) => (
-                  <li key={revision.revision}>
-                    Revision {revision.revision} · Charter revision {revision.charterRevision} ·{" "}
-                    {revision.baseRevision.slice(0, 7)}
-                    {revision.revision === repository.revision ? " (current)" : ""}
-                  </li>
-                ))}
-              </ol>
-            </details>
-          )}
-        </>
+        renderSavedRepository(repository)
       )}
     </section>
   );
 }
 
 function ProjectRepositoryComposer({
-  repository,
+  draft,
   nextRevision,
   busy,
   onCancel,
   onSubmit,
+  charterRevision,
 }: {
-  repository: ProjectRepository | null;
+  draft: Draft<"repository">;
   nextRevision: number;
   busy: boolean;
   onCancel: () => void;
   onSubmit: (draft: RepositoryDraft) => void;
+  charterRevision: number;
 }) {
   const classes = useStyles();
-  const [sourceKind, setSourceKind] = useState<RepositorySourceKind>(
-    repository?.sourceKind ?? "local_path",
-  );
-  const [source, setSource] = useState(repository?.source ?? "");
-  const [baseRevision, setBaseRevision] = useState(repository?.baseRevision ?? "");
-  const [checkRows, setCheckRows] = useState<CheckRow[]>(() =>
-    repository === null
-      ? [{ name: "", argumentsText: "", workingDirectory: "." }]
-      : repository.declaredChecks.map((check) => ({
-          name: check.name,
-          argumentsText: check.argv.join("\n"),
-          workingDirectory: check.workingDirectory,
-        })),
-  );
+  const changed = draft.charterRevision !== charterRevision;
+  const { sourceKind, source, baseRevision, checkRows } = draft.fields;
+  const setCheckRows = (next: CheckRow[]) => draft.onEdited({ checkRows: next });
 
   function updateRow(index: number, patch: Partial<CheckRow>) {
     setCheckRows(checkRows.map((row, position) => (position === index ? { ...row, ...patch } : row)));
@@ -229,6 +244,7 @@ function ProjectRepositoryComposer({
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (busy || changed || !isSubmittable(source, baseRevision, checkRows)) return;
     onSubmit({
       sourceKind,
       source: source.trim(),
@@ -245,13 +261,21 @@ function ProjectRepositoryComposer({
 
   return (
     <form className={classes.form} aria-label="Bind Repository" onSubmit={submit}>
+      <CharterDraftNotice
+        draft={draft}
+        revision={charterRevision}
+        busy={busy}
+        className={classes.warning}
+      />
       <fieldset>
         <legend>Repository</legend>
         <RadioGroup
           aria-label="Source kind"
           value={sourceKind}
           disabled={busy}
-          onChange={(_, data) => setSourceKind(data.value as RepositorySourceKind)}
+          onChange={(_, data) => {
+            draft.onEdited({ sourceKind: data.value as RepositorySourceKind });
+          }}
         >
           {sourceKindChoices.map((choice) => (
             <Radio key={choice.value} value={choice.value} label={choice.label} />
@@ -263,7 +287,9 @@ function ProjectRepositoryComposer({
             value={source}
             disabled={busy}
             required
-            onChange={(_, data) => setSource(data.value)}
+            onChange={(_, data) => {
+              draft.onEdited({ source: data.value });
+            }}
           />
         </Field>
         <Field label="Pinned base revision" required>
@@ -272,7 +298,9 @@ function ProjectRepositoryComposer({
             value={baseRevision}
             disabled={busy}
             required
-            onChange={(_, data) => setBaseRevision(data.value)}
+            onChange={(_, data) => {
+              draft.onEdited({ baseRevision: data.value });
+            }}
           />
         </Field>
         <p className={classes.body}>{declarationBoundary}</p>
@@ -317,7 +345,9 @@ function ProjectRepositoryComposer({
               <Button
                 type="button"
                 disabled={busy}
-                onClick={() => setCheckRows(checkRows.filter((_, position) => position !== index))}
+                onClick={() => {
+                  setCheckRows(checkRows.filter((_, position) => position !== index));
+                }}
               >
                 Remove check {index + 1}
               </Button>
@@ -327,9 +357,9 @@ function ProjectRepositoryComposer({
         <Button
           type="button"
           disabled={busy}
-          onClick={() =>
-            setCheckRows([...checkRows, { name: "", argumentsText: "", workingDirectory: "." }])
-          }
+          onClick={() => {
+            setCheckRows([...checkRows, { name: "", argumentsText: "", workingDirectory: "." }]);
+          }}
         >
           Add another check
         </Button>
@@ -339,7 +369,7 @@ function ProjectRepositoryComposer({
         <Button
           appearance="primary"
           type="submit"
-          disabled={busy || !isSubmittable(source, baseRevision, checkRows)}
+          disabled={busy || changed || !isSubmittable(source, baseRevision, checkRows)}
         >
           Bind Repository revision {nextRevision}
         </Button>

@@ -1,7 +1,25 @@
 import { Button, makeStyles, shorthands, tokens } from "@fluentui/react-components";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { executionSummaryCopy, preflightOutcomeCopy } from "./preflightOutcomes";
 import type { RecentReceipt, RecentReceiptPage } from "./session";
+
+export type RecentReceiptFreshness =
+  | "current"
+  | "preflight_recorded"
+  | "preflight_unknown"
+  | "receipts_may_have_changed";
+
+function freshnessNotice(freshness: Exclude<RecentReceiptFreshness, "current">): string {
+  switch (freshness) {
+    case "preflight_recorded":
+      return "Preflight recorded. Refresh Receipts to update this list.";
+    case "preflight_unknown":
+      return "Preflight status unknown. Refresh Receipts to check.";
+    case "receipts_may_have_changed":
+      return "Receipts may have changed. Refresh Receipts to check.";
+  }
+}
 
 /** How many rows Briefing draws. It "optimizes for exceptions, not activity
  *  volume" (BLUEPRINT §3). This is a presentation choice on top of a reading
@@ -51,7 +69,14 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForeground2,
     fontSize: tokens.fontSizeBase200,
   },
-  actions: { marginTop: tokens.spacingVerticalM },
+  actions: {
+    marginTop: tokens.spacingVerticalM,
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    columnGap: tokens.spacingHorizontalM,
+    rowGap: tokens.spacingVerticalXS,
+  },
 });
 
 function shortRunId(runId: string): string {
@@ -140,6 +165,7 @@ function describeReading(page: RecentReceiptPage): string {
  */
 export function BriefingReceipts({
   page,
+  freshness = "current",
   loading,
   failure,
   disabled,
@@ -149,6 +175,8 @@ export function BriefingReceipts({
   /** One bounded reading, as the daemon answered it. Null before the first
    *  read and after one that failed. */
   page: RecentReceiptPage | null;
+  /** Temporary Workspace-scoped freshness signal for the current unlocked session. */
+  freshness?: RecentReceiptFreshness;
   loading: boolean;
   failure: string;
   /** Unrelated work in flight. Kept apart from `loading` so retiring a Resident
@@ -160,11 +188,40 @@ export function BriefingReceipts({
   onOpenProject: (projectId: string) => void;
 }) {
   const styles = useStyles();
+  const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [keyboardRefresh, setKeyboardRefresh] = useState(false);
+  const focusedListControlRef = useRef<HTMLElement | null>(null);
   // No sort here. The daemon defines the order and the adapter refuses a page
   // that is not in it; re-establishing it would put the ordering policy back
   // in the interface, which is what this Query exists to remove.
   const shown = page ? page.receipts.slice(0, RECENT_RECEIPT_LIMIT) : [];
   const hidden = page ? Math.max(0, page.receipts.length - shown.length) : 0;
+  const showingCurrentPage = !failure && !loading && freshness === "current" && page !== null;
+  const showingRows = showingCurrentPage && shown.length > 0;
+
+  // A full page of Receipts can push the focused button below the window.
+  // Follow only a keyboard refresh whose user stayed on that button.
+  useLayoutEffect(() => {
+    const button = refreshButtonRef.current;
+    if (showingRows && keyboardRefresh && button && document.activeElement === button) {
+      button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [showingRows, keyboardRefresh]);
+
+  useLayoutEffect(() => {
+    if (showingRows) return;
+    const previousControl = focusedListControlRef.current;
+    focusedListControlRef.current = null;
+    if (
+      previousControl !== null &&
+      !previousControl.isConnected &&
+      (document.activeElement === document.body || document.activeElement === null) &&
+      refreshButtonRef.current !== null &&
+      !refreshButtonRef.current.disabled
+    ) {
+      refreshButtonRef.current.focus();
+    }
+  }, [showingRows]);
 
   return (
     <section className={styles.section} aria-labelledby="briefing-receipts-heading">
@@ -184,7 +241,7 @@ export function BriefingReceipts({
         <p className={styles.body} role="status">
           Loading Receipts
         </p>
-      ) : !page ? null : shown.length === 0 ? (
+      ) : freshness !== "current" || !page ? null : shown.length === 0 ? (
         <p className={styles.body} role="status">
           {/* The window is over RUNS, so an empty list is not an empty
               Workspace: Runs in this window may have recorded no Receipt, and
@@ -196,7 +253,20 @@ export function BriefingReceipts({
         </p>
       ) : (
         <>
-          <ul className={styles.list} aria-label="Recent Receipts">
+          <ul
+            className={styles.list}
+            aria-label="Recent Receipts"
+            onFocus={(event) => {
+              if (event.target instanceof HTMLElement) {
+                focusedListControlRef.current = event.target;
+              }
+            }}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                focusedListControlRef.current = null;
+              }
+            }}
+          >
             {shown.map((receipt) => (
               <li key={receipt.runId} className={styles.row}>
                 <span>
@@ -233,14 +303,32 @@ export function BriefingReceipts({
         </>
       )}
 
-      {page && !failure && !loading ? (
+      {showingCurrentPage ? (
         <p className={styles.truncation}>{describeReading(page)}</p>
       ) : null}
 
       <div className={styles.actions}>
-        <Button size="small" disabled={disabled || loading} onClick={onRefresh}>
+        <Button
+          ref={refreshButtonRef}
+          size="small"
+          disabled={disabled || loading}
+          // Native disabled drops keyboard focus in WebKit. Keep only the
+          // focused keyboard activation in place, without refocusing on reply.
+          disabledFocusable={loading && keyboardRefresh && !disabled}
+          onBlur={() => setKeyboardRefresh(false)}
+          onClick={(event) => {
+            if (disabled || loading) return;
+            setKeyboardRefresh(event.detail === 0 && document.activeElement === event.currentTarget);
+            onRefresh();
+          }}
+        >
           {loading ? "Refreshing…" : "Refresh Receipts"}
         </Button>
+        {!failure && !loading && freshness !== "current" ? (
+          <p className={styles.body} role="status">
+            {freshnessNotice(freshness)}
+          </p>
+        ) : null}
       </div>
     </section>
   );

@@ -506,3 +506,252 @@ it("does not re-read Receipts when a Project is opened", async () => {
   expect(onRefresh, "N11.OPEN.NO_RECEIPT_RELOAD").not.toHaveBeenCalled();
   expect(onOpenProject, "N11.OPEN.NO_RECEIPT_RELOAD").toHaveBeenCalledTimes(1);
 });
+
+// ---------------------------------------------------------------------------------------------
+// BCN-300: freshness states, stale suppression, and focus behavior
+// ---------------------------------------------------------------------------------------------
+
+function renderReceipts(
+  props: Partial<Parameters<typeof BriefingReceipts>[0]> = {},
+) {
+  return (
+    <BriefingReceipts
+      page={page()}
+      loading={false}
+      failure=""
+      disabled={false}
+      onRefresh={vi.fn()}
+      onOpenProject={vi.fn()}
+      {...props}
+    />
+  );
+}
+
+it.each([
+  {
+    freshness: "preflight_recorded" as const,
+    notice: "Preflight recorded. Refresh Receipts to update this list.",
+    forbiddenNotice: null,
+  },
+  {
+    freshness: "preflight_unknown" as const,
+    notice: "Preflight status unknown. Refresh Receipts to check.",
+    forbiddenNotice: /recorded|refused|no receipts/i,
+  },
+  {
+    freshness: "receipts_may_have_changed" as const,
+    notice: "Receipts may have changed. Refresh Receipts to check.",
+    forbiddenNotice: /preflight|recorded|refused|no receipts/i,
+  },
+])(
+  "suppresses stale empty and populated readings for $freshness and keeps Refresh keyboard-operable",
+  async ({ freshness, notice, forbiddenNotice }) => {
+    const user = userEvent.setup();
+    const onRefresh = vi.fn();
+    const sixRows = [
+      execution("66666666-6666-4666-8666-666666666666", 600, "completed"),
+      execution("55555555-5555-4555-8555-555555555555", 500, "completed"),
+      preflight("44444444-4444-4444-8444-444444444444", 400, "verified"),
+      preflight("33333333-3333-4333-8333-333333333333", 300, "verified"),
+      preflight("22222222-2222-4222-8222-222222222222", 200, "verified"),
+      preflight("11111111-1111-4111-8111-111111111111", 100, "verified"),
+    ];
+    const { container, rerender } = render(renderReceipts({ freshness, onRefresh }));
+
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(notice);
+    if (forbiddenNotice) expect(status.textContent).not.toMatch(forbiddenNotice);
+    expect(screen.queryByText("No Receipts yet.")).toBeNull();
+    expect(screen.queryByText(/up to 50 recent Runs/)).toBeNull();
+    await expectNoWcagViolations(container);
+
+    rerender(
+      renderReceipts({
+        page: page({ receipts: sixRows, runsVerifiedExcludedInWindow: 2, moreRunsExist: true }),
+        freshness,
+        onRefresh,
+      }),
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent(notice);
+    expect(screen.queryByRole("list", { name: "Recent Receipts" })).toBeNull();
+    expect(screen.queryByText(/Showing the 5 most recent/)).toBeNull();
+    expect(screen.queryByText(/up to 50 recent Runs/)).toBeNull();
+    expect(screen.queryByText(/verified but not shown/)).toBeNull();
+
+    const refresh = screen.getByRole("button", { name: "Refresh Receipts" });
+    expect(refresh).not.toHaveFocus();
+    await user.tab();
+    expect(refresh).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    await expectNoWcagViolations(container);
+  },
+);
+
+it.each(["Enter", "Space", "Tab", "failure"] as const)(
+  "preserves keyboard position while Refresh waits without issuing a second read (%s)",
+  async (mode) => {
+    const user = userEvent.setup();
+    const onRefresh = vi.fn();
+    const panel = (loading: boolean) => (
+      <>
+        {renderReceipts({
+          onRefresh, loading, freshness: "preflight_recorded",
+          failure: !loading && mode === "failure" ? "Reading failed." : "",
+        })}
+        <button type="button">Next control</button>
+      </>
+    );
+    const { rerender, container } = render(panel(false));
+    const control = screen.getByRole("button", { name: "Refresh Receipts" });
+    await user.tab();
+    expect(control).toHaveFocus();
+    await user.keyboard(mode === "Space" ? " " : "{Enter}");
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    rerender(panel(true));
+    expect(screen.getByRole("button", { name: "Refreshing…" })).toBe(control);
+    expect(control).toHaveAttribute("aria-disabled", "true");
+    // A native disabled button can still appear focused in jsdom. WebKit drops it.
+    expect(control).not.toHaveAttribute("disabled");
+    expect(control).toHaveFocus();
+    await user.keyboard("{Enter} ");
+    control.click();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    if (mode === "Tab") await user.tab();
+    const expected = mode === "Tab" ? screen.getByRole("button", { name: "Next control" }) : control;
+    expect(expected).toHaveFocus();
+    rerender(panel(false));
+    expect(expected).toHaveFocus();
+    expect(control).toBeEnabled();
+    expect(control).not.toHaveAttribute("aria-disabled", "true");
+    if (mode === "failure") expect(screen.getByText(/Reading failed/)).toBeVisible();
+    await expectNoWcagViolations(container);
+    if (mode !== "Tab") {
+      await user.keyboard("{Enter}");
+      expect(onRefresh).toHaveBeenCalledTimes(2);
+    }
+  },
+);
+
+it.each(["keyboard", "tab away", "pointer"] as const)(
+  "brings the refreshed control into view only for retained keyboard focus (%s)",
+  async (mode) => {
+    const user = userEvent.setup();
+    const read = vi.fn();
+    const populated = page({
+      receipts: Array.from({ length: 5 }, (_, i) =>
+        preflight(`aaaaaaaa-1111-4111-8111-11111111111${i}`, 500 - i, "verified"),
+      ),
+    });
+    const panel = (loading: boolean, complete = false) => (
+      <>
+        {renderReceipts({
+          onRefresh: read,
+          loading,
+          page: complete ? populated : null,
+          freshness: complete ? "current" : "preflight_recorded",
+        })}
+        <button type="button">Continue</button>
+      </>
+    );
+    const { rerender } = render(panel(false));
+    const control = screen.getByRole("button", { name: "Refresh Receipts" });
+    const scroll = vi.fn();
+    Object.defineProperty(control, "scrollIntoView", { value: scroll, configurable: true });
+    if (mode === "pointer") await user.click(control);
+    else {
+      await user.tab();
+      expect(control).toHaveFocus();
+      await user.keyboard("{Enter}");
+    }
+    rerender(panel(true));
+    expect(scroll).not.toHaveBeenCalled();
+    if (mode === "tab away") await user.tab();
+    rerender(panel(false, true));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByRole("listitem")).toHaveLength(5);
+    if (mode === "keyboard") {
+      expect(control).toHaveFocus();
+      expect(scroll).toHaveBeenCalledTimes(1);
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+    } else {
+      expect(scroll).not.toHaveBeenCalled();
+      if (mode === "tab away") expect(screen.getByRole("button", { name: "Continue" })).toHaveFocus();
+    }
+  },
+);
+
+it("keeps loading and failed states distinct even when freshness is stale", () => {
+  const { rerender } = render(
+    renderReceipts({
+      page: page({ receipts: [preflight("aaaaaaaa-1111-4111-8111-111111111111", 100, "verified")] }),
+      freshness: "preflight_recorded",
+      loading: true,
+    }),
+  );
+
+  expect(screen.getByText("Loading Receipts")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Refreshing…" })).toBeDisabled();
+  expect(screen.queryByText("Preflight recorded. Refresh Receipts to update this list.")).toBeNull();
+
+  rerender(
+    renderReceipts({
+      page: null,
+      freshness: "preflight_recorded",
+      failure: "Beacon could not read recent Run and Receipt state.",
+    }),
+  );
+
+  expect(screen.getByText(/Recent Receipts could not be read\./)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Refresh Receipts" })).toBeEnabled();
+  expect(screen.queryByText("No Receipts yet.")).toBeNull();
+  expect(screen.queryByText("Preflight recorded. Refresh Receipts to update this list.")).toBeNull();
+});
+
+it.each([
+  { label: "focused row disappears", focusTarget: "row" as const, nextFreshness: "preflight_recorded" as const },
+  { label: "surviving control outside list", focusTarget: "surviving" as const, nextFreshness: "preflight_unknown" as const },
+  { label: "no prior focus", focusTarget: "none" as const, nextFreshness: "preflight_recorded" as const },
+])(
+  "manages focus predictably on late freshness change ($label)",
+  ({ focusTarget, nextFreshness }) => {
+    const populated = page({
+      receipts: [preflight("aaaaaaaa-1111-4111-8111-111111111111", 100, "verified")],
+    });
+    const { rerender } = render(
+      <div>
+        <button type="button">Surviving control</button>
+        {renderReceipts({ page: populated, freshness: "current" })}
+      </div>,
+    );
+
+    const surviving = screen.getByRole("button", { name: "Surviving control" });
+    if (focusTarget === "row") {
+      const rowButton = screen.getByRole("button", { name: "Open Task tracker Project" });
+      rowButton.focus();
+      expect(rowButton).toHaveFocus();
+    } else if (focusTarget === "surviving") {
+      surviving.focus();
+      expect(surviving).toHaveFocus();
+    } else {
+      expect(document.activeElement).toBe(document.body);
+    }
+
+    rerender(
+      <div>
+        <button type="button">Surviving control</button>
+        {renderReceipts({ page: populated, freshness: nextFreshness })}
+      </div>,
+    );
+
+    expect(screen.getByRole("status")).not.toHaveFocus();
+    if (focusTarget === "row") {
+      expect(screen.getByRole("button", { name: "Refresh Receipts" })).toHaveFocus();
+    } else if (focusTarget === "surviving") {
+      expect(surviving).toHaveFocus();
+    } else {
+      expect(document.activeElement).toBe(document.body);
+    }
+  },
+);

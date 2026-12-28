@@ -7,7 +7,7 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import { type FormEvent, useState } from "react";
+import type { FormEvent } from "react";
 
 import type {
   BeaconCapability,
@@ -15,6 +15,9 @@ import type {
   ProjectPolicyDraft,
   TrackRecordEvidenceKind,
 } from "./session";
+import { CharterDraftNotice } from "./CharterDraftNotice";
+import type { EvidenceCounts } from "./projectDrafts";
+import type { Draft } from "./useProjectEditor";
 
 const useStyles = makeStyles({
   section: {
@@ -107,14 +110,12 @@ const evidenceChoices: readonly {
   { value: "receipt", label: "Receipts", countLabel: "Receipt minimum count" },
 ];
 
-type EvidenceCounts = Record<TrackRecordEvidenceKind, number | "" | null>;
-
 export function ProjectPolicySection({
   projectId,
   charterRevision,
   policy,
   history,
-  composerOpen,
+  draft,
   busy,
   onOpenComposer,
   onCancel,
@@ -124,7 +125,7 @@ export function ProjectPolicySection({
   charterRevision: number;
   policy: ProjectPolicy | null;
   history: ProjectPolicy[] | null;
-  composerOpen: boolean;
+  draft: Draft<"policy"> | null;
   busy: boolean;
   onOpenComposer: () => void;
   onCancel: () => void;
@@ -145,17 +146,18 @@ export function ProjectPolicySection({
             select a Lead or grant authority.
           </p>
         </div>
-        {!composerOpen && (
+        {!draft && (
           <Button onClick={onOpenComposer} disabled={busy}>
             {policy ? "Revise Team Lead Policy" : "Publish Team Lead Policy"}
           </Button>
         )}
       </div>
 
-      {composerOpen ? (
+      {draft ? (
         <ProjectPolicyComposer
+          draft={draft}
+          charterRevision={charterRevision}
           key={`${projectId}:${policy?.revision ?? 0}`}
-          policy={policy}
           nextRevision={nextRevision}
           busy={busy}
           onCancel={onCancel}
@@ -241,38 +243,28 @@ export function ProjectPolicySection({
 }
 
 function ProjectPolicyComposer({
-  policy,
+  draft,
+  charterRevision,
   nextRevision,
   busy,
   onCancel,
   onSubmit,
 }: {
-  policy: ProjectPolicy | null;
+  draft: Draft<"policy">;
+  charterRevision: number;
   nextRevision: number;
   busy: boolean;
   onCancel: () => void;
   onSubmit: (draft: ProjectPolicyDraft) => void;
 }) {
   const classes = useStyles();
-  const [requiredCapabilities, setRequiredCapabilities] = useState<Set<BeaconCapability>>(
-    () => new Set(policy?.teamLeadSelection.requiredCapabilities ?? ["work.coordinate_mission"]),
-  );
-  const [evidenceCounts, setEvidenceCounts] = useState<EvidenceCounts>(() => {
-    const counts: EvidenceCounts = {
-      mission_outcome: policy ? null : 1,
-      evaluation: null,
-      policy_compliance: null,
-      spend: null,
-      receipt: null,
-    };
-    for (const requirement of policy?.teamLeadSelection.trackRecordRequirements ?? []) {
-      counts[requirement.evidenceKind] = requirement.minimumCount;
-    }
-    return counts;
-  });
+  const changed = draft.charterRevision !== charterRevision;
+  const { requiredCapabilities, evidenceCounts } = draft.fields;
+  const setEvidenceCounts = (next: EvidenceCounts) => draft.onEdited({ evidenceCounts: next });
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (busy || changed) return;
     onSubmit({
       teamLeadSelection: {
         requiredCapabilities: capabilityChoices
@@ -293,6 +285,12 @@ function ProjectPolicyComposer({
 
   return (
     <form className={classes.form} aria-label="Publish Team Lead Policy" onSubmit={submit}>
+      <CharterDraftNotice
+        draft={draft}
+        revision={charterRevision}
+        busy={busy}
+        className={classes.warning}
+      />
       <fieldset>
         <legend>Required capabilities</legend>
         <div className={classes.choices}>
@@ -308,7 +306,7 @@ function ProjectPolicyComposer({
                   const next = new Set(requiredCapabilities);
                   if (data.checked === true) next.add(choice.value);
                   else next.delete(choice.value);
-                  setRequiredCapabilities(next);
+                  draft.onEdited({ requiredCapabilities: next });
                 }}
               />
             );
@@ -385,7 +383,7 @@ function ProjectPolicyComposer({
       </div>
 
       <div className={classes.actions}>
-        <Button appearance="primary" type="submit" disabled={busy || !hasEvidence(evidenceCounts)}>
+        <Button appearance="primary" type="submit" disabled={busy || changed || !hasEvidence(evidenceCounts)}>
           Publish Policy revision {nextRevision}
         </Button>
         <Button type="button" onClick={onCancel} disabled={busy}>

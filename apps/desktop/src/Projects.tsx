@@ -18,14 +18,12 @@ import type {
   ProjectDraft,
   ProjectPolicy,
   ProjectPolicyDraft,
-  PreflightReceipt,
   ProjectRepository,
   ProjectSummary,
   ProjectView,
   MissionDraft,
   MissionView,
   ResidentAgentView,
-  ResidentConfiguration,
   RepositoryDraft,
   TeamDraft,
   TeamView,
@@ -34,9 +32,13 @@ import { ProjectMissions } from "./ProjectMissions";
 import type { AddressableObjectLink } from "./objectLinks";
 import { ProjectPolicySection } from "./ProjectPolicy";
 import { CheckPreflightSection } from "./CheckPreflight";
+import type { PreflightView } from "./useProjectPreflight";
 import { ProjectRepositorySection } from "./ProjectRepository";
 import { ProjectTeams } from "./ProjectTeams";
-import { SampleProject } from "./SampleProject";
+import { SampleProject, type SampleInstallation } from "./SampleProject";
+import { DraftAction } from "./CharterDraftNotice";
+import type { CharterFormState } from "./projectDrafts";
+import type { Draft, ProjectEditorView } from "./useProjectEditor";
 
 const useStyles = makeStyles({
   // `minWidth: 0` because this section is a GRID ITEM of App's `main`, and a grid item's default
@@ -155,8 +157,16 @@ const useStyles = makeStyles({
   },
 });
 
+type CreationDraft = {
+  createdProjectName: string | null;
+  onEdited: () => void;
+  onUseEdits: () => void;
+};
+
 export function ProjectsWorkspace({
   projects,
+  previousRows,
+  listFailed,
   selectedProject,
   charterHistory,
   projectPolicy,
@@ -164,19 +174,17 @@ export function ProjectsWorkspace({
   projectRepository,
   projectRepositoryHistory,
   teams,
+  teamsCurrent,
   missions,
   linkedMissionId,
   residents,
-  teamConfigurations,
-  composerOpen,
-  charterComposerOpen,
-  policyComposerOpen,
-  repositoryComposerOpen,
-  preflightReceipt,
-  teamComposerOpen,
-  missionComposerOpen,
+  editor,
+  preparingTeam,
+  creation,
+  preflight,
   busy,
   error,
+  feedbackNotes,
   onCreate,
   onCancelCreate,
   onOpenProject,
@@ -186,24 +194,22 @@ export function ProjectsWorkspace({
   onCopyObjectLink,
   onSubmitProject,
   onReviseCharter,
-  onCancelCharterRevision,
+  onCancelEditor,
   onSubmitCharterRevision,
   onOpenPolicyComposer,
-  onCancelPolicyComposer,
   onSubmitProjectPolicy,
   onOpenRepositoryComposer,
-  onCancelRepositoryComposer,
   onSubmitProjectRepository,
   onPreflightChecks,
   onOpenTeamComposer,
-  onCancelTeamComposer,
   onSubmitTeam,
   onOpenMissionComposer,
-  onCancelMissionComposer,
   onSubmitMission,
-  onSampleProjectInstalled,
+  sampleInstallation,
 }: {
   projects: ProjectSummary[] | null;
+  previousRows: ProjectSummary[] | null;
+  listFailed: boolean;
   selectedProject: ProjectView | null;
   charterHistory: ProjectCharter[] | null;
   projectPolicy: ProjectPolicy | null;
@@ -211,19 +217,17 @@ export function ProjectsWorkspace({
   projectRepository: ProjectRepository | null;
   projectRepositoryHistory: ProjectRepository[] | null;
   teams: TeamView[] | null;
+  teamsCurrent: boolean;
   missions: MissionView[] | null;
   linkedMissionId: string | null;
   residents: ResidentAgentView[] | null;
-  teamConfigurations: ResidentConfiguration[] | null;
-  composerOpen: boolean;
-  charterComposerOpen: boolean;
-  policyComposerOpen: boolean;
-  repositoryComposerOpen: boolean;
-  preflightReceipt: PreflightReceipt | null;
-  teamComposerOpen: boolean;
-  missionComposerOpen: boolean;
+  editor: ProjectEditorView | null;
+  preparingTeam: boolean;
+  creation: CreationDraft | null;
+  preflight: PreflightView;
   busy: boolean;
   error: string;
+  feedbackNotes: string[];
   onCreate: () => void;
   onCancelCreate: () => void;
   onOpenProject: (projectId: string) => void;
@@ -238,24 +242,21 @@ export function ProjectsWorkspace({
   onCopyObjectLink: (link: AddressableObjectLink) => void;
   onSubmitProject: (draft: ProjectDraft) => void;
   onReviseCharter: () => void;
-  onCancelCharterRevision: () => void;
+  onCancelEditor: () => void;
   onSubmitCharterRevision: (draft: ProjectCharterDraft) => void;
   onOpenPolicyComposer: () => void;
-  onCancelPolicyComposer: () => void;
   onSubmitProjectPolicy: (draft: ProjectPolicyDraft) => void;
   onOpenRepositoryComposer: () => void;
-  onCancelRepositoryComposer: () => void;
   onSubmitProjectRepository: (draft: RepositoryDraft) => void;
   onPreflightChecks: () => void;
   onOpenTeamComposer: () => void;
-  onCancelTeamComposer: () => void;
   onSubmitTeam: (draft: TeamDraft) => void;
   onOpenMissionComposer: () => void;
-  onCancelMissionComposer: () => void;
   onSubmitMission: (draft: MissionDraft) => void;
-  onSampleProjectInstalled: (projectId: string) => void;
+  sampleInstallation: SampleInstallation;
 }) {
   const classes = useStyles();
+  const rows = projects ?? previousRows;
   return (
     <section className={classes.section} aria-labelledby="projects-heading">
       <div className={classes.header}>
@@ -267,37 +268,37 @@ export function ProjectsWorkspace({
             Durable bodies of work governed by an Operator-authored Charter.
           </p>
         </div>
-        {!composerOpen &&
-          !charterComposerOpen &&
-          !policyComposerOpen &&
-          !repositoryComposerOpen &&
-          !teamComposerOpen &&
-          !missionComposerOpen && (
+        {!creation && !editor && (
           <Button appearance="primary" onClick={onCreate} disabled={busy}>
             Create Project
           </Button>
         )}
       </div>
+      {feedbackNotes.map((message) => (
+        <p key={message} role="status" className={classes.error}>{message}</p>
+      ))}
       {error && (
         <p className={classes.error} role="alert">
           {error}
         </p>
       )}
-      {!selectedProject &&
-        !composerOpen &&
-        !charterComposerOpen &&
-        !policyComposerOpen &&
-        !repositoryComposerOpen &&
-        !teamComposerOpen &&
-        !missionComposerOpen && <SampleProject onInstalled={onSampleProjectInstalled} />}
-      {composerOpen ? (
-        <ProjectComposer busy={busy} onCancel={onCancelCreate} onSubmit={onSubmitProject} />
-      ) : charterComposerOpen && selectedProject ? (
+      {!selectedProject && !creation && !editor && (
+        <SampleProject installationState={sampleInstallation} />
+      )}
+      {creation ? (
+        <ProjectComposer
+          creation={creation}
+          busy={busy}
+          onCancel={onCancelCreate}
+          onSubmit={onSubmitProject}
+        />
+      ) : editor?.kind === "charter" && selectedProject ? (
         <CharterRevisionComposer
-          key={selectedProject.charter.revision}
+          key={selectedProject.id}
+          basis={editor}
           project={selectedProject}
           busy={busy}
-          onCancel={onCancelCharterRevision}
+          onCancel={onCancelEditor}
           onSubmit={onSubmitCharterRevision}
         />
       ) : selectedProject ? (
@@ -312,68 +313,82 @@ export function ProjectsWorkspace({
           repository={projectRepository}
           repositoryHistory={projectRepositoryHistory}
           teams={teams}
+          teamsCurrent={teamsCurrent}
           missions={missions}
           linkedMissionId={linkedMissionId}
           residents={residents}
-          teamConfigurations={teamConfigurations}
-          teamComposerOpen={teamComposerOpen}
-          policyComposerOpen={policyComposerOpen}
-          repositoryComposerOpen={repositoryComposerOpen}
-          preflightReceipt={preflightReceipt}
-          missionComposerOpen={missionComposerOpen}
+          editor={editor}
+          preparingTeam={preparingTeam}
+          preflight={preflight}
           busy={busy}
           onRevise={onReviseCharter}
           onCopyObjectLink={onCopyObjectLink}
           onOpenPolicyComposer={onOpenPolicyComposer}
-          onCancelPolicyComposer={onCancelPolicyComposer}
+          onCancelEditor={onCancelEditor}
           onSubmitProjectPolicy={onSubmitProjectPolicy}
           onOpenRepositoryComposer={onOpenRepositoryComposer}
-          onCancelRepositoryComposer={onCancelRepositoryComposer}
           onSubmitProjectRepository={onSubmitProjectRepository}
           onPreflightChecks={onPreflightChecks}
           onOpenTeamComposer={onOpenTeamComposer}
-          onCancelTeamComposer={onCancelTeamComposer}
           onSubmitTeam={onSubmitTeam}
           onOpenMissionComposer={onOpenMissionComposer}
-          onCancelMissionComposer={onCancelMissionComposer}
           onSubmitMission={onSubmitMission}
         />
-      ) : projects === null ? (
-        <p role="status">Loading Projects</p>
-      ) : projects.length === 0 ? (
-        <div className={classes.empty}>
-          <h2 className={classes.sectionHeading}>No Projects yet</h2>
-          <p className={classes.body}>
-            Start with the purpose and boundaries. Creating a Project starts no work.
-          </p>
-        </div>
       ) : (
-        <div className={classes.list} aria-label="Project portfolio">
-          {projects.map((project) => (
-            <Button
-              key={project.id}
-              className={classes.listButton}
-              appearance="subtle"
-              onClick={() => onOpenProject(project.id)}
-              disabled={busy}
-            >
-              <span>{project.name}</span>
-              <span className={classes.meta}>
-                {project.autonomyProfile} · revision {project.charterRevision}
-              </span>
-            </Button>
-          ))}
-        </div>
+        <>
+          {projects === null && (
+            <p role="status">
+              {listFailed ? "Project list unavailable. Choose Projects again to retry." : "Loading Projects"}
+            </p>
+          )}
+          {previousRows && previousRows.length > 0 && (
+            <p className={classes.body}>
+              Showing the previous Project list.
+              {!listFailed && " Wait for a current list to open a Project."}
+            </p>
+          )}
+          {projects?.length === 0 && (
+            <div className={classes.empty}>
+              <h2 className={classes.sectionHeading}>No Projects yet</h2>
+              <p className={classes.body}>
+                Start with the purpose and boundaries. Creating a Project starts no work.
+              </p>
+            </div>
+          )}
+          {rows && rows.length > 0 && (
+            <div className={classes.list} aria-label="Project portfolio">
+              {rows.map((project) => (
+                <Button
+                  key={project.id}
+                  className={classes.listButton}
+                  appearance="subtle"
+                  onClick={() => {
+                    if (projects !== null) onOpenProject(project.id);
+                  }}
+                  disabledFocusable={projects === null}
+                  disabled={busy}
+                >
+                  <span>{project.name}</span>
+                  <span className={classes.meta}>
+                    {project.autonomyProfile} · revision {project.charterRevision}
+                  </span>
+                </Button>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </section>
   );
 }
 
 function ProjectComposer({
+  creation,
   busy,
   onCancel,
   onSubmit,
 }: {
+  creation: CreationDraft;
   busy: boolean;
   onCancel: () => void;
   onSubmit: (draft: ProjectDraft) => void;
@@ -384,6 +399,7 @@ function ProjectComposer({
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (busy || creation.createdProjectName !== null) return;
     onSubmit({
       name: name.trim(),
       charter: draftFromForm(charter),
@@ -392,23 +408,47 @@ function ProjectComposer({
 
   return (
     <form className={classes.form} aria-label="Create Project" onSubmit={submit}>
+      {creation.createdProjectName !== null && (
+        <div>
+          <p className={classes.body} role="status">
+            {creation.createdProjectName} was created. Your later edits are still here and have not
+            been saved. Use them for a new Project or cancel to return to the list.
+          </p>
+          <DraftAction onUse={creation.onUseEdits}>
+            Use edits for a new Project
+          </DraftAction>
+        </div>
+      )}
       <Field label="Project name" required>
         <Input
           aria-label="Project name"
           value={name}
           maxLength={120}
-          onChange={(_, data) => setName(data.value)}
+          onChange={(_, data) => {
+            creation.onEdited();
+            setName(data.value);
+          }}
           required
         />
       </Field>
-      <CharterFields value={charter} onChange={setCharter} />
+      <CharterFields
+        value={charter}
+        onChange={(next) => {
+          creation.onEdited();
+          setCharter(next);
+        }}
+      />
       <CharterGuard />
       <p className={classes.body}>
         Revision 1 is preserved immutably. Creating it starts no Mission, Run, model, or network
         activity.
       </p>
       <div className={classes.actions}>
-        <Button appearance="primary" type="submit" disabled={busy}>
+        <Button
+          appearance="primary"
+          type="submit"
+          disabled={busy || creation.createdProjectName !== null}
+        >
           Create Project
         </Button>
         <Button type="button" onClick={onCancel} disabled={busy}>
@@ -420,43 +460,64 @@ function ProjectComposer({
 }
 
 function CharterRevisionComposer({
+  basis,
   project,
   busy,
   onCancel,
   onSubmit,
 }: {
+  basis: Draft<"charter">;
   project: ProjectView;
   busy: boolean;
   onCancel: () => void;
   onSubmit: (draft: ProjectCharterDraft) => void;
 }) {
   const classes = useStyles();
-  const [charter, setCharter] = useState<CharterFormState>(formFromCharter(project.charter));
-  const nextRevision = project.charter.revision + 1;
+  const charter = basis.fields;
+  const nextRevision = basis.charterRevision + 1;
+  const changed = basis.charterRevision !== project.charter.revision;
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (busy || changed) return;
     onSubmit(draftFromForm(charter));
   }
 
   return (
     <form className={classes.form} aria-label="Revise Project Charter" onSubmit={submit}>
       <div>
-        <p className={classes.meta}>Preparing Charter revision {nextRevision}</p>
+        <p className={classes.meta}>
+          {changed ? "Draft from Charter revision " + basis.charterRevision : "Preparing Charter revision " + nextRevision}
+        </p>
         <h2 className={classes.sectionHeading}>{project.name}</h2>
         <p className={classes.body}>
           Publishing preserves the current Charter and advances the Project to a new immutable
           revision.
         </p>
       </div>
-      <CharterFields value={charter} onChange={setCharter} />
+      {changed && (
+        <section aria-label="Current saved Charter">
+          <p className={classes.body} role="status">
+            A newer Charter was saved. Compare it with your draft below before publishing.
+          </p>
+          <h3 className={classes.sectionHeading}>Charter revision {project.charter.revision}</h3>
+          <SavedCharter charter={project.charter} />
+          <DraftAction onUse={basis.onUseCurrent} disabled={busy}>
+            Use Charter revision {project.charter.revision} for this draft
+          </DraftAction>
+        </section>
+      )}
+      <CharterFields
+        value={charter}
+        onChange={basis.onEdited}
+      />
       <CharterGuard />
       <p className={classes.body}>
         This changes Project intent only. It starts no Mission or Run and grants no spending or
         external effects.
       </p>
       <div className={classes.actions}>
-        <Button appearance="primary" type="submit" disabled={busy}>
+        <Button appearance="primary" type="submit" disabled={busy || changed}>
           Publish revision {nextRevision}
         </Button>
         <Button type="button" onClick={onCancel} disabled={busy}>
@@ -466,14 +527,6 @@ function CharterRevisionComposer({
     </form>
   );
 }
-
-type CharterFormState = {
-  purpose: string;
-  desiredOutcomes: string;
-  constraints: string;
-  prohibitions: string;
-  autonomyProfile: AutonomyProfile;
-};
 
 const emptyCharterForm: CharterFormState = {
   purpose: "",
@@ -548,16 +601,6 @@ function CharterFields({
   );
 }
 
-function formFromCharter(charter: ProjectCharter): CharterFormState {
-  return {
-    purpose: charter.purpose,
-    desiredOutcomes: charter.desiredOutcomes.join("\n"),
-    constraints: charter.constraints.join("\n"),
-    prohibitions: charter.prohibitions.join("\n"),
-    autonomyProfile: charter.autonomyProfile,
-  };
-}
-
 function draftFromForm(value: CharterFormState): ProjectCharterDraft {
   return {
     purpose: value.purpose.trim(),
@@ -568,129 +611,10 @@ function draftFromForm(value: CharterFormState): ProjectCharterDraft {
   };
 }
 
-function ProjectRecord({
-  onCloseProject,
-  projectReadFailure,
-  onRetryProjectRead,
-  project,
-  history,
-  policy,
-  policyHistory,
-  repository,
-  repositoryHistory,
-  teams,
-  missions,
-  linkedMissionId,
-  residents,
-  teamConfigurations,
-  teamComposerOpen,
-  policyComposerOpen,
-  repositoryComposerOpen,
-  preflightReceipt,
-  missionComposerOpen,
-  busy,
-  onRevise,
-  onCopyObjectLink,
-  onOpenPolicyComposer,
-  onCancelPolicyComposer,
-  onSubmitProjectPolicy,
-  onOpenRepositoryComposer,
-  onCancelRepositoryComposer,
-  onSubmitProjectRepository,
-  onPreflightChecks,
-  onOpenTeamComposer,
-  onCancelTeamComposer,
-  onSubmitTeam,
-  onOpenMissionComposer,
-  onCancelMissionComposer,
-  onSubmitMission,
-}: {
-  project: ProjectView;
-  history: ProjectCharter[] | null;
-  policy: ProjectPolicy | null;
-  policyHistory: ProjectPolicy[] | null;
-  repository: ProjectRepository | null;
-  repositoryHistory: ProjectRepository[] | null;
-  teams: TeamView[] | null;
-  missions: MissionView[] | null;
-  linkedMissionId: string | null;
-  residents: ResidentAgentView[] | null;
-  teamConfigurations: ResidentConfiguration[] | null;
-  teamComposerOpen: boolean;
-  policyComposerOpen: boolean;
-  repositoryComposerOpen: boolean;
-  preflightReceipt: PreflightReceipt | null;
-  missionComposerOpen: boolean;
-  busy: boolean;
-  onRevise: () => void;
-  onCloseProject: () => void;
-  projectReadFailure: string;
-  onRetryProjectRead: () => void;
-  onCopyObjectLink: (link: AddressableObjectLink) => void;
-  onOpenPolicyComposer: () => void;
-  onCancelPolicyComposer: () => void;
-  onSubmitProjectPolicy: (draft: ProjectPolicyDraft) => void;
-  onOpenRepositoryComposer: () => void;
-  onCancelRepositoryComposer: () => void;
-  onSubmitProjectRepository: (draft: RepositoryDraft) => void;
-  onPreflightChecks: () => void;
-  onOpenTeamComposer: () => void;
-  onCancelTeamComposer: () => void;
-  onSubmitTeam: (draft: TeamDraft) => void;
-  onOpenMissionComposer: () => void;
-  onCancelMissionComposer: () => void;
-  onSubmitMission: (draft: MissionDraft) => void;
-}) {
+function SavedCharter({ charter }: { charter: ProjectCharter }) {
   const classes = useStyles();
-  const charter = project.charter;
   return (
-    <article aria-labelledby="project-name">
-      <div className={classes.recordHeader}>
-        <div>
-          <p className={classes.meta}>Charter revision {charter.revision}</p>
-          <h2 id="project-name" className={classes.heading}>
-            {project.name}
-          </h2>
-        </div>
-        <div className={classes.actions}>
-          <Button
-            onClick={() =>
-              onCopyObjectLink({
-                kind: "project",
-                workspaceId: project.workspaceId,
-                projectId: project.id,
-              })
-            }
-            disabled={busy}
-          >
-            Copy Project link
-          </Button>
-          <Button onClick={onRevise} disabled={busy}>
-            Revise Charter
-          </Button>
-          {/* The way back. It reads nothing: the portfolio the owner already holds is what it
-              returns to.
-
-              It is not rendered while a non-Charter composer is open. DN18 measured that with the
-              Repository form holding an unsaved draft the control was reachable and enabled, and
-              activating it discarded that draft with no confirmation and without the operator using
-              the Cancel sitting in the same form. The guard is the composer flags themselves, not a
-              count of inputs or a dirty-state tracker: a form being open is the property that makes
-              leaving destructive, and Cancel -- untouched -- is what makes leaving available again.
-
-              Hidden rather than disabled, matching `Create Project` a few lines above, which already
-              disappears under the same flags. The Charter composer needs no mention: it replaces the
-              record, so this header is not rendered at all. */}
-          {!teamComposerOpen &&
-            !policyComposerOpen &&
-            !repositoryComposerOpen &&
-            !missionComposerOpen && (
-              <Button onClick={onCloseProject} disabled={busy}>
-                All Projects
-              </Button>
-            )}
-        </div>
-      </div>
+    <>
       <p className={classes.body}>{charter.purpose}</p>
       <section className={classes.charterSection} aria-labelledby="outcomes-heading">
         <h3 id="outcomes-heading" className={classes.sectionHeading}>
@@ -724,6 +648,109 @@ function ProjectRecord({
         <CharterGuard />
         <p className={classes.body}>The Charter itself starts no work.</p>
       </section>
+    </>
+  );
+}
+
+function ProjectRecord({
+  onCloseProject,
+  projectReadFailure,
+  onRetryProjectRead,
+  project,
+  history,
+  policy,
+  policyHistory,
+  repository,
+  repositoryHistory,
+  teams,
+  teamsCurrent,
+  missions,
+  linkedMissionId,
+  residents,
+  editor,
+  preparingTeam,
+  preflight,
+  busy,
+  onRevise,
+  onCopyObjectLink,
+  onOpenPolicyComposer,
+  onCancelEditor,
+  onSubmitProjectPolicy,
+  onOpenRepositoryComposer,
+  onSubmitProjectRepository,
+  onPreflightChecks,
+  onOpenTeamComposer,
+  onSubmitTeam,
+  onOpenMissionComposer,
+  onSubmitMission,
+}: {
+  project: ProjectView;
+  history: ProjectCharter[] | null;
+  policy: ProjectPolicy | null;
+  policyHistory: ProjectPolicy[] | null;
+  repository: ProjectRepository | null;
+  repositoryHistory: ProjectRepository[] | null;
+  teams: TeamView[] | null;
+  teamsCurrent: boolean;
+  missions: MissionView[] | null;
+  linkedMissionId: string | null;
+  residents: ResidentAgentView[] | null;
+  editor: ProjectEditorView | null;
+  preparingTeam: boolean;
+  preflight: PreflightView;
+  busy: boolean;
+  onRevise: () => void;
+  onCloseProject: () => void;
+  projectReadFailure: string;
+  onRetryProjectRead: () => void;
+  onCopyObjectLink: (link: AddressableObjectLink) => void;
+  onOpenPolicyComposer: () => void;
+  onCancelEditor: () => void;
+  onSubmitProjectPolicy: (draft: ProjectPolicyDraft) => void;
+  onOpenRepositoryComposer: () => void;
+  onSubmitProjectRepository: (draft: RepositoryDraft) => void;
+  onPreflightChecks: () => void;
+  onOpenTeamComposer: () => void;
+  onSubmitTeam: (draft: TeamDraft) => void;
+  onOpenMissionComposer: () => void;
+  onSubmitMission: (draft: MissionDraft) => void;
+}) {
+  const classes = useStyles();
+  const charter = project.charter;
+  return (
+    <article aria-labelledby="project-name">
+      <div className={classes.recordHeader}>
+        <div>
+          <p className={classes.meta}>Charter revision {charter.revision}</p>
+          <h2 id="project-name" className={classes.heading}>
+            {project.name}
+          </h2>
+        </div>
+        <div className={classes.actions}>
+          <Button
+            onClick={() =>
+              onCopyObjectLink({
+                kind: "project",
+                workspaceId: project.workspaceId,
+                projectId: project.id,
+              })
+            }
+            disabled={busy}
+          >
+            Copy Project link
+          </Button>
+          <Button onClick={onRevise} disabled={busy}>
+            Revise Charter
+          </Button>
+          {/* Returning to the list discards the open draft. Keep Cancel as its way back. */}
+          {!editor && (
+            <Button onClick={onCloseProject} disabled={busy}>
+              All Projects
+            </Button>
+          )}
+        </div>
+      </div>
+      <SavedCharter charter={charter} />
       <section className={classes.history} aria-label="Charter revision history">
         <details>
           <summary className={classes.historySummary}>
@@ -752,10 +779,10 @@ function ProjectRecord({
         charterRevision={charter.revision}
         policy={policy}
         history={policyHistory}
-        composerOpen={policyComposerOpen}
+        draft={editor?.kind === "policy" ? editor : null}
         busy={busy}
         onOpenComposer={onOpenPolicyComposer}
-        onCancel={onCancelPolicyComposer}
+        onCancel={onCancelEditor}
         onSubmit={onSubmitProjectPolicy}
       />
       <ProjectRepositorySection
@@ -763,14 +790,14 @@ function ProjectRecord({
         charterRevision={charter.revision}
         repository={repository}
         history={repositoryHistory}
-        composerOpen={repositoryComposerOpen}
+        draft={editor?.kind === "repository" ? editor : null}
         busy={busy}
         onOpenComposer={onOpenRepositoryComposer}
-        onCancel={onCancelRepositoryComposer}
+        onCancel={onCancelEditor}
         onSubmit={onSubmitProjectRepository}
       />
       <CheckPreflightSection
-        receipt={preflightReceipt}
+        preflight={preflight}
         busy={busy}
         canPreflight={repository !== null}
         onPreflight={onPreflightChecks}
@@ -778,27 +805,29 @@ function ProjectRecord({
       <ProjectTeams
         projectId={project.id}
         teams={teams}
+        teamsCurrent={teamsCurrent}
         readFailure={projectReadFailure}
         onRetryRead={onRetryProjectRead}
         residents={residents}
-        configurations={teamConfigurations}
-        composerOpen={teamComposerOpen}
-        busy={busy}
+        draft={editor?.kind === "team" ? editor : null}
+        busy={busy || preparingTeam}
         onOpenComposer={onOpenTeamComposer}
-        onCancel={onCancelTeamComposer}
+        onCancel={onCancelEditor}
         onSubmit={onSubmitTeam}
       />
+      {/* Keep confirmed Team rows while the paired read runs, but don't
+          offer a remembered Team as eligible for a new Mission. */}
       <ProjectMissions
         project={project}
-        teams={teams}
+        teams={teamsCurrent ? teams : null}
         missions={missions}
         readFailure={projectReadFailure}
         onRetryRead={onRetryProjectRead}
         linkedMissionId={linkedMissionId}
-        composerOpen={missionComposerOpen}
+        draft={editor?.kind === "mission" ? editor : null}
         busy={busy}
         onOpenComposer={onOpenMissionComposer}
-        onCancel={onCancelMissionComposer}
+        onCancel={onCancelEditor}
         onSubmit={onSubmitMission}
         onCopyObjectLink={onCopyObjectLink}
       />

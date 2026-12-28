@@ -1,300 +1,49 @@
-import { invoke } from "@tauri-apps/api/core";
-import reviewFixture from "../../../crates/beacond/tests/fixtures/review-preview.json";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { expectNoWcag22Violations, expectNoWcagViolations } from "./test/axe";
+import { describe, expect, it, vi } from "vitest";
+import reviewFixture from "../../../crates/beacond/tests/fixtures/review-preview.json";
 
 import { App } from "./App";
+import { expectNoWcag22Violations, expectNoWcagViolations } from "./test/axe";
+import {
+  invokeMock,
+  capabilities,
+  sessionPolicy,
+  monitorStatus,
+  proposedOrganization,
+  acceptedOrganization,
+  inactiveResident,
+  residentRoster,
+  localModelReport,
+  localModelReview,
+  activeLocalModel,
+  residentCapabilityCatalog,
+  briefingProjects,
+  recentRow,
+  recentPage,
+  encryptionReport,
+  type Phase,
+  status,
+  mockInitialState,
+  resetDesktopBetweenTests,
+} from "./test/desktopFixtures";
+import {
+  n15Charter,
+  n15Project,
+  n15Repository,
+  n15Receipt,
+  N15_A,
+  N15_B,
+  N15_A_COMMAND,
+  N15_B_COMMAND,
+  installN16ProjectAdapter,
+  b12Team,
+} from "./test/projectFixtures";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-const invokeMock = vi.mocked(invoke);
-const originalMatchMedia = window.matchMedia;
-const originalClipboard = Object.getOwnPropertyDescriptor(window.navigator, "clipboard");
-const capabilities = {
-  preferredMethod: "passkey",
-  passkey: { available: false, reason: "unsupported_linux_webkitgtk" },
-  passwordFallback: { available: true, scope: "same_machine" },
-} as const;
-const sessionPolicy = { inactivityTimeoutMinutes: 30 } as const;
-const monitorStatus = { screenLock: "active", suspend: "active" } as const;
-const starterTemplates = [
-  { role: "lead", description: "Coordinates Missions.", recommended: true },
-  { role: "builder", description: "Produces Artifacts.", recommended: true },
-  { role: "reviewer", description: "Evaluates work.", recommended: true },
-  { role: "researcher", description: "Develops Evidence.", recommended: false },
-] as const;
-const proposedOrganization = {
-  workspaceId: "11111111-1111-4111-8111-111111111111",
-  proposalVersion: 1,
-  decision: "proposed",
-  templates: starterTemplates,
-  residents: [],
-} as const;
-const acceptedOrganization = {
-  ...proposedOrganization,
-  decision: "accepted",
-  residents: [
-    {
-      id: "22222222-2222-4222-8222-222222222222",
-      role: "lead",
-      displayName: null,
-      lifecycle: "inactive",
-    },
-  ],
-} as const;
-const inactiveResident = {
-  id: acceptedOrganization.residents[0].id,
-  workspaceId: acceptedOrganization.workspaceId,
-  role: acceptedOrganization.residents[0].role,
-  displayName: acceptedOrganization.residents[0].displayName,
-  lifecycle: "inactive",
-  latestDecisionId: null,
-  createdAtMs: 100,
-  updatedAtMs: 100,
-} as const;
-const residentRoster = [inactiveResident] as const;
-const localModelReport = {
-  status: "available",
-  endpoint: "http://127.0.0.1:11434",
-  observedAtMs: 123,
-  models: [
-    {
-      provider: "ollama",
-      activation: "inactive",
-      name: "qwen3.8:27b",
-      digest: "22130167c4c20e20c7b71454612966ca8e8171e9b3cc8ab6ce8aa6cbfec79643",
-      sizeBytes: 17_741_872_154,
-      modifiedAt: "2026-08-14T14:38:20.13373148-04:00",
-      details: {
-        format: "gguf",
-        family: "qwen35",
-        parameterSize: "27.3B",
-        quantizationLevel: "Q4_K_M",
-      },
-    },
-  ],
-} as const;
-const localModelReview = {
-  binding: {
-    provider: "ollama",
-    endpoint: localModelReport.endpoint,
-    modelName: localModelReport.models[0].name,
-    modelDigest: localModelReport.models[0].digest,
-    inspectionDigest:
-      "12340167c4c20e20c7b71454612966ca8e8171e9b3cc8ab6ce8aa6cbfec79643",
-  },
-  providerFeatures: ["completion", "tools"],
-  unrecognizedFeatures: ["future_audio"],
-} as const;
-const activeLocalModel = {
-  id: "44444444-4444-4444-8444-444444444444",
-  workspaceId: proposedOrganization.workspaceId,
-  ...localModelReview,
-  approvedFeatures: ["completion"],
-  state: "active",
-  predecessorId: null,
-  decidedAtMs: 123,
-} as const;
-const residentCapabilityCatalog = [
-  {
-    capability: "work.create_mission",
-    label: "Create Missions",
-    description: "Request Mission creation through Work Policy.",
-  },
-  {
-    capability: "work.form_team",
-    label: "Form Teams",
-    description: "Request Team formation through Work Policy.",
-  },
-  {
-    capability: "work.coordinate_mission",
-    label: "Coordinate Missions",
-    description: "Coordinate accepted Mission work through Work Policy.",
-  },
-  {
-    capability: "work.assign_work",
-    label: "Assign Work",
-    description: "Assign bounded work through Work Policy.",
-  },
-  {
-    capability: "artifact.produce",
-    label: "Produce Artifacts",
-    description: "Produce reviewable Mission artifacts.",
-  },
-  {
-    capability: "artifact.evaluate",
-    label: "Evaluate Artifacts",
-    description: "Evaluate artifacts without approving effects.",
-  },
-  {
-    capability: "evidence.develop",
-    label: "Develop Evidence",
-    description: "Develop evidence for operator review.",
-  },
-] as const;
-
-const briefingProjects = [
-  {
-    id: "44444444-4444-4444-8444-444444444444",
-    name: "Task tracker",
-    charterRevision: 1,
-    autonomyProfile: "observe",
-    createdAtMs: 10,
-  },
-  {
-    id: "55555555-5555-4555-8555-555555555555",
-    name: "Ledger",
-    charterRevision: 1,
-    autonomyProfile: "observe",
-    createdAtMs: 20,
-  },
-] as const;
-
-/** One row of a recent-Receipt page, in the daemon's wire shape. */
-function recentRow(
-  runId: string,
-  startedAtMs: number,
-  outcome:
-    | { kind: "check_preflight"; outcome: string }
-    | { kind: "declared_checks"; summary: string },
-  projectName = "Task tracker",
-) {
-  return {
-    runId,
-    projectId: briefingProjects[0].id,
-    projectName,
-    version: outcome.kind === "check_preflight" ? 1 : 2,
-    outcome,
-    startedAtMs,
-    endedAtMs: startedAtMs + 1,
-    recordedAtMs: startedAtMs + 1,
-  };
-}
-
-/** A page as the daemon answers it: newest first, both kinds, counts scoped to
- *  the Run window. */
-function recentPage(overrides: Record<string, unknown> = {}) {
-  return {
-    receipts: [
-      recentRow("cccccccc-3333-4333-8333-333333333333", 300, {
-        kind: "declared_checks",
-        summary: "completed",
-      }),
-      recentRow(
-        "bbbbbbbb-2222-4222-8222-222222222222",
-        200,
-        { kind: "check_preflight", outcome: "preflight_timed_out" },
-        "Ledger",
-      ),
-      recentRow("aaaaaaaa-1111-4111-8111-111111111111", 100, {
-        kind: "check_preflight",
-        outcome: "verified",
-      }),
-    ],
-    runsInFlightInWindow: 0,
-    runsUnconfirmedInWindow: 0,
-    runsVerifiedExcludedInWindow: 0,
-    runWindowApplied: 50,
-    moreRunsExist: false,
-    ...overrides,
-  };
-}
-
-const encryptionEvidence = [
-  { source: "stat(live store)", observation: "st_dev = 259:2", truncated: false },
-  {
-    source: "/proc/self/mountinfo",
-    observation: "259:2 ext4 /dev/nvme0n1p2 at /home/operator",
-    truncated: false,
-  },
-] as const;
-
-/** The wire shape is a closed conclusion now: no free text to compose here. */
-function encryptionReport(
-  state: "enabled" | "disabled" | "unknown",
-  reason?: string,
-  subjects?: { role: string; value: string; shortened: boolean }[],
-) {
-  const chosen =
-    reason ??
-    (state === "enabled"
-      ? "crypt_covers_every_path"
-      : state === "disabled"
-        ? "no_crypt_on_any_path"
-        : "mount_table_unreadable");
-  const defaults =
-    chosen === "crypt_covers_every_path"
-      ? [{ role: "mechanism", value: "dm-crypt (LUKS2)", shortened: false }]
-      : chosen === "no_crypt_on_any_path"
-        ? [{ role: "device", value: "259:2", shortened: false }]
-        : [];
-  return {
-    conclusion: {
-      state,
-      reason: chosen,
-      subjects: subjects ?? defaults,
-      omittedSubjects: 0,
-    },
-    mountPoint: { role: "location", value: "/home/operator", shortened: false },
-    evidence: encryptionEvidence,
-    omittedEvidence: 0,
-    notVerified: ["filesystem-level encryption such as fscrypt or ext4 encryption"],
-    observedAtMs: 1_756_000_000_000,
-  };
-}
-
-type Phase = "operator_setup_required" | "locked" | "unlocked";
-
-function status(phase: Phase) {
-  const unlocked = phase === "unlocked";
-  return { phase, workspaceAccess: unlocked, operatorCommands: unlocked };
-}
-
-function mockInitialState(phase: Phase) {
-  invokeMock.mockImplementation((command, args) => {
-    if (command === "session_status") return Promise.resolve(status(phase));
-    if (command === "authentication_capabilities") return Promise.resolve(capabilities);
-    if (command === "session_policy") return Promise.resolve(sessionPolicy);
-    if (command === "platform_session_monitor_status") return Promise.resolve(monitorStatus);
-    if (command === "starter_organization") return Promise.resolve(acceptedOrganization);
-    if (command === "residents") return Promise.resolve(residentRoster);
-    if (command === "record_operator_activity") return Promise.resolve(null);
-    // Briefing reads its recent preflight Receipts by fanning out over the Projects.
-    if (command === "projects") return Promise.resolve([]);
-    if (command === "recent_receipts") return Promise.resolve(recentPage({ receipts: [] }));
-    if (command === "live_data_encryption_status") {
-      return Promise.resolve(encryptionReport("enabled"));
-    }
-    if (command === "set_session_timeout") {
-      return Promise.resolve({
-        inactivityTimeoutMinutes: (args as { inactivityTimeoutMinutes: number })
-          .inactivityTimeoutMinutes,
-      });
-    }
-    return Promise.reject(new Error(`unexpected command: ${command}`));
-  });
-}
-
 describe("Beacon desktop shell", () => {
-  beforeEach(() => {
-    invokeMock.mockReset();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    Object.defineProperty(window, "matchMedia", {
-      configurable: true,
-      writable: true,
-      value: originalMatchMedia,
-    });
-    if (originalClipboard) {
-      Object.defineProperty(window.navigator, "clipboard", originalClipboard);
-    } else {
-      Reflect.deleteProperty(window.navigator, "clipboard");
-    }
-  });
+  resetDesktopBetweenTests();
 
   it("moves focus to main content from the skip link", async () => {
     const user = userEvent.setup();
@@ -309,7 +58,7 @@ describe("Beacon desktop shell", () => {
 
     await user.keyboard("{Enter}");
     expect(screen.getByRole("main")).toHaveFocus();
-    await expectNoWcag22Violations(document.body);
+    await act(async () => expectNoWcag22Violations(document.body));
   });
 
   it.each(["{Enter}", " "])(
@@ -344,7 +93,7 @@ describe("Beacon desktop shell", () => {
       expect(projects).toHaveAttribute("aria-current", "page");
       await user.tab();
       expect(screen.getByRole("button", { name: "Create Project" })).toHaveFocus();
-      await expectNoWcag22Violations(document.body);
+      await act(async () => expectNoWcag22Violations(document.body));
     },
   );
 
@@ -375,7 +124,7 @@ describe("Beacon desktop shell", () => {
 
     expect(await screen.findByText("Optional local proving project")).toBeVisible();
     expect(screen.getByRole("button", { name: "Install Sample Project" })).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("keeps Workspace material and Operator Commands closed before setup", async () => {
@@ -395,7 +144,7 @@ describe("Beacon desktop shell", () => {
     }
     expect(screen.queryByText("Personal")).not.toBeInTheDocument();
     expect(document.body).not.toHaveTextContent(/workspace[_ -]id/i);
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it.each([
@@ -416,7 +165,7 @@ describe("Beacon desktop shell", () => {
     await user.click(screen.getByRole("button", { name: "Open Beacon link" }));
 
     expect(screen.getByRole("status")).toHaveTextContent(message);
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("opens a retained link after the operator unlocks", async () => {
@@ -443,7 +192,7 @@ describe("Beacon desktop shell", () => {
 
     expect(await screen.findByRole("heading", { name: "Briefing" })).toBeVisible();
     expect(await screen.findByText("Opened Briefing from the Beacon link.")).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("shows a saved Project link as not evaluated while Projects load, then opens it", async () => {
@@ -505,7 +254,7 @@ describe("Beacon desktop shell", () => {
 
     await act(async () => resolveProjects([summary]));
     expect(await screen.findByRole("heading", { name: "Linked Project" })).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("visibly refuses a valid link from another Workspace", async () => {
@@ -524,7 +273,7 @@ describe("Beacon desktop shell", () => {
       screen.getByText("Refused: this Beacon link belongs to another Workspace."),
     ).toBeVisible();
     expect(screen.getByRole("heading", { name: "Briefing" })).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("keeps an absent Project distinct from an unevaluated Project", async () => {
@@ -543,7 +292,7 @@ describe("Beacon desktop shell", () => {
       await screen.findByText("No Project with that identity exists in this Workspace."),
     ).toBeVisible();
     expect(screen.queryByText(/has not evaluated projects yet/i)).not.toBeInTheDocument();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("copies canonical links from the Project and Mission that are shown", async () => {
@@ -629,7 +378,7 @@ describe("Beacon desktop shell", () => {
     expect(writeText).toHaveBeenLastCalledWith(missionLink);
     expect(screen.getByLabelText("Beacon link")).toHaveValue(missionLink);
     expect(screen.getByText("Copied Mission link.")).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("opens a pasted Mission link after loading its Project and Mission roster", async () => {
@@ -705,7 +454,7 @@ describe("Beacon desktop shell", () => {
     await screen.findByText("Opened the named Mission from the Beacon link.");
     const outcome = screen.getByText(mission.desiredOutcome);
     expect(outcome.closest("article")).toHaveAttribute("aria-current", "true");
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("enrolls the Owner only after the one-time Recovery Key is confirmed saved", async () => {
@@ -744,7 +493,7 @@ describe("Beacon desktop shell", () => {
     expect(within(suiteNavigation).getByRole("button", { name: "Conversations" })).toBeDisabled();
     expect(within(suiteNavigation).getByRole("button", { name: "Knowledge" })).toBeDisabled();
     expect(within(suiteNavigation).getByRole("button", { name: "Software" })).toBeDisabled();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("shows Briefing's recent Receipts of every kind, in the order the daemon sent", async () => {
@@ -775,7 +524,7 @@ describe("Beacon desktop shell", () => {
     // Receipts.
     expect(invokeMock).toHaveBeenCalledWith("recent_receipts", { window: 50 });
 
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("warns persistently while live-data encryption is disabled and rechecks on demand", async () => {
@@ -815,7 +564,7 @@ describe("Beacon desktop shell", () => {
     ).toBeNull();
     expect(invokeMock).toHaveBeenCalledWith("live_data_encryption_status");
 
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("presents the ruled v1 reading as not evaluated rather than guessing", async () => {
@@ -841,7 +590,7 @@ describe("Beacon desktop shell", () => {
     expect(
       screen.getByText(/records bounded Linux observations but does not evaluate LUKS coverage/),
     ).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("states the window, the receiptless Runs and the overflow the daemon reported", async () => {
@@ -875,7 +624,7 @@ describe("Beacon desktop shell", () => {
     expect(reading.textContent).toMatch(/Older Runs exist/);
     // Runs, not Receipts: an older Run that recorded none sets the same flag.
     expect(reading.textContent).not.toMatch(/more Receipts/);
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("does not call a window with no Receipts an empty Workspace", async () => {
@@ -903,7 +652,7 @@ describe("Beacon desktop shell", () => {
     const reading = screen.getByText(/up to 50 recent Runs/);
     expect(reading.textContent).toMatch(/found 0 Receipts/);
     expect(reading.textContent).toMatch(/50 ended without a Receipt/);
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("says the Workspace has no Receipts only when the reading saw every Run", async () => {
@@ -919,7 +668,7 @@ describe("Beacon desktop shell", () => {
 
     expect(await screen.findByText("No Receipts yet.")).toBeVisible();
     expect(screen.queryByText("No check Receipts to display.")).toBeNull();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("never presents a Receipt as work that succeeded", async () => {
@@ -950,7 +699,7 @@ describe("Beacon desktop shell", () => {
         expect(row.textContent).toMatch(/not a passing check|does not say they passed/);
       }
     }
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("keeps a failed Receipt read apart from a Workspace with no Receipts", async () => {
@@ -982,7 +731,7 @@ describe("Beacon desktop shell", () => {
     await user.click(screen.getByRole("button", { name: "Refresh Receipts" }));
     expect(await screen.findByText("No Receipts yet.")).toBeVisible();
     expect(screen.queryByText(/could not be read/)).toBeNull();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("replaces verified exclusions on refresh, clears them on failure, and recovers on retry", async () => {
@@ -1034,7 +783,7 @@ describe("Beacon desktop shell", () => {
     ).toBeVisible();
     expect(screen.getByText(/1 recorded as open/)).toBeVisible();
     expect(screen.queryByText(/could not be read/)).toBeNull();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("ignores a verified-exclusion reply that resolves after the session locks", async () => {
@@ -1064,7 +813,7 @@ describe("Beacon desktop shell", () => {
     });
     expect(screen.queryByText(/verified but not shown in this view/)).toBeNull();
     expect(screen.queryByRole("heading", { name: "Briefing" })).toBeNull();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("opens the exact Project from the keyboard when verified exclusions share the window", async () => {
@@ -1119,7 +868,7 @@ describe("Beacon desktop shell", () => {
     expect(screen.queryByText(/no work has started/i)).toBeNull();
     expect(screen.getByText("The Charter itself starts no work.")).toBeVisible();
     expect(receiptReads).toBe(readsBefore);
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("keeps an initial live-data diagnostic failure visible and retryable", async () => {
@@ -1159,7 +908,7 @@ describe("Beacon desktop shell", () => {
       await screen.findByText(/Live data is not fully protected by disk encryption\./),
     ).toBeVisible();
 
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("does not present a stale reading when a recheck fails", async () => {
@@ -1196,7 +945,7 @@ describe("Beacon desktop shell", () => {
     ).toBeNull();
     // And it is still retryable.
     expect(screen.getByRole("button", { name: "Recheck" })).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("does not deny encryption the reading itself observed", async () => {
@@ -1224,7 +973,7 @@ describe("Beacon desktop shell", () => {
     expect(container.textContent).not.toContain("found no operating-system disk encryption");
     expect(screen.getByText(/pv0 is encrypted; 8:17 is not/)).toBeVisible();
     expect(screen.getByRole("button", { name: "How to turn this on" })).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("never describes the open live store as Beacon-encrypted", async () => {
@@ -1248,7 +997,7 @@ describe("Beacon desktop shell", () => {
       }
       expect(container.textContent).not.toContain("Beacon-encrypted");
       expect(container.textContent).not.toMatch(/Beacon (encrypts|has encrypted) (your|the) live/);
-      await expectNoWcagViolations(document.body);
+      await act(async () => expectNoWcagViolations(document.body));
       unmount();
     }
   });
@@ -1285,7 +1034,7 @@ describe("Beacon desktop shell", () => {
     expect(screen.getByText("Inactive")).toBeVisible();
     expect(screen.getByText(/does not activate or run them/i)).toBeVisible();
     expect(invokeMock).toHaveBeenCalledWith("discover_local_models");
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("reviews advertised features before activation and deactivates without running a model", async () => {
@@ -1322,7 +1071,7 @@ describe("Beacon desktop shell", () => {
     expect(await screen.findByRole("heading", { name: "Review qwen3.8:27b" })).toBeVisible();
     expect(screen.getByText(/advertised by Ollama, not Beacon permissions/i)).toBeVisible();
     expect(screen.getByText(/future_audio.*cannot be approved/i)).toBeVisible();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
     await user.click(screen.getByRole("checkbox", { name: "Approve tools" }));
     await user.click(screen.getByRole("button", { name: "Activate for this Workspace" }));
 
@@ -1382,7 +1131,7 @@ describe("Beacon desktop shell", () => {
       expectedActivationId: activeLocalModel.id,
     });
     expect(await screen.findByText("Inactive")).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("creates a Project from an explicit Charter without granting effects or spend", async () => {
@@ -1499,7 +1248,7 @@ describe("Beacon desktop shell", () => {
     expect(await screen.findByText("Charter revision 2")).toBeVisible();
     expect(screen.getByText("2 preserved revisions")).toBeVisible();
     expect(screen.getAllByText("Build a trustworthy local software factory.")).toHaveLength(2);
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("opens an existing Project with its complete preserved Charter history", async () => {
@@ -1579,7 +1328,7 @@ describe("Beacon desktop shell", () => {
     // whatever the test happened to leave on screen reports a pass for a view
     // nobody chose.
     expect(screen.getByRole("heading", { name: "Check preflight" })).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("publishes Team Lead selection criteria without selecting a Lead or granting authority", async () => {
@@ -1670,7 +1419,7 @@ describe("Beacon desktop shell", () => {
     await user.clear(evaluationCount);
     await user.type(evaluationCount, "2");
     expect(screen.getByText("This does not select a Lead or grant authority.")).toBeVisible();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
     await user.click(screen.getByRole("button", { name: "Publish Policy revision 1" }));
 
     expect(invokeMock).toHaveBeenCalledWith("publish_project_policy", {
@@ -1780,9 +1529,12 @@ describe("Beacon desktop shell", () => {
       "pytest{enter}tests/test_invariants.py{enter}-q",
     );
     expect(
-      screen.getAllByText("Declared, not verified — Beacon has not opened this repository.").length,
+      screen.getAllByText(
+        "This binding records which checks to run. It does not report their results.",
+      ).length,
     ).toBeGreaterThan(0);
-    await expectNoWcagViolations(container);
+    expect(screen.queryByText(/Beacon has not opened this repository/i)).toBeNull();
+    await act(async () => expectNoWcagViolations(container));
     await user.click(screen.getByRole("button", { name: "Bind Repository revision 1" }));
 
     expect(invokeMock).toHaveBeenCalledWith("bind_project_repository", {
@@ -1805,8 +1557,11 @@ describe("Beacon desktop shell", () => {
     expect(await screen.findByText(/^Repository revision 1/)).toBeVisible();
     expect(screen.getByText(bound.baseRevision)).toBeVisible();
     expect(
-      screen.getByText("Declared, not verified — Beacon has not opened this repository."),
+      screen.getByText(
+        "This binding records which checks to run. It does not report their results.",
+      ),
     ).toBeVisible();
+    expect(screen.queryByText(/Beacon has not opened this repository/i)).toBeNull();
   });
 
   it("warns that a bound repository no longer applies to the current Charter", async () => {
@@ -1888,10 +1643,13 @@ describe("Beacon desktop shell", () => {
       ),
     ).toBeVisible();
     expect(
-      screen.getByText("Declared, not verified — Beacon has not opened this repository."),
+      screen.getByText(
+        "This binding records which checks to run. It does not report their results.",
+      ),
     ).toBeVisible();
+    expect(screen.queryByText(/Beacon has not opened this repository/i)).toBeNull();
     expect(screen.getByRole("button", { name: "Revise Repository Binding" })).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("forms a Project Team from exact eligible Resident configurations without implying authority", async () => {
@@ -1993,7 +1751,7 @@ describe("Beacon desktop shell", () => {
     expect(screen.getByText(/starts no Mission, Run, spending, model invocation/i)).toBeVisible();
     await user.type(screen.getByLabelText("Team name"), "Alpha Team");
     await user.click(screen.getByRole("checkbox", { name: "Northstar — lead" }));
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
     await user.click(screen.getByRole("button", { name: "Form Team" }));
 
     expect(invokeMock).toHaveBeenCalledWith("form_team", {
@@ -2126,13 +1884,23 @@ describe("Beacon desktop shell", () => {
     await user.click(screen.getByRole("button", { name: "Admit Mission" }));
 
     expect(await screen.findByRole("form", { name: "Admit Mission" })).toBeVisible();
-    await user.selectOptions(screen.getByLabelText("Mission Team"), team.id);
+    const choices = screen.getByRole("group", { name: "Mission Team" });
+    expect(screen.queryByRole("combobox", { name: "Mission Team" })).toBeNull();
+    const choice = within(choices).getByRole("radio", { name: `${team.name} ${team.id}` });
+    expect(choice).toBeRequired();
+    expect(choice).not.toBeChecked();
     await user.type(screen.getByLabelText("Desired outcome"), admitted.desiredOutcome);
     await user.type(screen.getByLabelText("Success conditions"), admitted.successConditions[0]);
     await user.type(screen.getByLabelText("Mission constraints"), admitted.constraints[0]);
     await user.type(screen.getByLabelText("Mission prohibitions"), admitted.prohibitions[0]);
-    await expectNoWcagViolations(container);
-    await user.click(screen.getByRole("button", { name: "Admit Mission" }));
+    const admit = screen.getByRole("button", { name: "Admit Mission" });
+    expect(admit).toBeDisabled();
+    await user.click(within(choices).getByText(team.name));
+    expect(choice).toBeChecked();
+    expect(admit).toBeEnabled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "admit_mission")).toBe(false);
+    await act(async () => expectNoWcagViolations(container));
+    await user.click(admit);
 
     expect(invokeMock).toHaveBeenCalledWith("admit_mission", {
       draft: {
@@ -2222,7 +1990,7 @@ describe("Beacon desktop shell", () => {
     expect(await screen.findByRole("heading", { name: "Briefing" })).toBeVisible();
     expect(screen.getByText("2 Residents in this Workspace")).toBeVisible();
     expect(screen.getByText(/No Resident has execution authority yet/)).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("controls Resident availability and confirms terminal retirement", async () => {
@@ -2325,7 +2093,7 @@ describe("Beacon desktop shell", () => {
     expect(await within(roster).findByText("retired")).toBeVisible();
     expect(within(roster).queryByRole("button")).not.toBeInTheDocument();
     expect(screen.getByText(/Lifecycle controls availability only/)).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("configures and clears a Resident without granting execution authority", async () => {
@@ -2419,7 +2187,7 @@ describe("Beacon desktop shell", () => {
     });
     expect(await screen.findByText("Cleared; not eligible for Team formation")).toBeVisible();
 
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("requires confirmation before discarding the one-time Starter Organization", async () => {
@@ -2463,7 +2231,7 @@ describe("Beacon desktop shell", () => {
     });
     expect(await screen.findByRole("heading", { name: "Briefing" })).toBeVisible();
     expect(screen.getByText("Starter organization skipped")).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("signs into an existing local account and can lock it again", async () => {
@@ -2494,7 +2262,7 @@ describe("Beacon desktop shell", () => {
     // whatever the test happened to leave on screen reports a pass for a view
     // nobody chose.
     expect(screen.getByRole("heading", { name: "Welcome back" })).toBeVisible();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("closes Workspace access when the supervisor reports session expiry", async () => {
@@ -2527,7 +2295,7 @@ describe("Beacon desktop shell", () => {
     expect(screen.getByRole("heading", { name: "Welcome back" })).toBeVisible();
     expect(screen.getByText("Workspace access locked")).toBeVisible();
     vi.useRealTimers();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("conceals Workspace material on focus loss until the supervisor is reverified", async () => {
@@ -2556,7 +2324,7 @@ describe("Beacon desktop shell", () => {
     // of the test on purpose -- by the last line the window has been refocused and the surface on
     // screen is the reverify prompt, so a bar there would measure a different view and report a
     // pass for one nobody checked.
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
     fireEvent.focus(window);
 
     expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeVisible();
@@ -2596,7 +2364,7 @@ describe("Beacon desktop shell", () => {
 
     expect(screen.getByRole("heading", { name: "Beacon is concealed" })).toBeVisible();
     expect(screen.queryByRole("heading", { name: "Briefing" })).not.toBeInTheDocument();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("explains a session check failure and can retry without reloading", async () => {
@@ -2622,7 +2390,7 @@ describe("Beacon desktop shell", () => {
     // below the click before, where "Check again" has already navigated to setup -- so it measured
     // the setup surface and the comment claimed otherwise. The same mistake as the concealed view,
     // in the one place I did not check for it.
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
     await user.click(screen.getByRole("button", { name: "Check again" }));
     expect(
       await screen.findByRole("heading", { name: "Set up your operator account" }),
@@ -2651,7 +2419,7 @@ describe("Beacon desktop shell", () => {
     expect(invokeMock).toHaveBeenCalledWith("set_session_timeout", {
       inactivityTimeoutMinutes: 60,
     });
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("warns without claiming protection when an OS lock monitor is unavailable", async () => {
@@ -2674,7 +2442,7 @@ describe("Beacon desktop shell", () => {
       await screen.findByText(/Automatic OS lock monitoring is unavailable/i),
     ).toBeVisible();
     expect(screen.queryByText("OS lock monitoring active")).not.toBeInTheDocument();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("fails closed when the command returns an undeclared field", async () => {
@@ -2691,7 +2459,7 @@ describe("Beacon desktop shell", () => {
       "Beacon could not verify the local session.",
     );
     expect(screen.queryByText("Personal")).not.toBeInTheDocument();
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("starts in light mode and lets the Operator choose dark mode", async () => {
@@ -2707,7 +2475,7 @@ describe("Beacon desktop shell", () => {
     );
     await user.click(screen.getByRole("button", { name: "Use dark theme" }));
     expect(document.documentElement).toHaveAttribute("data-theme", "dark");
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("tracks operating-system theme changes while following system", async () => {
@@ -2740,7 +2508,7 @@ describe("Beacon desktop shell", () => {
       for (const listener of listeners) listener({ matches: true } as MediaQueryListEvent);
     });
     expect(document.documentElement).toHaveAttribute("data-theme", "dark");
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("has no automated accessibility violations in the setup view", async () => {
@@ -2748,7 +2516,7 @@ describe("Beacon desktop shell", () => {
     const { container } = render(<App />);
     await screen.findByRole("heading", { name: "Set up your operator account" });
 
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("has no automated accessibility violations in the Starter Organization view", async () => {
@@ -2765,7 +2533,7 @@ describe("Beacon desktop shell", () => {
     const { container } = render(<App />);
     await screen.findByRole("heading", { name: "Build your starter organization" });
 
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("has no automated accessibility violations in the Project Charter composer", async () => {
@@ -2787,7 +2555,7 @@ describe("Beacon desktop shell", () => {
     await screen.findByText("No Projects yet");
     await user.click(screen.getByRole("button", { name: "Create Project" }));
 
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("has no automated accessibility violations in the Charter revision composer", async () => {
@@ -2845,7 +2613,7 @@ describe("Beacon desktop shell", () => {
     await user.click(await screen.findByRole("button", { name: /Beacon Alpha/i }));
     await user.click(await screen.findByRole("button", { name: "Revise Charter" }));
 
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   // -------------------------------------------------------------------------------------------
@@ -2940,7 +2708,7 @@ describe("Beacon desktop shell", () => {
     const { container } = render(<App />);
     await screen.findByRole("heading", { name: "Briefing" });
     const list = await screen.findByRole("list", { name: "Recent Receipts" });
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
     const readsBefore = receiptReads;
 
     // The SECOND row, so a control that hard-coded the first would be caught here.
@@ -3053,152 +2821,12 @@ describe("Beacon desktop shell", () => {
       screen.getAllByText("Beacon could not complete that local request.").length,
       "N11.OPEN.FAILURE_IS_VISIBLE",
     ).toBeGreaterThan(0);
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   // -------------------------------------------------------------------------------------------
   // N15: a Project-scoped preflight display must not survive opening another Project
   // -------------------------------------------------------------------------------------------
-  //
-  // App.tsx:1216-1255 `openProject` replaces the Project, Charter, Policy, Repository, Team and
-  // Mission state but never touches `preflightReceipt` (declared at :315). Projects.tsx:723-728
-  // hands that state straight to CheckPreflightSection, which speaks about "this Project"
-  // (CheckPreflight.tsx:78) and renders the stored commands and repository revision without ever
-  // receiving a Project key. Whether an ordinary UI path reaches it is what this measures.
-
-  const n15Charter = {
-    revision: 1,
-    purpose: "Ship the thing.",
-    desiredOutcomes: ["Reach the named Project"],
-    constraints: [],
-    prohibitions: [],
-    autonomyProfile: "supervised",
-    budgetBoundary: "no_spend",
-    externalEffects: "prohibited",
-    authoredAtMs: 123,
-  } as const;
-
-  function n15Project(id: string, name: string) {
-    return {
-      id,
-      workspaceId: acceptedOrganization.workspaceId,
-      name,
-      charter: n15Charter,
-      createdAtMs: 123,
-    } as const;
-  }
-
-  function n15Repository(projectId: string, command: string) {
-    return {
-      workspaceId: acceptedOrganization.workspaceId,
-      projectId,
-      revision: 1,
-      charterRevision: 1,
-      authorKind: "operator",
-      authoredAtMs: 200,
-      appliesToCurrentCharter: true,
-      sourceKind: "local_path",
-      source: "/srv/repo",
-      baseRevision: "0".repeat(40),
-      declaredChecks: [{ name: "gate", argv: [command], workingDirectory: "." }],
-    } as const;
-  }
-
-  function n15Receipt(projectId: string, runId: string, command: string) {
-    return {
-      version: 1,
-      runId,
-      workspaceId: acceptedOrganization.workspaceId,
-      projectId,
-      repositoryRevision: 1,
-      charterRevision: 1,
-      outcome: "verified",
-      sourceKind: "local_path",
-      source: "/srv/repo",
-      baseRevision: "0".repeat(40),
-      resolvedChecks: [
-        {
-          name: "gate",
-          argv: [command],
-          declaredWorkingDirectory: ".",
-          resolvedWorkingDirectory: { kind: "present", value: "/srv/repo" },
-        },
-      ],
-      sandboxVersion: "sandbox-1",
-      policyCharterRevision: 1,
-      policyRepositoryRevision: 1,
-      startedAtMs: 1_756_000_000_000,
-      endedAtMs: 1_756_000_000_001,
-      notVerified: [],
-      unavailable: {
-        proposalDigest: { kind: "absent", reason: "no Proposal is cited" },
-        rulingDigest: { kind: "absent", reason: "no Ruling is cited" },
-        resultingRevision: { kind: "absent", reason: "nothing was executed" },
-        filesystemEffects: { kind: "absent", reason: "nothing was executed" },
-        diffDigest: { kind: "absent", reason: "nothing was executed" },
-        modelInvocations: { kind: "absent", reason: "nothing was invoked" },
-        costUsdMicros: { kind: "absent", reason: "nothing was spent" },
-      },
-    } as const;
-  }
-
-  const N15_A = "66666666-6666-4666-8666-666666666666";
-  const N15_B = "77777777-7777-4777-8777-777777777777";
-  const N15_A_COMMAND = "n15-alpha-only-command";
-  const N15_B_COMMAND = "n15-bravo-only-command";
-
-  function installN16ProjectAdapter(
-    options: {
-      alphaPreflight?: Promise<ReturnType<typeof n15Receipt>>;
-      bravoProjectFailure?: unknown;
-    } = {},
-  ) {
-    mockInitialState("unlocked");
-    const base = invokeMock.getMockImplementation()!;
-    const alpha = n15Project(N15_A, "Alpha Project");
-    const bravo = n15Project(N15_B, "Bravo Project");
-    invokeMock.mockImplementation((command, args) => {
-      const projectId = (args as { projectId?: string } | undefined)?.projectId;
-      if (command === "projects") {
-        return Promise.resolve([alpha, bravo].map((project) => ({
-          id: project.id,
-          name: project.name,
-          charterRevision: 1,
-          autonomyProfile: "supervised",
-          createdAtMs: 123,
-        })));
-      }
-      if (command === "project") {
-        if (projectId === N15_B && "bravoProjectFailure" in options) {
-          return Promise.reject(options.bravoProjectFailure);
-        }
-        return Promise.resolve(projectId === N15_B ? bravo : alpha);
-      }
-      if (command === "project_charter_history") return Promise.resolve([n15Charter]);
-      if (command === "project_policy") return Promise.resolve(null);
-      if (command === "project_policy_history") return Promise.resolve([]);
-      if (command === "current_project_repository") {
-        return Promise.resolve(
-          n15Repository(projectId ?? N15_A, projectId === N15_B ? N15_B_COMMAND : N15_A_COMMAND),
-        );
-      }
-      if (command === "project_repository_history") {
-        return Promise.resolve([
-          n15Repository(projectId ?? N15_A, projectId === N15_B ? N15_B_COMMAND : N15_A_COMMAND),
-        ]);
-      }
-      if (command === "teams" || command === "missions") return Promise.resolve([]);
-      if (command === "preflight_project_checks") {
-        if (projectId === N15_A && options.alphaPreflight) return options.alphaPreflight;
-        return Promise.resolve(
-          projectId === N15_B
-            ? n15Receipt(N15_B, "88888888-8888-4888-8888-888888888888", N15_B_COMMAND)
-            : n15Receipt(N15_A, "99999999-9999-4999-8999-999999999999", N15_A_COMMAND),
-        );
-      }
-      return base(command, args);
-    });
-  }
 
   it("does not show one Project's preflight result under another Project", async () => {
     const user = userEvent.setup();
@@ -3250,7 +2878,7 @@ describe("Beacon desktop shell", () => {
     await user.click(await screen.findByRole("button", { name: /Alpha Project/i }));
     await user.click(await screen.findByRole("button", { name: "Preflight checks" }));
     expect(await screen.findByText(N15_A_COMMAND)).toBeVisible();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
 
     // Now open B the same ordinary way -- back to the Projects list through the rail, then the
     // Bravo row. Nothing is injected and no component state is reached into.
@@ -3294,7 +2922,7 @@ describe("Beacon desktop shell", () => {
       "N16.PROJECT_SCOPE.B_OWN_RESULT_VISIBLE",
     ).toBeVisible();
     expect(screen.queryByText(N15_A_COMMAND)).toBeNull();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("blue preserves Project A's display when opening B is refused", async () => {
@@ -3320,7 +2948,7 @@ describe("Beacon desktop shell", () => {
       "N16.PROJECT_SCOPE.REFUSED_B_PRESERVES_A",
     ).toBeVisible();
     expect(screen.getByText(N15_A_COMMAND)).toBeVisible();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("blue does not let a held Project A preflight result reappear under B", async () => {
@@ -3358,7 +2986,7 @@ describe("Beacon desktop shell", () => {
       screen.queryByText(N15_A_COMMAND),
       "N16.LATE_RESULT.HELD_A_MUST_NOT_REAPPEAR_UNDER_B",
     ).toBeNull();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
   it("keeps Project B's own preflight when a held Project A result completes afterwards", async () => {
@@ -3390,7 +3018,7 @@ describe("Beacon desktop shell", () => {
     await screen.findByRole("heading", { name: "Bravo Project" });
     await user.click(await screen.findByRole("button", { name: "Preflight checks" }));
     expect(await screen.findByText(N15_B_COMMAND)).toBeVisible();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
 
     // Now A's older observation completes.
     await act(async () => {
@@ -3513,7 +3141,7 @@ describe("Beacon desktop shell", () => {
       screen.queryByRole("button", { name: /Bravo Project/i }),
       "N17.LIST.RETURN_VISIBLE",
     ).not.toBeNull();
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
 
     // The cached list was not re-read to get back to it.
     expect(listReads.length, "N17.LIST.NO_EXTRA_LIST_READ").toBe(readsAfterOpen);
@@ -3550,7 +3178,7 @@ describe("Beacon desktop shell", () => {
     await user.click(screen.getByRole("button", { name: "Projects" }));
     await user.click(await screen.findByRole("button", { name: /Alpha Project/i }));
     await screen.findAllByText(N17_A_PURPOSE);
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
 
     // A held Team read keeps the shared busy state set; the new control follows it rather than
     // inventing request semantics of its own.
@@ -3588,7 +3216,7 @@ describe("Beacon desktop shell", () => {
     const source = within(form).getByLabelText("Repository source");
     await user.type(source, HELD_DRAFT);
     expect(source, "N18.COMPOSER.DRAFT_CANNOT_BE_SILENTLY_DISCARDED").toHaveValue(HELD_DRAFT);
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
 
     // With a draft held, there is no control that would discard it without Cancel.
     expect(
@@ -3691,7 +3319,7 @@ describe("Beacon desktop shell", () => {
       screen.queryAllByText(N11_B_PURPOSE).length,
       "N23.JOURNEY.RECEIPT_OPENS_ITS_OWN_PROJECT",
     ).toBeGreaterThan(0);
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
 
     // 2. Return through the actual control. Settle on the record leaving, independently of the
     //    portfolio arriving, so the named claim below is always reached.
@@ -3955,29 +3583,6 @@ describe("Beacon desktop shell", () => {
     expect(caused, "B12.RETRY.NO_WRITE_COMMAND").toEqual(["teams", "missions"]);
   });
 
-  // A COMPLETE TeamView. The earlier fixture omitted `formedAtMs`, `formedBy` and `workspaceId` and
-  // carried no members, so `isTeamView` rejected it inside `loadTeams` and every "deferred success"
-  // was really the error leg. This one is proved live below before any stale case leans on it.
-  function b12Team(projectId: string, name: string) {
-    return {
-      id: "99999999-9999-4999-8999-999999999999",
-      workspaceId: acceptedOrganization.workspaceId,
-      projectId,
-      name,
-      formedBy: "operator",
-      formedAtMs: 125,
-      members: [
-        {
-          residentId: "88888888-8888-4888-8888-888888888888",
-          formationConfigurationId: "77777777-7777-4777-8777-777777777788",
-          currentConfigurationId: "77777777-7777-4777-8777-777777777788",
-          eligibleNow: true,
-          ineligibilityReasons: [],
-        },
-      ],
-    };
-  }
-
   it("loads the B12 stale-case Team payload visibly, so the stale bars mean something", async () => {
     const user = userEvent.setup();
     installN16ProjectAdapter();
@@ -4170,7 +3775,7 @@ describe("Beacon desktop shell", () => {
     await user.click(screen.getByRole("button", { name: "Projects" }));
     await user.click(await screen.findByRole("button", { name: /Alpha Project/i }));
     await screen.findAllByRole("button", { name: "Retry Teams and Missions" });
-    await expectNoWcagViolations(container);
+    await act(async () => expectNoWcagViolations(container));
   });
 
 
@@ -4199,7 +3804,7 @@ describe("Beacon desktop shell", () => {
 
     // The small real UI operation: run this Project's Preflight checks, refused by the daemon.
     await user.click(screen.getByRole("button", { name: "Preflight checks" }));
-    const unrelated = /Beacon could not record the preflight/;
+    const unrelated = /Beacon could not confirm the preflight/;
     await vi.waitFor(() =>
       expect(screen.queryByText(unrelated), "B12.RETRY.UNRELATED_ERROR_SEEDED").not.toBeNull(),
     );
@@ -4379,7 +3984,7 @@ describe("Beacon desktop shell", () => {
     expect(screen.queryByText("Beacon could not verify the prepared candidates for this Mission."))
       .not.toBeInTheDocument();
     expect(lists).toBe(2);
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("keeps pointer selection in the Mission and conceals a pending preview on window blur", async () => {
@@ -4577,7 +4182,7 @@ describe("Beacon desktop shell", () => {
       { missionId: C3_MISSION },
       { missionId: C3_MISSION },
     ]);
-    await expectNoWcagViolations(document.body);
+    await act(async () => expectNoWcagViolations(document.body));
   });
 
   it("refuses a payload about a different Mission instead of rendering it", async () => {
@@ -4834,5 +4439,4 @@ describe("Beacon desktop shell", () => {
       "C3.UI.COUNTS_USE_OWNER_LIMITS",
     ).toBeVisible();
   });
-
 });

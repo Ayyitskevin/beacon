@@ -59,8 +59,15 @@ it("offers an explicit inert install and reports the created Project accessibly"
 
   expect(invokeMock).toHaveBeenCalledWith("install_sample_project");
   expect(await screen.findByRole("status")).toHaveTextContent("Sample Project installed");
-  expect(screen.getByText(/Supervised Project and two declared checks/i)).toBeVisible();
+  expect(
+    screen.getByText(
+      "Installed as a Supervised Project with two declared checks. Installation itself ran neither check.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText(/no work has run/i)).toBeNull();
+  expect(screen.queryByText(/Install Beacon's private bundled Rust task tracker/i)).toBeNull();
   expect(onInstalled).toHaveBeenCalledWith(installation.projectId);
+  await expectNoWcagViolations(container);
 });
 
 it("refuses the backend's wrong-case available payload instead of rendering unverified state", async () => {
@@ -76,7 +83,7 @@ it("refuses the backend's wrong-case available payload instead of rendering unve
   expect(screen.queryByRole("button", { name: "Install Sample Project" })).not.toBeInTheDocument();
 });
 
-it("reports refusal when installation returns an unverified payload", async () => {
+it("reports an unconfirmed installation when the payload cannot be verified", async () => {
   const user = userEvent.setup();
   const onInstalled = vi.fn();
   invokeMock.mockImplementation((command) => {
@@ -100,8 +107,9 @@ it("reports refusal when installation returns an unverified payload", async () =
   await user.click(await screen.findByRole("button", { name: "Install Sample Project" }));
 
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Beacon refused the Sample Project installation. No Project was published.",
+    "Beacon could not confirm whether the Sample Project was installed.",
   );
+  expect(screen.getByRole("alert")).not.toHaveTextContent("No Project was published.");
   expect(onInstalled).not.toHaveBeenCalled();
 });
 
@@ -159,11 +167,18 @@ it("reports an explicit already-installed result and refreshes the Project portf
 it("renders a verified installed status on mount without offering installation again", async () => {
   invokeMock.mockResolvedValue({ state: "installed", installation });
 
-  render(<SampleProject />);
+  const { container } = render(<SampleProject />);
 
-  expect(await screen.findByText(/Supervised Project and two declared checks/i)).toBeVisible();
+  expect(
+    await screen.findByText(
+      "Installed as a Supervised Project with two declared checks. Installation itself ran neither check.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText(/no work has run/i)).toBeNull();
+  expect(screen.queryByText(/Install Beacon's private bundled Rust task tracker/i)).toBeNull();
   expect(screen.getByText(`Revision ${installation.baseRevision}`)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Install Sample Project" })).not.toBeInTheDocument();
   expect(invokeMock).toHaveBeenCalledTimes(1);
   expect(invokeMock).toHaveBeenCalledWith("sample_project_status");
+  await expectNoWcagViolations(container);
 });

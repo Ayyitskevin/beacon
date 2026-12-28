@@ -11,10 +11,10 @@ import { type FormEvent, useMemo, useState } from "react";
 
 import type {
   ResidentAgentView,
-  ResidentConfiguration,
   TeamDraft,
   TeamView,
 } from "./session";
+import type { Draft } from "./useProjectEditor";
 
 const useStyles = makeStyles({
   section: {
@@ -66,11 +66,11 @@ const useStyles = makeStyles({
 export function ProjectTeams({
   projectId,
   teams,
+  teamsCurrent,
   readFailure,
   onRetryRead,
   residents,
-  configurations,
-  composerOpen,
+  draft,
   busy,
   onOpenComposer,
   onCancel,
@@ -83,9 +83,9 @@ export function ProjectTeams({
   /** Ask the owner to re-run that one bundled read. Runs no Command. */
   onRetryRead: () => void;
   teams: TeamView[] | null;
+  teamsCurrent: boolean;
   residents: ResidentAgentView[] | null;
-  configurations: ResidentConfiguration[] | null;
-  composerOpen: boolean;
+  draft: Draft<"team"> | null;
   busy: boolean;
   onOpenComposer: () => void;
   onCancel: () => void;
@@ -109,17 +109,18 @@ export function ProjectTeams({
             authority.
           </p>
         </div>
-        {!composerOpen && (
+        {!draft && (
           <Button onClick={onOpenComposer} disabled={busy}>
             Form Team
           </Button>
         )}
       </div>
-      {composerOpen ? (
+      {draft ? (
         <TeamComposer
           projectId={projectId}
           residents={residents}
-          configurations={configurations}
+          draft={draft}
+          onRecheck={onOpenComposer}
           busy={busy}
           onCancel={onCancel}
           onSubmit={onSubmit}
@@ -139,6 +140,7 @@ export function ProjectTeams({
         <p className={classes.body}>No Teams have been formed for this Project.</p>
       ) : (
         <div className={classes.list} aria-label="Project Teams">
+          {!teamsCurrent && <p role="status">Checking Team member eligibility…</p>}
           {teams.map((team) => (
             <article className={classes.team} key={team.id}>
               <p className={classes.teamName}>{team.name}</p>
@@ -151,7 +153,7 @@ export function ProjectTeams({
                   return (
                     <li key={member.residentId}>
                       {resident?.displayName ?? resident?.role ?? "Resident"}
-                      {!member.eligibleNow && (
+                      {teamsCurrent && !member.eligibleNow && (
                         <span className={classes.warning}> — needs configuration attention</span>
                       )}
                     </li>
@@ -167,38 +169,40 @@ export function ProjectTeams({
 }
 
 function TeamComposer({
+  onRecheck,
   projectId,
   residents,
-  configurations,
+  draft,
   busy,
   onCancel,
   onSubmit,
 }: {
   projectId: string;
   residents: ResidentAgentView[] | null;
-  configurations: ResidentConfiguration[] | null;
+  draft: Draft<"team">;
+  onRecheck: () => void;
   busy: boolean;
   onCancel: () => void;
   onSubmit: (draft: TeamDraft) => void;
 }) {
   const classes = useStyles();
-  const [name, setName] = useState("");
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const { name, selected } = draft.fields;
+  const { roster } = draft;
+  const checking = roster.status === "checking";
+  const [keyboardRecheck, setKeyboardRecheck] = useState(false);
   const residentById = new Map((residents ?? []).map((resident) => [resident.id, resident]));
-  const eligible = (configurations ?? []).filter((configuration) => configuration.eligibleForTeam);
+  const eligible = roster.status === "ready" ? roster.eligible : [];
+  const members = eligible
+    .filter((configuration) => selected.has(configuration.residentId))
+    .map((configuration) => ({
+      residentId: configuration.residentId,
+      expectedConfigurationId: configuration.id,
+    }));
+  const canSubmit = !busy && name.trim() !== "" && members.length > 0 && members.length === selected.size;
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    onSubmit({
-      projectId,
-      name: name.trim(),
-      members: eligible
-        .filter((configuration) => selected.has(configuration.residentId))
-        .map((configuration) => ({
-          residentId: configuration.residentId,
-          expectedConfigurationId: configuration.id,
-        })),
-    });
+    if (canSubmit) onSubmit({ projectId, name: name.trim(), members });
   }
 
   return (
@@ -206,14 +210,18 @@ function TeamComposer({
       <Field label="Team name" required>
         <Input
           aria-label="Team name"
+          // Disabling the focused input on Enter drops focus in WebKit.
+          readOnly={draft.submitting}
           value={name}
           maxLength={120}
-          onChange={(_, data) => setName(data.value)}
-          required
+          onChange={(_, data) => draft.onEdited({ name: data.value })}
+          required={!draft.submitting}
         />
       </Field>
-      {configurations === null ? (
-        <p role="status">Loading eligible Residents</p>
+      {roster.status === "checking" ? (
+        <p role="status">Checking Resident eligibility…</p>
+      ) : roster.status === "failed" ? (
+        <p role="alert">Beacon could not check Resident eligibility. Your Team draft is still here.</p>
       ) : eligible.length === 0 ? (
         <p className={classes.body}>
           No Resident is currently eligible. Activate and configure one from Briefing first.
@@ -230,19 +238,21 @@ function TeamComposer({
               <Checkbox
                 key={configuration.residentId}
                 label={label}
+                disabled={draft.submitting}
                 checked={selected.has(configuration.residentId)}
                 onChange={(_, data) => {
-                  setSelected((current) => {
-                    const next = new Set(current);
-                    if (data.checked === true) next.add(configuration.residentId);
-                    else next.delete(configuration.residentId);
-                    return next;
-                  });
+                  const next = new Set(selected);
+                  if (data.checked === true) next.add(configuration.residentId);
+                  else next.delete(configuration.residentId);
+                  draft.onEdited({ selected: next });
                 }}
               />
             );
           })}
         </fieldset>
+      )}
+      {roster.status === "ready" && roster.refreshed && eligible.length > 0 && (
+        <p role="status">Eligibility updated. Review the selected Residents before forming this Team.</p>
       )}
       <p className={classes.body}>
         Beacon records each selected Resident’s exact current configuration. This starts no
@@ -252,9 +262,22 @@ function TeamComposer({
         <Button
           appearance="primary"
           type="submit"
-          disabled={busy || configurations === null || !name.trim() || selected.size === 0}
+          disabled={!canSubmit}
         >
           Form Team
+        </Button>
+        <Button
+          type="button"
+          disabled={busy || checking}
+          disabledFocusable={checking && keyboardRecheck && !busy}
+          onBlur={() => setKeyboardRecheck(false)}
+          onClick={(event) => {
+            if (busy || checking) return;
+            setKeyboardRecheck(event.detail === 0 && document.activeElement === event.currentTarget);
+            onRecheck();
+          }}
+        >
+          Recheck eligibility
         </Button>
         <Button type="button" onClick={onCancel} disabled={busy}>
           Cancel
