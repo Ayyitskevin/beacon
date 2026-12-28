@@ -69,12 +69,16 @@ it("lists Receipts of every kind in the order the daemon sent them", async () =>
   expect(items[2].textContent).toMatch(/Check preflight/);
 });
 
-it("never says a Declared Check passed", async () => {
-  // ADR 0031: `completed` records that every check RAN. A Briefing row that
-  // upgraded that to a pass would claim evidence the Receipt does not carry.
+it("only a v2 completed Receipt confirms every check ran, and neither version proves success", () => {
+  // ADR 0031 allows a v1 completed Receipt to include a check that never started.
+  const current = execution("cccccccc-3333-4333-8333-333333333333", 300, "completed");
+  const historical = {
+    ...execution("bbbbbbbb-2222-4222-8222-222222222222", 200, "completed"),
+    version: 1,
+  };
   render(
     <BriefingReceipts
-      page={page({ receipts: [execution("cccccccc-3333-4333-8333-333333333333", 300, "completed")] })}
+      page={page({ receipts: [current, historical] })}
       loading={false}
       failure=""
       disabled={false}
@@ -84,7 +88,10 @@ it("never says a Declared Check passed", async () => {
   );
 
   const list = screen.getByRole("list", { name: "Recent Receipts" });
-  const row = within(list).getAllByRole("listitem")[0];
+  const [row, legacy] = within(list).getAllByRole("listitem");
+  expect(legacy).toHaveTextContent(/recorded as completed/i);
+  expect(legacy).toHaveTextContent(/unknown whether every check ran/i);
+  expect(legacy.textContent).not.toMatch(/every Declared Check ran|passed|succeeded/i);
   expect(row.textContent).toMatch(/every Declared Check ran/);
   // A word match cannot tell a claim from its denial, and both this row and the
   // standing copy above the list deny one. So: the only occurrence in the row is
@@ -96,7 +103,7 @@ it("never says a Declared Check passed", async () => {
   // Preflight never looks for a check's program: it can be admissible while no command can start.
   const standing = screen.getByText(/Only individual results tell you/).textContent;
   expect(standing).toMatch(/does not run them or confirm that they can start/);
-  expect(standing).not.toMatch(/whether commands can run/);
+  expect(standing).not.toMatch(/whether commands can run|a completed execution means the checks ran/i);
 });
 
 it("states every count the reading carries, not a bare 'and more'", async () => {

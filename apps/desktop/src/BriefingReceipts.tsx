@@ -63,7 +63,7 @@ function shortRunId(runId: string): string {
 function outcomeLine(receipt: RecentReceipt): string {
   return receipt.outcome.kind === "check_preflight"
     ? `Check preflight — ${preflightOutcomeCopy[receipt.outcome.outcome].summary}`
-    : `Declared checks — ${executionSummaryCopy[receipt.outcome.summary].summary}`;
+    : `Declared checks — ${executionSummaryCopy(receipt.outcome.summary, receipt.version)}`;
 }
 
 /** The second line of defence on a time the interface cannot render.
@@ -135,10 +135,8 @@ function describeReading(page: RecentReceiptPage): string {
  *  changes the per-window totals. See `docs/implementation/phase-1-recent-receipts-query.md`.
  *
  *  Every row states the kind of Run, the outcome exactly as recorded, the Run
- *  it belongs to, and when it started. It never upgrades an outcome: nothing
- *  here says passed, completed, or succeeded, because a Receipt that does not
- *  say so is not evidence that it happened -- and ADR 0031 is explicit that a
- *  `completed` execution records that the checks RAN.
+ *  it belongs to, and when it started. What completion establishes depends
+ *  on the Receipt version (ADR 0031). Neither version establishes success.
  */
 export function BriefingReceipts({
   page,
@@ -175,8 +173,7 @@ export function BriefingReceipts({
       </h2>
       <p className={styles.body}>
         Preflight checks whether Beacon would allow the checks to run. It does not run them or
-        confirm that they can start. A completed execution means the checks ran. Only individual
-        results tell you whether the checks passed.
+        confirm that they can start. Only individual results tell you whether the checks passed.
       </p>
 
       {failure ? (

@@ -31,8 +31,14 @@ to 1–200. A limit of 50 can cover just three Runs.
 
 The page includes all three counts even when zero. The number of receipt rows plus these counts
 equals the number of selected Runs. A single extra row only sets `moreRunsExist`. Both adapters
-reject a missing count, totals above the limit and a short window claiming an older Run. Ship the
-supervisor and desktop together because the page shape has changed.
+reject a missing count, totals above the limit and a short window claiming an older Run.
+
+Ship the supervisor and desktop together. This pre-alpha reading requires a matching pair.
+The desktop can reconnect to a supervisor left running by an earlier build. The old reader
+rejects the extra field and the new reader rejects a missing field, even for an empty window.
+Briefing then clears the reading. Refreshing or reopening the window alone cannot fix a
+version mismatch. Once active work has finished, restart the supervisor and desktop from the
+same build and refresh Briefing. The stored Receipts need no conversion.
 
 Briefing asks for 50 Runs and draws the first five check rows. A sixth check row contributes to
 the receipt total. It never contributes to the verified exclusion count. An exclusion-only window
@@ -45,8 +51,9 @@ leases. Resume Work needs every unresolved Run, including any outside the window
 
 The daemon reads the window and its supporting evidence in one transaction. The check owners
 decode the selected Receipt bodies and compare the typed results with the stored Run, Project,
-version and times. A preflight reports admissibility. A completed execution means every check ran.
-The result of each command establishes whether it passed.
+version and times. A preflight reports admissibility. A completed v1 execution Receipt can include
+a command that never started. Only a completed v2 Receipt establishes that every check ran
+([ADR 0031](../adr/0031-execution-receipt-v2.md)). Individual results tell you which checks passed.
 
 The dispatch owner checks the actual terminal Event, Receipt and Run together using the same
 version 3 and 4 replay rules as startup. Selected dispatch Run and Project keys must match the
