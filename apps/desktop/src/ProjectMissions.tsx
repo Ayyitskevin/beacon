@@ -143,6 +143,10 @@ export function ProjectMissions({
     () => (teams ?? []).filter((team) => team.members.every((member) => member.eligibleNow)),
     [teams],
   );
+  // The draft and a failed refresh each replace the list, but neither invalidates
+  // the saved Mission already selected by a link in this Project.
+  const showList = !draft && !readFailure;
+  const cards = showList ? missions : missions?.filter((mission) => mission.id === linkedMissionId);
 
   return (
     <section className={classes.section} aria-labelledby="project-missions-heading">
@@ -195,10 +199,11 @@ export function ProjectMissions({
         <p role="status">Loading Missions</p>
       ) : missions.length === 0 ? (
         <p className={classes.body}>No Missions have been admitted for this Project.</p>
-      ) : (
+      ) : null}
+      {cards && cards.length > 0 && (
         <div className={classes.list} aria-label="Project Missions">
-          <MissionFinder key={project.id} missions={missions} />
-          {missions.map((mission) => (
+          {showList && <MissionFinder key={project.id} missions={cards} />}
+          {cards.map((mission) => (
             <article
               id={`mission-${mission.id}`}
               tabIndex={-1}

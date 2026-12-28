@@ -1053,8 +1053,9 @@ describe("Beacon desktop shell", () => {
             });
           }
         }
+        // Keep each history contiguous so only its final revision disagrees with current revision 1.
         if (cmd === "project_charter_history" && id === N15_A && defect === "charter-history-mismatch") {
-          return Promise.resolve([{ ...n15Charter, revision: 2 }]);
+          return Promise.resolve([n15Charter, { ...n15Charter, revision: 2 }]);
         }
         if (cmd === "current_project_repository" && id === N15_A) {
           if (defect === "wrong-repo-project-id") {
@@ -1077,7 +1078,8 @@ describe("Beacon desktop shell", () => {
             ]);
           }
           if (defect === "repo-history-mismatch") {
-            return Promise.resolve([{ ...n15Repository(N15_A, N15_A_COMMAND), revision: 2 }]);
+            const current = n15Repository(N15_A, N15_A_COMMAND);
+            return Promise.resolve([current, { ...current, revision: 2 }]);
           }
         }
         return base(cmd, arg);

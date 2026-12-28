@@ -1,9 +1,9 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
-import { expectNoWcagViolations } from "./test/axe";
+import { expectNoWcag22Violations, expectNoWcagViolations } from "./test/axe";
 import {
   invokeMock,
   acceptedOrganization,
@@ -22,6 +22,7 @@ import {
   N15_B_COMMAND,
   installN16ProjectAdapter,
   installBcn300Adapter,
+  b12Team,
   openAlphaFromBriefing,
   createDeferred,
   makeChoiceRows,
@@ -704,6 +705,93 @@ describe("Beacon desktop shell", () => {
       },
     ],
   } as const;
+
+  it("opens the saved Mission from Briefing alongside the retained Mission draft", async () => {
+    const user = userEvent.setup();
+    const team = b12Team(N15_A, "Alpha Team");
+    const saved = {
+      ...alphaLinkMission,
+      teamId: team.id,
+      members: team.members.map((member) => ({
+        residentId: member.residentId,
+        admissionConfigurationId: member.currentConfigurationId,
+      })),
+    };
+    const earlier = { ...saved, id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", admittedAtMs: 125 };
+    const name = `${saved.desiredOutcome}, Mission ${saved.id}`;
+    const refresh = createDeferred<unknown>();
+    let reads = 0;
+    installN16ProjectAdapter();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "teams") return Promise.resolve([team]);
+      if (cmd === "missions") {
+        reads += 1;
+        return reads === 2 ? refresh.promise : Promise.resolve([earlier, saved]);
+      }
+      if (cmd === "mission_publications") return Promise.resolve([]);
+      if (cmd === "get_mission_completion") return Promise.resolve(null);
+      if (cmd === "list_mission_outcome_candidates") {
+        return Promise.resolve({ candidates: [], nextAfterManifestDigest: null });
+      }
+      if (cmd === "get_mission_classification") {
+        return Promise.resolve({ ...args, observedAtEventSeq: "128", publishedPolicy: null, latest: null });
+      }
+      return base(cmd, args);
+    });
+
+    render(<App />);
+    await screen.findByRole("heading", { name: "Briefing" });
+    await openAlphaFromBriefing(user);
+    const card = await screen.findByRole("article", { name });
+    await user.click(within(card).getByRole("button", { name: "Copy Mission link" }));
+    const admit = () => screen.getByRole("button", { name: "Admit Mission" });
+    await user.click(admit());
+    await user.click(screen.getByRole("radio", { name: /Alpha Team/ }));
+    await user.type(screen.getByLabelText("Desired outcome"), "Unsaved outcome");
+    await user.type(screen.getByLabelText("Success conditions"), "Unsaved condition");
+    await user.type(screen.getByLabelText("Mission constraints"), "Local only");
+    await user.type(screen.getByLabelText("Mission prohibitions"), "No publication");
+    expect(admit()).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Briefing" }));
+    expect(screen.getByRole("heading", { name: "Briefing" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Open Beacon link" }));
+    // The admitted Mission is already known. The returning Team's eligibility is not.
+    const expectDestination = () => {
+      expect(linkStatusTexts()).toEqual(["Opened the named Mission from the Beacon link."]);
+      const destination = screen.queryByRole("article", { name });
+      expect(destination).toBeVisible();
+      expect(screen.getByRole("article", { current: true })).toBe(destination);
+    };
+    expect(reads).toBe(2);
+    expectDestination();
+    expect(screen.getByText("Checking Team eligibility for Mission admission.")).toBeVisible();
+    expect(admit()).toBeDisabled();
+    expect(screen.getByLabelText("Desired outcome")).toHaveValue("Unsaved outcome");
+    await act(async () => {
+      refresh.reject({ code: "mission_unavailable", message: "controlled refusal" });
+      await refresh.promise.catch(() => {});
+    });
+    expectDestination();
+    expect(screen.getByText("Beacon could not verify Mission state.")).toBeVisible();
+    expect(admit()).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Retry Teams and Missions" }));
+    expect(reads).toBe(3);
+    expectDestination();
+    expect(screen.queryByText("Beacon could not verify Mission state.")).toBeNull();
+    expect(screen.getByRole("radio", { name: /Alpha Team/ })).toBeChecked();
+    const draft = within(screen.getByRole("form", { name: "Admit Mission" }));
+    expect(draft.getByLabelText("Desired outcome")).toHaveValue("Unsaved outcome");
+    expect(draft.getByLabelText("Success conditions")).toHaveValue("Unsaved condition");
+    expect(draft.getByLabelText("Mission constraints")).toHaveValue("Local only");
+    expect(draft.getByLabelText("Mission prohibitions")).toHaveValue("No publication");
+    expect(admit()).toBeEnabled();
+    expect(invokeMock.mock.calls.filter(([cmd]) => [
+      "admit_mission", "classify_mission_impact", "record_mission_completion", "preflight_project_checks",
+    ].includes(cmd))).toEqual([]);
+    await act(async () => expectNoWcag22Violations(document.body));
+  });
 
   it.each([
     "copied first",

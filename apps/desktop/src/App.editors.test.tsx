@@ -585,6 +585,7 @@ describe("Beacon desktop shell", () => {
       if (mode === "cancel") {
         expect(member()).not.toBeChecked();
         expect(action()).toBeDisabled();
+        await act(async () => expectNoWcagViolations(document.body));
         return;
       }
       if (mode === "selection changed") {
@@ -593,6 +594,7 @@ describe("Beacon desktop shell", () => {
         expect(action()).toBeDisabled();
         fireEvent.submit(form());
         expect(writes()).toHaveLength(0);
+        await act(async () => expectNoWcagViolations(document.body));
         return;
       }
       if (mode === "rejected") {
