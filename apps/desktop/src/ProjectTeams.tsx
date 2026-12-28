@@ -66,6 +66,7 @@ const useStyles = makeStyles({
 export function ProjectTeams({
   projectId,
   teams,
+  teamsCurrent,
   readFailure,
   onRetryRead,
   residents,
@@ -82,6 +83,7 @@ export function ProjectTeams({
   /** Ask the owner to re-run that one bundled read. Runs no Command. */
   onRetryRead: () => void;
   teams: TeamView[] | null;
+  teamsCurrent: boolean;
   residents: ResidentAgentView[] | null;
   draft: Draft<"team"> | null;
   busy: boolean;
@@ -138,6 +140,7 @@ export function ProjectTeams({
         <p className={classes.body}>No Teams have been formed for this Project.</p>
       ) : (
         <div className={classes.list} aria-label="Project Teams">
+          {!teamsCurrent && <p role="status">Checking Team member eligibility…</p>}
           {teams.map((team) => (
             <article className={classes.team} key={team.id}>
               <p className={classes.teamName}>{team.name}</p>
@@ -150,7 +153,7 @@ export function ProjectTeams({
                   return (
                     <li key={member.residentId}>
                       {resident?.displayName ?? resident?.role ?? "Resident"}
-                      {!member.eligibleNow && (
+                      {teamsCurrent && !member.eligibleNow && (
                         <span className={classes.warning}> — needs configuration attention</span>
                       )}
                     </li>

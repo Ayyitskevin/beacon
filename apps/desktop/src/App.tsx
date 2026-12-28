@@ -1130,6 +1130,13 @@ export function App() {
     void Promise.all([loadTeams(loadedProjectId), loadMissions(loadedProjectId)]).then(
       ([loadedTeams, loadedMissions]) => {
         if (!active || projectSelectionEpoch.current !== selectionEpoch) return;
+        const outsideSelection = (row: TeamView | MissionView) =>
+          row.projectId !== loadedProjectId || row.workspaceId !== selectedProject.workspaceId;
+        if (loadedTeams.some(outsideSelection) || loadedMissions.some(outsideSelection)) {
+          const error = new Error("Beacon received a Team or Mission for another Project or Workspace.");
+          setProjectReadFailure(describeLocalAccountError(error));
+          return;
+        }
         setTeams((current) => mergeProjectRows(current, loadedTeams, (row) => row.formedAtMs));
         setMissions((current) => mergeProjectRows(current, loadedMissions, (row) => row.admittedAtMs));
         setMissionsProjectId(loadedProjectId);
@@ -1150,6 +1157,7 @@ export function App() {
   }, [
     activeApplication,
     selectedProject?.id,
+    selectedProject?.workspaceId,
     projectSelectionVersion,
     unlocked,
     workspaceVerifiedForReceipts,

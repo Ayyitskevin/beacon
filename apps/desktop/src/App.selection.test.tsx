@@ -21,6 +21,9 @@ import {
   N15_A_COMMAND,
   N15_B_COMMAND,
   installN16ProjectAdapter,
+  b12Team,
+  openAlphaFromBriefing,
+  RECOVERY_WS2,
   createDeferred,
   makeChoiceRows,
 } from "./test/projectFixtures";
@@ -725,6 +728,100 @@ describe("Beacon desktop shell", () => {
     18000,
   );
 
+  const missionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const alphaMission = {
+    id: missionId,
+    workspaceId: acceptedOrganization.workspaceId,
+    projectId: N15_A,
+    teamId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    charterRevision: 1,
+    desiredOutcome: "Deliver Alpha Mission outcome",
+    successConditions: ["Condition one"],
+    constraints: [],
+    prohibitions: [],
+    lifecycle: "admitted",
+    admittedBy: "operator",
+    admittedAtMs: 126,
+    members: [
+      {
+        residentId: "66666666-6666-4666-8666-666666666666",
+        admissionConfigurationId: "77777777-7777-4777-8777-777777777777",
+      },
+    ],
+  } as const;
+
+  it.each([
+    ["teams", "projectId", N15_B],
+    ["teams", "workspaceId", RECOVERY_WS2],
+    ["missions", "projectId", N15_B],
+    ["missions", "workspaceId", RECOVERY_WS2],
+  ] as const)(
+    "rejects both lists when one row in %s has the wrong %s and recovers on retry",
+    async (list, field, otherId) => {
+      const user = userEvent.setup();
+      const team = b12Team(N15_A, "First read Team");
+      const mission = { ...alphaMission, teamId: team.id, desiredOutcome: "First read Mission" };
+      const otherTeam = {
+        ...team, id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", name: "Mismatched Team",
+        formedAtMs: 127, [field]: otherId,
+      };
+      const otherMission = {
+        ...mission, id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", desiredOutcome: "Mismatched Mission",
+        admittedAtMs: 127, [field]: otherId,
+      };
+      const retryTeam = { ...team, id: alphaMission.teamId, name: "Recovered Team" };
+      const retryMission = {
+        ...alphaMission, id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", desiredOutcome: "Recovered Mission",
+      };
+
+      installN16ProjectAdapter();
+      const base = invokeMock.getMockImplementation()!;
+      const first = {
+        teams: list === "teams" ? [team, otherTeam] : [team],
+        missions: list === "missions" ? [mission, otherMission] : [mission],
+      };
+      const recovered = { teams: [retryTeam], missions: [retryMission] };
+      let retry = false;
+      invokeMock.mockImplementation((cmd, args) => {
+        if (cmd === "teams" || cmd === "missions") {
+          return Promise.resolve((retry ? recovered : first)[cmd]);
+        }
+        return base(cmd, args);
+      });
+
+      render(<App />);
+      await screen.findByRole("heading", { name: "Briefing" });
+      await openAlphaFromBriefing(user);
+      await waitFor(() => expect(screen.queryByText("Loading Teams")).toBeNull());
+      const rejectedRows = () =>
+        screen.queryAllByText(/^(Mismatched|First read) /).map((row) => row.textContent);
+      expect(rejectedRows()).toEqual([]);
+      const listErrors = screen.getAllByText("Beacon could not complete that local request.");
+      expect(listErrors).toHaveLength(2);
+      expect(screen.getByRole("button", { name: "Admit Mission" })).toBeDisabled();
+      const buttons = screen.getAllByRole("button", { name: "Retry Teams and Missions" });
+      expect(buttons).toHaveLength(2);
+      await act(async () => expectNoWcagViolations(document.body));
+
+      retry = true;
+      await user.click(buttons[0]);
+      expect(await screen.findByText(retryMission.desiredOutcome)).toBeVisible();
+      expect(screen.getByText(retryTeam.name)).toBeVisible();
+      // Distinct retry IDs expose any partial merge hidden behind the failure feedback.
+      expect(rejectedRows()).toEqual([]);
+      for (const error of listErrors) expect(error).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry Teams and Missions" })).toBeNull();
+      expect(screen.getByRole("heading", { name: "Alpha Project" })).toBeVisible();
+      expect(screen.getByRole("button", { name: "Admit Mission" })).toBeEnabled();
+      const pair = [["teams", { projectId: N15_A }], ["missions", { projectId: N15_A }]];
+      const listCalls = invokeMock.mock.calls.filter(([cmd]) =>
+        ["teams", "missions", "form_team", "admit_mission"].includes(cmd),
+      );
+      expect(listCalls).toEqual([...pair, ...pair]);
+      await act(async () => expectNoWcagViolations(document.body));
+    },
+  );
+
   it.each([
     "waiting-unlock",
     "waiting-roster",
@@ -735,27 +832,6 @@ describe("Beacon desktop shell", () => {
     "BCN-299 Project choice: preserves delayed links waiting on unlock or roster and resolves Mission only for matching Project (%s)",
     async (mode) => {
       const user = userEvent.setup();
-      const missionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-      const alphaMission = {
-        id: missionId,
-        workspaceId: acceptedOrganization.workspaceId,
-        projectId: N15_A,
-        teamId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-        charterRevision: 1,
-        desiredOutcome: "Deliver Alpha Mission outcome",
-        successConditions: ["Condition one"],
-        constraints: [],
-        prohibitions: [],
-        lifecycle: "admitted",
-        admittedBy: "operator",
-        admittedAtMs: 126,
-        members: [
-          {
-            residentId: "66666666-6666-4666-8666-666666666666",
-            admissionConfigurationId: "77777777-7777-4777-8777-777777777777",
-          },
-        ],
-      } as const;
 
       if (mode === "waiting-unlock") {
         mockInitialState("locked");
@@ -835,7 +911,7 @@ describe("Beacon desktop shell", () => {
           if (mode === "mission-matching" && id === N15_A) return Promise.resolve([alphaMission]);
           if (mode === "mission-superseded") {
             if (id === N15_A) return alphaMissionsDeferred.promise;
-            // Even if Bravo's missions unexpectedly contained an Alpha-scoped mission, never resolve Alpha's Mission on Bravo.
+            // Bravo has no Missions. Alpha's reply arrives after the switch to Bravo.
             return Promise.resolve([]);
           }
         }

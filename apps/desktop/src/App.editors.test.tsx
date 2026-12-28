@@ -698,6 +698,64 @@ describe("Beacon desktop shell", () => {
     expect(second).toBeChecked();
   });
 
+  it("keeps the Team roster without a stale warning while rechecking a reactivated Resident", async () => {
+    const user = userEvent.setup();
+    const { team, resident } = projectEditorFixture();
+    const suspended = { ...resident, lifecycle: "suspended", latestDecisionId: N15_B, updatedAtMs: 130 };
+    const ineligible = { ...team, members: team.members.map((member) => ({
+      ...member,
+      eligibleNow: false,
+      ineligibilityReasons: ["resident_suspended"] satisfies TeamIneligibilityReason[],
+    })) };
+    const refresh = createDeferred<unknown>();
+    let active = false;
+    installBcn300Adapter();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "residents") return Promise.resolve([active ? resident : suspended]);
+      if (cmd === "reactivate_resident") {
+        active = true;
+        return Promise.resolve({ ...resident, updatedAtMs: 140 });
+      }
+      if (cmd === "teams") return active ? refresh.promise : Promise.resolve([ineligible]);
+      return base(cmd, args);
+    });
+    const teams = () => within(screen.getByRole("region", { name: "Teams" }));
+    const admit = () => screen.getByRole("button", { name: "Admit Mission" });
+    const warning = /needs configuration attention/;
+    render(<App />);
+    await screen.findByText("No Receipts yet.");
+    await openAlphaFromBriefing(user);
+    expect(teams().getByText(warning)).toBeVisible();
+    expect(admit()).toBeDisabled();
+    await act(async () => expectNoWcagViolations(document.body));
+
+    await user.click(screen.getByRole("button", { name: "Briefing" }));
+    const roster = within(screen.getByRole("list", { name: "Resident roster" }));
+    await user.click(roster.getByRole("button", { name: "Reactivate" }));
+    expect(await roster.findByText("active")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Projects" }));
+    expect(teams().getByText(team.name)).toBeVisible();
+    expect(teams().getByText(resident.displayName)).toBeVisible();
+    expect(teams().queryByText(warning)).toBeNull();
+    expect(teams().getByText("Checking Team member eligibility…")).toBeVisible();
+    expect(admit()).toBeDisabled();
+    await act(async () => expectNoWcagViolations(document.body));
+
+    await act(async () => {
+      refresh.resolve([team]);
+      await refresh.promise;
+    });
+    expect(teams().getByText(team.name)).toBeVisible();
+    expect(teams().getByText(resident.displayName)).toBeVisible();
+    expect(teams().queryByText(warning)).toBeNull();
+    expect(teams().queryByRole("status")).toBeNull();
+    expect(admit()).toBeEnabled();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "teams")).toHaveLength(2);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "admit_mission")).toBe(false);
+    await act(async () => expectNoWcagViolations(document.body));
+  });
+
   it.each(["new Mission", "retained draft", "ineligible after retry", "another eligible Team"] as const)(
     "waits for current Team eligibility on return before admitting a Mission (%s)",
     async (route) => {

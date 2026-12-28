@@ -805,6 +805,7 @@ function ProjectRecord({
       <ProjectTeams
         projectId={project.id}
         teams={teams}
+        teamsCurrent={teamsCurrent}
         readFailure={projectReadFailure}
         onRetryRead={onRetryProjectRead}
         residents={residents}
