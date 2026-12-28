@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::check_preflight::{PreflightOutcome, decode_preflight_receipt};
 use crate::declared_checks::{ExecutionSummary, decode_execution_receipt_projection};
+use crate::dispatch::{DispatchError, RecentDispatchRun, verify_recent_dispatches};
 use crate::operator_account::{OperatorAccountError, OperatorAccountService};
 
 /// The largest Run window one reading may walk. A request above it is clamped
@@ -79,13 +80,13 @@ pub struct RecentReceipt {
 
 /// One bounded reading: the Receipts among the most recent Runs, and an honest
 /// account of what else was in that window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecentReceiptPage {
-    /// Receipts of every kind, newest first by `(started_at_ms, run id)`.
+    /// Visible preflight/check Receipts, newest first by `(started_at_ms, run id)`.
     pub receipts: Vec<RecentReceipt>,
-    /// Runs INSIDE THIS WINDOW still holding a live lease. A Run count, not a
-    /// Receipt count.
+    /// Runs INSIDE THIS WINDOW recorded as open, not observed process liveness
+    /// or a clock-reclassified lease verdict. A Run count, not a Receipt count.
     pub runs_in_flight_in_window: u32,
     /// Runs INSIDE THIS WINDOW whose lease expired without a Receipt.
     ///
@@ -95,11 +96,51 @@ pub struct RecentReceiptPage {
     /// them; reading this one would give a bounded subset an exhaustive
     /// meaning it does not have.
     pub runs_unconfirmed_in_window: u32,
-    /// How many Runs the daemon walked, after clamping.
+    /// Terminal dispatch records INSIDE THIS WINDOW whose owner proof passed,
+    /// excluded from the visible Receipts. Coherence, never a success claim.
+    pub runs_verified_excluded_in_window: u32,
+    /// Maximum Runs to examine, after clamping. A shorter history is valid.
     pub run_window_applied: u32,
     /// Whether older RUNS exist beyond the window. It does not claim another
     /// Receipt exists, because an older receiptless Run also sets it.
     pub more_runs_exist: bool,
+}
+
+// A transport response can contain valid individual integers while describing
+// a page the daemon could never produce. Match the desktop's partition check.
+impl<'de> Deserialize<'de> for RecentReceiptPage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct WirePage {
+            receipts: Vec<RecentReceipt>,
+            runs_in_flight_in_window: u32,
+            runs_unconfirmed_in_window: u32,
+            runs_verified_excluded_in_window: u32,
+            run_window_applied: u32,
+            more_runs_exist: bool,
+        }
+        let page = WirePage::deserialize(deserializer)?;
+        let window = u64::from(page.run_window_applied);
+        let covered = page.receipts.len() as u64
+            + u64::from(page.runs_in_flight_in_window)
+            + u64::from(page.runs_unconfirmed_in_window)
+            + u64::from(page.runs_verified_excluded_in_window);
+        if !(1..=MAX_RECENT_RUN_WINDOW).contains(&page.run_window_applied)
+            || covered > window
+            || (page.more_runs_exist && covered != window)
+        {
+            return Err(serde::de::Error::custom("inconsistent recent Run window"));
+        }
+        Ok(Self {
+            receipts: page.receipts,
+            runs_in_flight_in_window: page.runs_in_flight_in_window,
+            runs_unconfirmed_in_window: page.runs_unconfirmed_in_window,
+            runs_verified_excluded_in_window: page.runs_verified_excluded_in_window,
+            run_window_applied: page.run_window_applied,
+            more_runs_exist: page.more_runs_exist,
+        })
+    }
 }
 
 /// Why a reading could not be produced.
@@ -165,7 +206,10 @@ impl RecentReceiptService {
     pub fn recent(&self, requested_window: u32) -> Result<RecentReceiptPage, RecentReceiptError> {
         let run_window_applied = requested_window.clamp(1, MAX_RECENT_RUN_WINDOW);
         self.accounts.with_authenticated_store(|connection, _now| {
-            read_recent(connection, self.workspace_id, run_window_applied)
+            let transaction = connection.transaction()?;
+            let page = read_recent(&transaction, self.workspace_id, run_window_applied)?;
+            transaction.commit()?;
+            Ok(page)
         })
     }
 }
@@ -192,6 +236,7 @@ fn read_recent(
             outcome: row.get::<_, Option<String>>(8)?,
             recorded_at_ms: row.get::<_, Option<i64>>(9)?,
             receipt_json: row.get::<_, Option<String>>(10)?,
+            lease_expires_at_ms: row.get(11)?,
         })
     })?;
 
@@ -205,6 +250,7 @@ fn read_recent(
     let mut receipts = Vec::new();
     let mut runs_in_flight_in_window = 0u32;
     let mut runs_unconfirmed_in_window = 0u32;
+    let mut dispatches = Vec::new();
     let mut stepped = 0usize;
     let mut more_runs_exist = false;
     for stored in rows.take(probe as usize) {
@@ -218,13 +264,21 @@ fn read_recent(
             Classified::Receipt(receipt) => receipts.push(*receipt),
             Classified::InFlight => runs_in_flight_in_window += 1,
             Classified::Unconfirmed => runs_unconfirmed_in_window += 1,
+            Classified::Dispatch(run) => dispatches.push(run),
         }
     }
 
+    let counts = verify_recent_dispatches(connection, workspace_id, &dispatches).map_err(
+        |error| match error {
+            DispatchError::Store(error) => RecentReceiptError::Store(error),
+            _ => RecentReceiptError::InvalidStore,
+        },
+    )?;
     Ok(RecentReceiptPage {
         receipts,
-        runs_in_flight_in_window,
-        runs_unconfirmed_in_window,
+        runs_in_flight_in_window: runs_in_flight_in_window + counts.recorded_open,
+        runs_unconfirmed_in_window: runs_unconfirmed_in_window + counts.unconfirmed,
+        runs_verified_excluded_in_window: counts.verified,
         run_window_applied,
         more_runs_exist,
     })
@@ -233,7 +287,7 @@ fn read_recent(
 const RECENT_RUNS_SQL: &str = "SELECT runs.id, runs.project_id, projects.name, runs.kind,
                 runs.state, runs.started_at_ms, runs.ended_at_ms,
                 receipts.version, receipts.outcome, receipts.recorded_at_ms,
-                receipts.receipt_json
+                receipts.receipt_json, runs.lease_expires_at_ms
          FROM runs
          JOIN projects
            ON projects.workspace_id = runs.workspace_id AND projects.id = runs.project_id
@@ -255,12 +309,14 @@ struct StoredRun {
     outcome: Option<String>,
     recorded_at_ms: Option<i64>,
     receipt_json: Option<String>,
+    lease_expires_at_ms: i64,
 }
 
 enum Classified {
     Receipt(Box<RecentReceipt>),
     InFlight,
     Unconfirmed,
+    Dispatch(RecentDispatchRun),
 }
 
 impl StoredRun {
@@ -271,13 +327,28 @@ impl StoredRun {
     /// trivia. `runs.state` is deliberately not on the wire, so the adapter
     /// cannot check it -- which is why it is checked here, where the field is.
     fn classify(self, workspace_id: Uuid) -> Result<Classified, RecentReceiptError> {
+        if self.kind == "proposal_dispatch" {
+            return Ok(Classified::Dispatch(RecentDispatchRun {
+                id: parse_dispatch_key(&self.run_id)?,
+                project_id: parse_dispatch_key(&self.project_id)?,
+                started: self.started_at_ms,
+                ended: self.ended_at_ms,
+                lease_expires: self.lease_expires_at_ms,
+                state: self.state,
+                has_receipt: self.receipt_json.is_some(),
+                recorded: self.recorded_at_ms,
+            }));
+        }
+        if !matches!(self.kind.as_str(), "check_preflight" | "declared_checks") {
+            return Err(RecentReceiptError::InvalidStore);
+        }
         let Some(outcome) = self.outcome.as_deref() else {
             // No Receipt. Both writers insert the Run's terminal state and its
             // Receipt in one transaction, and only lease reconciliation sets
             // `unconfirmed`, so any other state here is an inconsistent store.
             //
             // The END TIME is part of that tuple, not decoration. A
-            // `preflighting` Run is holding its lease and has not finished; one
+            // `preflighting` Run is recorded as open; one
             // carrying an end time says both, and the table's CHECK only
             // requires `ended >= started`, so the store admits it. Lease
             // reconciliation sets `unconfirmed` and `ended_at_ms` in one
@@ -381,6 +452,16 @@ fn parse_uuid(value: &str) -> Result<Uuid, RecentReceiptError> {
     Uuid::parse_str(value).map_err(|_| RecentReceiptError::InvalidStore)
 }
 
+// The owner looks up evidence by the UUID's canonical text. Preserve the
+// exact SQLite key selected by the window, even when parsing accepts aliases.
+fn parse_dispatch_key(value: &str) -> Result<Uuid, RecentReceiptError> {
+    let id = parse_uuid(value)?;
+    if id.to_string() != value {
+        return Err(RecentReceiptError::InvalidStore);
+    }
+    Ok(id)
+}
+
 fn nonnegative(value: i64) -> Result<u64, RecentReceiptError> {
     u64::try_from(value).map_err(|_| RecentReceiptError::InvalidStore)
 }
@@ -389,6 +470,36 @@ fn nonnegative(value: i64) -> Result<u64, RecentReceiptError> {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn dispatch_requires_the_exact_stored_project_key() {
+        let project = Uuid::from_u128(0xabcdef);
+        let classify = |project_id| {
+            StoredRun {
+                run_id: Uuid::new_v4().to_string(),
+                project_id,
+                project_name: "Project".into(),
+                kind: "proposal_dispatch".into(),
+                state: "dispatching".into(),
+                started_at_ms: 10,
+                ended_at_ms: None,
+                version: None,
+                outcome: None,
+                recorded_at_ms: None,
+                receipt_json: None,
+                lease_expires_at_ms: 20,
+            }
+            .classify(Uuid::nil())
+        };
+        assert!(matches!(
+            classify(project.to_string()),
+            Ok(Classified::Dispatch(_))
+        ));
+        assert!(matches!(
+            classify(project.to_string().to_uppercase()),
+            Err(RecentReceiptError::InvalidStore)
+        ));
+    }
 
     /// A store at the current schema, in memory, so the plan below is measured
     /// against the indexes migrations actually create.
@@ -434,6 +545,7 @@ mod tests {
                 "receipts.outcome",
                 "receipts.recorded_at_ms",
                 "receipts.receipt_json",
+                "runs.lease_expires_at_ms",
             ]
         );
     }

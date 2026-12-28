@@ -16,67 +16,57 @@ The panel adds nothing to the reading. No sort (the daemon defines the order and
 a page that is not in it), no cap of its own beyond the five rows it draws, and no count it computed
 — every number it shows is a number the page carries.
 
-## The window is over Runs, not Receipts
+## What the window counts
 
-`LIMIT` is applied to **Runs** and the rows are partitioned afterwards. Two consequences, and every
-field is named for them:
+The daemon selects Runs for the signed-in Workspace before it partitions the result. It orders
+them by start time and Run ID, both descending. `runWindowApplied` is the requested limit clamped
+to 1–200. A limit of 50 can cover just three Runs.
 
-- a request for 50 can return fewer than 50 Receipts while older Receipts exist;
-- `more_runs_exist` can be true because an older Run **without** a Receipt exists, so it never claims
-  another Receipt exists.
+| Selected record | Contribution to the page |
+| --- | --- |
+| Preflight or declared checks with a consistent Receipt | One entry in `receipts` |
+| Run recorded as open | One in `runsInFlightInWindow` |
+| Run that ended unconfirmed without a Receipt | One in `runsUnconfirmedInWindow` |
+| Terminal software dispatch with verified records | One in `runsVerifiedExcludedInWindow` |
 
-`run_window_applied`, `runs_in_flight_in_window` and `runs_unconfirmed_in_window` all say the same
-thing in their names. The alternative — limit a Receipt-driven stream — cannot bound its scan when a
-run of receiptless Runs sits at the head of the order.
+The page includes all three counts even when zero. The number of receipt rows plus these counts
+equals the number of selected Runs. A single extra row only sets `moreRunsExist`. Both adapters
+reject a missing count, totals above the limit and a short window claiming an older Run.
 
-Driving from `runs` with a `LEFT JOIN` rather than from `receipts` is not a style choice.
-**Filtering for "has a Receipt" and then applying `LIMIT` is a different window**: the receiptless
-counts would then be drawn from the whole table rather than from the rows the Receipts came from.
+Ship the supervisor and desktop together. This pre-alpha reading requires a matching pair.
+The desktop can reconnect to a supervisor left running by an earlier build. The old reader
+rejects the extra field and the new reader rejects a missing field, even for an empty window.
+Briefing then clears the reading. Refreshing or reopening the window alone cannot fix a
+version mismatch. Once active work has finished, restart the supervisor and desktop from the
+same build and refresh Briefing. The stored Receipts need no conversion.
 
-## An unconfirmed Run is not a Receipt, and its count is not the Resume Work review
+Briefing asks for 50 Runs and draws the first five check rows. A sixth check row contributes to
+the receipt total. It never contributes to the verified exclusion count. An exclusion-only window
+has no check rows to display. Only an empty history earns “No Receipts yet.”
 
-CONTEXT.md:305 defines a Receipt as "an immutable account of a Run's inputs, effects, checks, usage,
-result, and content identities", and `check_preflight.rs` states that an unconfirmed Run is precisely
-one that never recorded a Receipt. A row claiming to be its Receipt would be evidence asserting
-itself where none exists. Silence is the other failure, so receiptless Runs are **counted** beside
-the rows — split into a live lease and an expired one, because BLUEPRINT:385 reviews those as two
-conditions.
+Recorded open describes a stored state. This read neither observes process liveness nor reconciles
+leases. Resume Work needs every unresolved Run, including any outside the window.
 
-**That count is not the Resume Work set.** An unconfirmed Run older than the window does not appear
-in it, and the review before Resume Work needs every unresolved Run. Reading this bounded subset as
-exhaustive would give it a meaning it does not have; the Resume surface must query for them.
+## What the daemon verifies
 
-## What the daemon validates
+The daemon reads the window and its supporting evidence in one transaction. The check owners
+decode the selected Receipt bodies and compare the typed results with the stored Run, Project,
+version and times. A preflight reports admissibility. A completed v1 execution Receipt can include
+a command that never started. Only a completed v2 Receipt establishes that every check ran
+([ADR 0031](../adr/0031-execution-receipt-v2.md)). Individual results tell you which checks passed.
 
-The whole stored tuple, before a row exists: `(kind, state, version, outcome, receipt presence,
-ended_at_ms, recorded_at_ms)`. Checking kind and outcome alone leaves the contract half-enforced —
-ADR 0031 makes the state pairing part of the Receipt contract.
+The dispatch owner checks the actual terminal Event, Receipt and Run together using the same
+version 3 and 4 replay rules as startup. Selected dispatch Run and Project keys must match the
+lowercase hyphenated UUIDs the writer stores. This keeps the evidence lookup on the exact
+keys the window selected. The owner checks the Project, stored timestamps and whether
+there is exactly one matching terminal Event. Open and unconfirmed dispatches require the
+corresponding receiptless state and no terminal Event. An inconsistent selected record makes the
+reading unavailable. Briefing clears any stale page and offers a refresh.
 
-| Run kind | outcome / summary | required `runs.state` |
-|---|---|---|
-| `check_preflight` | `verified` | `verified` |
-| `check_preflight` | the other nine | `refused` |
-| `declared_checks` | `not_admissible`, `worktree_unavailable` | `refused` |
-| `declared_checks` | `completed` | `verified` |
-| `declared_checks` | `incomplete` | `incomplete` |
-
-Versions are paired with kinds, which the shared `version IN (1, 2)` column cannot do:
-**preflight admits v1 only; execution admits v1 (historical) or v2 (current).**
-
-Both directions of Receipt presence are enforced: no Receipt means the state is `preflighting` or
-`unconfirmed`; a Receipt means the state is terminal, agrees with the table above, and carries both
-times. `runs.state` is deliberately **not** on the wire, so the adapter cannot check it — which is
-why it is checked here, where the field is.
-
-## No payload body crosses this Query, and none is parsed
-
-An execution Receipt embeds the whole preflight Receipt that admitted it, so returning Receipts would
-put a Receipt inside a Receipt inside a list and make the cost scale with payload size rather than
-row count. `receipt_json` is not in the projection. The error type has no `Json` arm, and that
-absence is the point: there is no payload to fail on.
-
-This is deliberately **not** a promise that a malformed Receipt is ignored. The Query does not select
-the column; successful startup reconciliation remains the module's precondition.
+Both an application and a refusal add one verified exclusion. The count tells the operator that
+the record was verified and omitted. It says nothing about the outcome. Only the two check
+outcome kinds appear in the response. No dispatch details, body bytes or command cross this
+interface.
 
 ## The index, and what "no migration" means here
 
@@ -99,14 +89,14 @@ versions and triggers are untouched, so nothing conflicts with #33.
 contains no `TEMP B-TREE`; it fails if the index is dropped or the `ORDER BY` drifts. No row
 assertion can see that difference.
 
-## What is bounded structurally, and cannot be observed
+## Cost of verification
 
-The rows iterator is stepped at most `window + 1` times and each row is classified as it arrives, so
-the reading never holds the Workspace in memory. **No test proves this**, and the report for this
-slice says so: removing the SQL `LIMIT`, the iterator bound, or both leaves every test green, because
-the classification loop breaks at the window whatever the query returned. The observable guard is the
-query plan; the memory bound is structural, and stating it here is the substitute for a guard that
-cannot exist.
+The reader steps the Run iterator at most `window + 1` times and retains compact metadata for
+selected dispatches. With no such Runs it skips the Event lookup. Otherwise it checks matching
+terminal Events for the selected IDs in one pass in the same Workspace. The current schema has no
+index on the Run ID inside the Event JSON. The amount of history scanned can therefore grow even
+though the returned page is bounded. Receipt and preparation checks use their existing keys.
+No migration or background operation accompanies this change.
 
 ## Ordering
 

@@ -75,15 +75,15 @@ export const preflightOutcomeCopy: Record<
  *
  *  Same rule as the preflight map above: one definition, so a Briefing row and
  *  any later surface describe one recorded fact with one vocabulary. None of
- *  these says a check PASSED -- ADR 0031 is explicit that `completed` records
- *  that every Declared Check ran, and nothing about what it concluded.
+ *  these says a check passed. Only a v2 completed Receipt establishes that
+ *  every Declared Check ran (ADR 0031).
  *
  *  `not_admissible` is written from the landed pin-at-open meaning: the
  *  execution Run opens first and pins its Repository, Charter and policy
  *  revisions, and the embedded preflight reads those PINNED revisions. It is
  *  not a statement about the Project's current binding.
  */
-export const executionSummaryCopy: Record<ExecutionSummary, { summary: string }> = {
+const executionSummaries: Record<ExecutionSummary, { summary: string }> = {
   not_admissible: {
     summary: "refused: the preflight that opened this Run did not admit it",
   },
@@ -97,3 +97,11 @@ export const executionSummaryCopy: Record<ExecutionSummary, { summary: string }>
     summary: "dispatched, but at least one check has no established outcome",
   },
 };
+
+export function executionSummaryCopy(summary: ExecutionSummary, version: number): string {
+  // A v1 completed Receipt can include a command that never started.
+  if (summary === "completed" && version !== 2) {
+    return "recorded as completed. It’s unknown whether every check ran.";
+  }
+  return executionSummaries[summary].summary;
+}

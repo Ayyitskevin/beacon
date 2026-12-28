@@ -353,6 +353,7 @@ export type RecentReceiptPage = {
   receipts: RecentReceipt[];
   runsInFlightInWindow: number;
   runsUnconfirmedInWindow: number;
+  runsVerifiedExcludedInWindow: number;
   runWindowApplied: number;
   moreRunsExist: boolean;
 };
@@ -2940,6 +2941,7 @@ function isRecentReceiptPage(value: unknown): value is RecentReceiptPage {
       "runWindowApplied",
       "runsInFlightInWindow",
       "runsUnconfirmedInWindow",
+      "runsVerifiedExcludedInWindow",
     ])
   ) {
     return false;
@@ -2948,12 +2950,24 @@ function isRecentReceiptPage(value: unknown): value is RecentReceiptPage {
   if (
     typeof value.moreRunsExist !== "boolean" ||
     !isBoundedCount(value.runWindowApplied) ||
+    value.runWindowApplied < 1 ||
+    value.runWindowApplied > 200 ||
     !isBoundedCount(value.runsInFlightInWindow) ||
     !isBoundedCount(value.runsUnconfirmedInWindow) ||
+    !isBoundedCount(value.runsVerifiedExcludedInWindow) ||
     !Array.isArray(receipts) ||
     receipts.length > value.runWindowApplied ||
     !receipts.every(isRecentReceipt)
   ) {
+    return false;
+  }
+  // Older Runs are reported only after a full window and one lookahead row.
+  const covered =
+    receipts.length +
+    value.runsInFlightInWindow +
+    value.runsUnconfirmedInWindow +
+    value.runsVerifiedExcludedInWindow;
+  if (covered > value.runWindowApplied || (value.moreRunsExist && covered !== value.runWindowApplied)) {
     return false;
   }
   // The daemon defines the order; re-sorting here would put the ordering
