@@ -1,11 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { ProjectMissions } from "./ProjectMissions";
-import { expectNoWcagViolations } from "./test/axe";
-import type { MissionView, ProjectView, TeamView } from "./session";
+import { missionEditor } from "./projectDrafts";
+import type { Draft } from "./useProjectEditor";
+import { expectNoWcag22Violations, expectNoWcagViolations } from "./test/axe";
+import type { MissionDraft, MissionView, ProjectCharter, ProjectView, TeamView } from "./session";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -82,22 +85,29 @@ const bareMission: MissionView = {
 } as unknown as MissionView;
 
 function renderMissions(missions: MissionView[], teams: TeamView[] | null = [team]) {
-  return render(
-    <ProjectMissions
-      readFailure=""
-      onRetryRead={vi.fn()}
-      project={project}
-      teams={teams}
-      missions={missions}
-      linkedMissionId={null}
-      draft={null}
-      busy={false}
-      onOpenComposer={() => {}}
-      onCancel={() => {}}
-      onSubmit={() => {}}
-      onCopyObjectLink={() => {}}
-    />,
-  );
+  return render(<ProjectMissions {...missionProps(missions, teams)} />);
+}
+
+function missionProps(
+  missions: MissionView[],
+  teams: TeamView[] | null = [team],
+  draft: Draft<"mission"> | null = null,
+  onSubmit: (mission: MissionDraft) => void = () => {},
+) {
+  return {
+    readFailure: "",
+    onRetryRead: vi.fn(),
+    project,
+    teams,
+    missions,
+    linkedMissionId: null,
+    draft,
+    busy: false,
+    onOpenComposer: () => {},
+    onCancel: () => {},
+    onSubmit,
+    onCopyObjectLink: () => {},
+  };
 }
 
 const cardFor = (outcome: string): HTMLElement => {
@@ -118,6 +128,246 @@ beforeEach(() => {
     if (command === "mission_publications") return Promise.resolve([]);
     return Promise.reject(new Error(`unexpected command: ${String(command)}`));
   });
+});
+
+const twoLines = "Ship one reviewed\nBeacon feature";
+const advice = /Keep Desired outcome on one line/i;
+const unavailable = /Outcome document unavailable/i;
+
+function renderAdmission() {
+  const submit = vi.fn();
+  function Admission() {
+    const [editor, setEditor] = useState(() => missionEditor(project.charter.revision));
+    const draft: Draft<"mission"> = {
+      ...editor,
+      submitting: false,
+      onUseCurrent: vi.fn(),
+      onEdited: (update) => setEditor((current) => ({
+        ...current,
+        fields: { ...current.fields, ...update },
+      })),
+    };
+    return <ProjectMissions {...missionProps([], [team], draft, submit)} />;
+  }
+  const { container } = render(<Admission />);
+  return {
+    container,
+    submit,
+    title: screen.getByRole("textbox", { name: "Desired outcome" }),
+    conditions: screen.getByRole("textbox", { name: "Success conditions" }),
+  };
+}
+
+it("describes the Outcome limitation without changing the admitted text or blocking submission", async () => {
+  const user = userEvent.setup();
+  const { title, conditions, submit, container } = renderAdmission();
+  await user.click(screen.getByRole("radio", { name: `${team.name} ${team.id}` }));
+  await user.click(conditions);
+  await user.paste(fullMission.successConditions.join("\n"));
+  await user.click(title);
+  await user.paste(`\n${twoLines}\n`);
+
+  expect(title).toHaveValue(`\n${twoLines}\n`);
+  expect(title).toHaveAccessibleDescription(advice);
+  expect(title).toHaveAccessibleDescription(/Outcome document/i);
+  expect(screen.getByText(advice)).toBeVisible();
+  expect(conditions).not.toHaveAccessibleDescription(advice);
+  expect(title).not.toHaveAttribute("aria-invalid", "true");
+  await expectNoWcagViolations(container);
+  const admit = screen.getByRole("button", { name: "Admit Mission" });
+  expect(admit).toBeEnabled();
+  expect(submit).not.toHaveBeenCalled();
+  await user.click(admit);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    desiredOutcome: twoLines,
+    successConditions: fullMission.successConditions,
+  }));
+  expect(invokeMock).not.toHaveBeenCalled();
+});
+
+it("clears the advice after editing, ignoring outer line breaks and separate success conditions", async () => {
+  const user = userEvent.setup();
+  const { title, conditions } = renderAdmission();
+  await user.click(conditions);
+  await user.paste(fullMission.successConditions.join("\n"));
+  await user.click(title);
+  await user.paste(twoLines);
+  expect(title).toHaveAccessibleDescription(advice);
+
+  await user.clear(title);
+  await user.paste(`\n${fullMission.desiredOutcome}\n`);
+  expect(title).toHaveValue(`\n${fullMission.desiredOutcome}\n`);
+  expect(title).not.toHaveAccessibleDescription(advice);
+  expect(screen.queryByText(advice)).toBeNull();
+  expect(conditions).toHaveValue(fullMission.successConditions.join("\n"));
+  expect(invokeMock).not.toHaveBeenCalled();
+});
+
+const chooseOutcomes = "Choose Charter outcomes";
+const addSelected = () => screen.getByRole("button", { name: "Add selected conditions" });
+const choices = ["List tasks", "Reopen  tasks", "목록 표시", "list tasks"];
+const choiceProject = { ...project, charter: { ...project.charter, desiredOutcomes: choices } };
+
+function renderChoices(successConditions: string) {
+  const submit = vi.fn();
+  function Form({ owner = choiceProject, busy = false, submitting = false }: {
+    owner?: ProjectView; busy?: boolean; submitting?: boolean;
+  }) {
+    const [fields, edit] = useState({
+      teamId, desiredOutcome: "Reopen", successConditions, constraints: "Local", prohibitions: "No uploads",
+    });
+    const [revision, adopt] = useState(project.charter.revision);
+    const draft: Draft<"mission"> = {
+      ...missionEditor(revision), fields, submitting, onUseCurrent: () => adopt(owner.charter.revision),
+      onEdited: (patch) => edit((previous) => ({ ...previous, ...patch })),
+    };
+    return <ProjectMissions {...missionProps([], [team], draft, submit)} project={owner} busy={busy} />;
+  }
+  return { ...render(<Form />), Form, submit, conditions: screen.getByRole("textbox", { name: "Success conditions" }) };
+}
+
+it("Choose outcomes appends in Charter order and admits only the explicitly submitted draft", async () => {
+  const user = userEvent.setup();
+  const original = "  List tasks  \n\nKeep IDs  ";
+  const { conditions, container, submit } = renderChoices(original);
+  const summary = screen.getByText(chooseOutcomes);
+  await user.click(screen.getByText(chooseOutcomes));
+  const boxes = screen.getAllByRole("checkbox");
+  expect(boxes).toHaveLength(choices.length);
+  boxes.forEach((box, index) => {
+    expect(box).toHaveAccessibleName(choices[index].replace(/ +/g, " "));
+    expect(box).not.toBeChecked();
+  });
+  expect(boxes[0]).toBeDisabled();
+  expect(boxes[0]).toHaveAccessibleDescription("Already added");
+  expect(boxes[3]).toBeEnabled();
+  expect(addSelected()).toBeDisabled();
+  await user.click(boxes[2]);
+  boxes[1].focus();
+  await user.keyboard(" ");
+  // Folding the same list to check the draft must not discard uncommitted choices.
+  await user.click(summary);
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  await user.click(summary);
+  expect(boxes[1]).toBeChecked();
+  expect(boxes[2]).toBeChecked();
+  expect(conditions).toHaveValue(original);
+  await expectNoWcag22Violations(container);
+  addSelected().focus();
+  await user.keyboard("{Enter}");
+  expect(screen.getByText(chooseOutcomes).closest("details")).not.toHaveAttribute("open");
+  expect(conditions).toHaveFocus();
+  expect(conditions).toHaveValue(`${original}\nReopen  tasks\n목록 표시`);
+  await user.click(screen.getByText(chooseOutcomes));
+  expect(screen.queryByRole("checkbox", { checked: true })).toBeNull();
+  expect(addSelected()).toBeDisabled();
+  await user.type(conditions, "{Enter}Manual");
+  expect(submit).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Admit Mission" }));
+  expect(submit.mock.calls).toEqual([[{
+    projectId, expectedCharterRevision: 2, teamId, desiredOutcome: "Reopen",
+    successConditions: ["List tasks", "Keep IDs", "Reopen  tasks", "목록 표시", "Manual"],
+    constraints: ["Local"], prohibitions: ["No uploads"],
+    members: [{ residentId, expectedConfigurationId: configurationId }],
+  }]]);
+});
+
+it("Choose outcomes gives each draft line room up to eight rows, including blank separators", async () => {
+  const user = userEvent.setup();
+  const { conditions, container, submit } = renderChoices("");
+  const rows = () => (conditions as HTMLTextAreaElement).rows;
+  expect(rows()).toBe(2);
+  await user.click(screen.getByText(chooseOutcomes));
+  for (const box of screen.getAllByRole("checkbox").slice(0, 3)) await user.click(box);
+  await user.click(addSelected());
+  expect(conditions).toHaveFocus();
+  expect(rows()).toBe(3);
+  await user.type(conditions, "{End}{Enter}{Enter}Keep the title");
+  expect(rows()).toBe(5);
+  await user.type(conditions, "{Enter}".repeat(6));
+  expect(rows()).toBe(8);
+  await expectNoWcag22Violations(container);
+  await user.clear(conditions);
+  expect(rows()).toBe(2);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("Choose outcomes refuses 21 without truncation and accepts exactly 20 nonblank lines", async () => {
+  const user = userEvent.setup();
+  const original = Array.from({ length: 19 }, (_, n) => `Existing ${n}`).join("\n\n");
+  const { container, conditions, submit } = renderChoices(original);
+  await user.click(screen.getByText(chooseOutcomes));
+  const [first, second] = screen.getAllByRole("checkbox");
+  await user.click(first);
+  expect(addSelected()).toBeEnabled();
+  await user.click(second);
+  expect(first).toBeChecked();
+  expect(second).toBeChecked();
+  expect(addSelected()).toBeDisabled();
+  await expectNoWcag22Violations(container);
+  await user.click(addSelected());
+  expect(conditions).toHaveValue(original);
+  await user.click(second);
+  await user.click(addSelected());
+  expect(conditions).toHaveValue(`${original}\nList tasks`);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("Choose outcomes forgets pending choices on edits and identity changes and waits for Charter adoption", async () => {
+  const user = userEvent.setup();
+  const { container, Form, rerender, conditions, submit } = renderChoices("Manual");
+  const selectFresh = async () => {
+    const summary = screen.getByText(chooseOutcomes);
+    if (!summary.closest("details")!.open) await user.click(summary);
+    const box = screen.getByRole("checkbox", { name: "List tasks" });
+    expect(box).not.toBeChecked();
+    await user.click(box);
+    expect(addSelected()).toBeEnabled();
+  };
+  await selectFresh();
+  await user.type(conditions, " edit");
+  await selectFresh();
+  const other = { ...choiceProject, id: otherTeamId };
+  rerender(<Form owner={other} />);
+  await selectFresh();
+  const moved = { ...other, workspaceId: residentId };
+  rerender(<Form owner={moved} />);
+  await selectFresh();
+  const newer = { ...moved, charter: { ...moved.charter, revision: 3 } };
+  rerender(<Form owner={newer} />);
+  expect(screen.queryByText(chooseOutcomes)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Use Charter revision 3 for this draft" }));
+  await selectFresh();
+  rerender(<Form owner={newer} busy />);
+  expect(addSelected()).toBeDisabled();
+  rerender(<Form owner={newer} submitting />);
+  expect(addSelected()).toBeDisabled();
+  expect(conditions).toHaveValue("Manual edit");
+  expect(submit).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
+  await expectNoWcag22Violations(container);
+});
+
+it("explains the line break only on the affected Mission and keeps preparation available", async () => {
+  // Both names collapse to the same visible words. Scope by the exact Mission ID.
+  const affected = { ...fullMission, desiredOutcome: twoLines };
+  const sibling = { ...bareMission, desiredOutcome: fullMission.desiredOutcome };
+  const { container, rerender } = await act(async () => renderMissions([affected, sibling]));
+  const card = (id: string) => within(screen.getByRole("article", { name: new RegExp(id) }));
+  const notice = card(affected.id).getByText(unavailable);
+  expect(notice).toBeVisible();
+  expect(notice).toHaveTextContent(/Desired outcome/i);
+  expect(notice).toHaveTextContent(/line break/i);
+  expect(card(affected.id).getByText(twoLines, { normalizer: (value) => value })).toBeVisible();
+  expect(card(sibling.id).queryByText(unavailable)).toBeNull();
+  expect(card(affected.id).getByRole("button", { name: "Prepare candidate" })).toBeVisible();
+
+  await expectNoWcagViolations(container);
+  rerender(<ProjectMissions {...missionProps([fullMission, sibling])} />);
+  expect(card(fullMission.id).queryByText(unavailable)).toBeNull();
+  expect(invokeMock.mock.calls.some(([command]) => command === "prepare_outcome_candidate")).toBe(false);
 });
 
 it("shows the exact saved success conditions, constraints and prohibitions in authored order", async () => {
@@ -145,6 +395,146 @@ it("shows the exact saved success conditions, constraints and prohibitions in au
     card.queryByText(/CHARTER prohibition/),
     "B9.MISSION.NO_CHARTER_SUBSTITUTION",
   ).not.toBeInTheDocument();
+});
+
+const admitted = { ...fullMission, charterRevision: 1 };
+const atAdmission: ProjectCharter = {
+  ...project.charter, revision: 1, authoredAtMs: 122, purpose: "Keep  tasks\nlocal.",
+  desiredOutcomes: ["List tasks", "Reopen tasks"], constraints: [], autonomyProfile: "observe",
+};
+const now: ProjectCharter = {
+  ...project.charter, purpose: "Keep tasks\nlocal.", desiredOutcomes: ["Reopen tasks", "List tasks"],
+  prohibitions: [],
+};
+const compare = { name: "Compare Charters" };
+const comparison = { name: "Admission Charter comparison" };
+const comparisonUnavailable = "Charter comparison unavailable.";
+
+function charterCards(
+  missions: MissionView[], charterHistory: ProjectCharter[] | null, charter = now, owner = project,
+) {
+  return (
+    <ProjectMissions
+      {...missionProps(missions)} project={{ ...owner, charter }} charterHistory={charterHistory}
+    />
+  );
+}
+
+it("Admission Charter compares exact values by keyboard without reading or changing the Mission", async () => {
+  const user = userEvent.setup();
+  const { container } = await act(async () => render(
+    charterCards([admitted, bareMission], [atAdmission, { ...now }]),
+  ));
+  const old = within(cardFor(admitted.desiredOutcome));
+  const current = within(cardFor(bareMission.desiredOutcome));
+  expect(current.queryByRole("button", compare)).toBeNull();
+  expect(current.queryByText(comparisonUnavailable)).toBeNull();
+  expect(old.queryByRole("group", comparison)).toBeNull();
+  const button = old.getByRole("button", compare);
+  expect(button).toHaveAttribute("aria-expanded", "false");
+  // The card reads its published Outcomes on mount, independently of this disclosure.
+  expect(invokeMock).toHaveBeenCalledWith("mission_publications", { missionId: admitted.id });
+  invokeMock.mockClear();
+  button.focus();
+  await user.keyboard("{Enter}");
+  expect(button).toHaveFocus();
+  expect(button).toHaveAccessibleName("Hide comparison");
+  expect(button).toHaveAttribute("aria-expanded", "true");
+  const panel = old.getByRole("group", comparison);
+  expect(panel).toBeVisible();
+  expect(panel).toHaveTextContent("At admission · revision 1");
+  expect(panel).toHaveTextContent("Current · revision 2");
+  for (const name of ["Purpose", "Desired outcomes", "Constraints", "Prohibitions", "Autonomy"]) {
+    expect(within(panel).getByRole("heading", { name })).toBeVisible();
+  }
+  expect(panel.textContent).toContain(atAdmission.purpose);
+  expect(panel.textContent).toContain(now.purpose);
+  const lists = within(panel).getAllByRole("list").map(textsOf);
+  expect(lists).toContainEqual(atAdmission.desiredOutcomes);
+  expect(lists).toContainEqual(now.desiredOutcomes);
+  expect(lists).toContainEqual(now.constraints);
+  expect(lists).toContainEqual(atAdmission.prohibitions);
+  expect(within(panel).getAllByText("None recorded.")).toHaveLength(2);
+  expect(panel).toHaveTextContent("Observe");
+  expect(panel).toHaveTextContent("Supervised");
+  expect(panel).toHaveTextContent(/spend/i);
+  expect(panel).toHaveTextContent(/external effects/i);
+  expect(panel).not.toHaveTextContent(/FIRST .* authored/);
+  expect(textsOf(old.getByRole("list", { name: "Mission constraints" }))).toEqual(admitted.constraints);
+  expect(textsOf(old.getByRole("list", { name: "Mission prohibitions" }))).toEqual(admitted.prohibitions);
+  await expectNoWcag22Violations(container);
+  await user.keyboard(" ");
+  expect(old.queryByRole("group", comparison)).toBeNull();
+  expect(old.getByRole("button", compare)).toHaveFocus();
+  expect(invokeMock).not.toHaveBeenCalled();
+});
+
+it("Admission Charter uses the referenced revision and clears on admission, history, Mission or Project change", async () => {
+  const user = userEvent.setup();
+  const latest = { ...atAdmission, revision: 3, authoredAtMs: 130 };
+  const history = [atAdmission, now, latest];
+  const { container, rerender } = await act(async () => render(charterCards([admitted], history, latest)));
+  const open = async () => {
+    expect(screen.queryByRole("group", comparison)).toBeNull();
+    await user.click(screen.getByRole("button", compare));
+    return screen.getByRole("group", comparison);
+  };
+  // Revision 2 differs, but this Mission cites revision 1, whose contents match revision 3.
+  const equal = await open();
+  expect(equal).toHaveTextContent("Charter contents unchanged.");
+  expect(within(equal).queryByRole("heading", { name: "Purpose" })).toBeNull();
+  rerender(charterCards([fullMission], history, latest));
+  const changed = await open();
+  expect(changed).toHaveTextContent("At admission · revision 2");
+  expect(changed).toHaveTextContent("Current · revision 3");
+  expect(changed).not.toHaveTextContent("Charter contents unchanged.");
+  const refreshed = [...history];
+  rerender(charterCards([fullMission], refreshed, latest));
+  await open();
+  await act(async () => rerender(charterCards([bareMission], refreshed, latest)));
+  await open();
+  const other = { ...project, id: otherTeamId };
+  rerender(charterCards([{ ...bareMission, projectId: other.id }], refreshed, latest, other));
+  await open();
+  await expectNoWcag22Violations(container);
+});
+
+it("Admission Charter reports only changed fields and preserves list boundaries", async () => {
+  const user = userEvent.setup();
+  const prior = { ...now, revision: 1, desiredOutcomes: ["Reopen tasks List tasks"] };
+  const { container } = await act(async () => render(charterCards([admitted], [prior, now])));
+  await user.click(screen.getByRole("button", compare));
+  const panel = within(screen.getByRole("group", comparison));
+  expect(panel.getByRole("heading", { name: "Desired outcomes" })).toBeVisible();
+  expect(panel.getAllByRole("list").map(textsOf)).toEqual([prior.desiredOutcomes, now.desiredOutcomes]);
+  for (const name of ["Purpose", "Constraints", "Prohibitions", "Autonomy"]) {
+    expect(panel.queryByRole("heading", { name })).toBeNull();
+  }
+  await expectNoWcag22Violations(container);
+});
+
+it("Admission Charter withholds comparison for unverified history, future revisions and foreign identities", async () => {
+  const history = [atAdmission, now];
+  const { container, rerender } = await act(async () => render(charterCards([admitted], history)));
+  expect(screen.getByRole("button", compare)).toBeVisible();
+  for (const view of [
+    charterCards([admitted], null),
+    charterCards([admitted], [now]),
+    charterCards([admitted], [atAdmission]),
+    charterCards([admitted], [atAdmission, { ...atAdmission, purpose: "Ambiguous" }, now]),
+    charterCards([admitted], [atAdmission, { ...now, constraints: [] }]),
+    charterCards([admitted], [atAdmission, { ...now, revision: 3 }], { ...now, revision: 3 }),
+    charterCards([{ ...admitted, charterRevision: 3 }], history),
+    charterCards([{ ...admitted, projectId: otherTeamId }], history),
+    charterCards([{ ...admitted, workspaceId: otherTeamId }], history),
+  ]) {
+    rerender(view);
+    expect(screen.getByText(comparisonUnavailable)).toBeVisible();
+    expect(screen.queryByRole("button", compare)).toBeNull();
+    expect(screen.queryByRole("group", comparison)).toBeNull();
+    expect(screen.getByText(admitted.desiredOutcome)).toBeVisible();
+  }
+  await expectNoWcag22Violations(container);
 });
 
 it("says None recorded for empty constraints and prohibitions instead of inventing them", async () => {

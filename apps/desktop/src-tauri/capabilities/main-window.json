@@ -56,6 +56,8 @@
     "allow-list-mission-outcome-candidates",
         "allow-missions",
     "allow-mission",
+    "allow-get-mission-lead-requirements",
+    "allow-inspect-mission-lead-evidence",
     "allow-admit-mission",
     "allow-mission-publications",
     "allow-outcome-document",

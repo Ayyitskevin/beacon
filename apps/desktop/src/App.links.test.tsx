@@ -706,8 +706,7 @@ describe("Beacon desktop shell", () => {
     ],
   } as const;
 
-  it("opens the saved Mission from Briefing alongside the retained Mission draft", async () => {
-    const user = userEvent.setup();
+  function installLinkedMissions(onRead?: () => Promise<unknown> | undefined) {
     const team = b12Team(N15_A, "Alpha Team");
     const saved = {
       ...alphaLinkMission,
@@ -719,16 +718,11 @@ describe("Beacon desktop shell", () => {
     };
     const earlier = { ...saved, id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", admittedAtMs: 125 };
     const name = `${saved.desiredOutcome}, Mission ${saved.id}`;
-    const refresh = createDeferred<unknown>();
-    let reads = 0;
     installN16ProjectAdapter();
     const base = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation((cmd, args) => {
       if (cmd === "teams") return Promise.resolve([team]);
-      if (cmd === "missions") {
-        reads += 1;
-        return reads === 2 ? refresh.promise : Promise.resolve([earlier, saved]);
-      }
+      if (cmd === "missions") return onRead?.() ?? Promise.resolve([earlier, saved]);
       if (cmd === "mission_publications") return Promise.resolve([]);
       if (cmd === "get_mission_completion") return Promise.resolve(null);
       if (cmd === "list_mission_outcome_candidates") {
@@ -739,6 +733,212 @@ describe("Beacon desktop shell", () => {
       }
       return base(cmd, args);
     });
+    return { earlier, saved, name };
+  }
+
+  it("lands directly on the linked Mission, including an explicit repeat, without following a refusal", async () => {
+    const user = userEvent.setup();
+    const { name, saved, earlier } = installLinkedMissions();
+    render(<App />);
+    await screen.findByRole("heading", { name: "Briefing" });
+    const field = screen.getByLabelText("Beacon link");
+    const open = screen.getByRole("button", { name: "Open Beacon link" });
+    const link = (id: string) => `beacon:/${saved.workspaceId}/project/${saved.projectId}/mission/${id}`;
+    await user.click(field);
+    await user.paste(link(saved.id));
+    await user.keyboard("{Enter}");
+    await screen.findByText("Opened the named Mission from the Beacon link.");
+    const target = screen.getByRole("article", { name });
+    expect(target).toHaveFocus();
+    expect(target).toHaveAttribute("aria-current", "true");
+
+    const reveal = vi.fn();
+    target.scrollIntoView = reveal;
+    await user.click(open);
+    expect(target).toHaveFocus();
+    expect(reveal).toHaveBeenCalledExactlyOnceWith({ block: "start" });
+    // jsdom has no layout. Tabster treats a zero-sized body and null offset parents as hidden.
+    // Supply geometry for this one traversal only. This checks tab order, not painted visibility.
+    const body = vi.spyOn(document.body, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1280, 800));
+    const parent = vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockImplementation(function (this: HTMLElement) {
+      return this.parentElement;
+    });
+    try {
+      await user.tab();
+      expect(within(target).getByRole("button", { name: "Copy Mission link" })).toHaveFocus();
+    } finally {
+      parent.mockRestore();
+      body.mockRestore();
+    }
+
+    await user.clear(field);
+    await user.paste(link("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"));
+    await user.click(open);
+    expect(linkStatusTexts()).toEqual(["No Mission with that identity exists in this Workspace."]);
+    expect(open).toHaveFocus();
+    expect(reveal).toHaveBeenCalledTimes(1);
+
+    await user.clear(field);
+    await user.paste(link(earlier.id));
+    await user.click(open);
+    expect(screen.getByRole("article", { current: true })).toHaveFocus();
+    expect(document.activeElement).toHaveAttribute("id", `mission-${earlier.id}`);
+    expect(reveal).toHaveBeenCalledTimes(1);
+    await act(async () => expectNoWcag22Violations(document.body));
+  });
+
+  it("does not move focus into a late Mission when the Operator edited the link while waiting", async () => {
+    const user = userEvent.setup();
+    const read = createDeferred<unknown>();
+    const { name, saved, earlier } = installLinkedMissions(() => read.promise);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Briefing" });
+    await openAlphaFromBriefing(user);
+    const field = screen.getByLabelText("Beacon link");
+    await user.click(field);
+    await user.paste(`beacon:/${saved.workspaceId}/project/${saved.projectId}/mission/${saved.id}`);
+    await user.keyboard("{Enter}");
+    expect(linkStatusTexts()[0]).toMatch(/not evaluated missions/i);
+    await user.clear(field);
+    await user.type(field, "new address");
+    await act(async () => { read.resolve([earlier, saved]); await read.promise; });
+    expect(screen.getByRole("article", { name })).toHaveAttribute("aria-current", "true");
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("new address");
+    await act(async () => expectNoWcag22Violations(document.body));
+  });
+
+  it("retires a delayed jump when focus leaves and returns, then honors a fresh opening", async () => {
+    const user = userEvent.setup();
+    const read = createDeferred<unknown>();
+    const { name, saved, earlier } = installLinkedMissions(() => read.promise);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Briefing" });
+    await openAlphaFromBriefing(user);
+    const field = screen.getByLabelText("Beacon link");
+    const open = screen.getByRole("button", { name: "Open Beacon link" });
+    await user.click(field);
+    await user.paste(`beacon:/${saved.workspaceId}/project/${saved.projectId}/mission/${saved.id}`);
+    await user.keyboard("{Enter}");
+    expect(linkStatusTexts()[0]).toMatch(/not evaluated missions/i);
+    open.focus();
+    expect(open).toHaveFocus();
+    field.focus();
+    expect(field).toHaveFocus();
+    await act(async () => { read.resolve([earlier, saved]); await read.promise; });
+    const destination = screen.getByRole("article", { name });
+    expect(destination).toHaveAttribute("aria-current", "true");
+    expect(field).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(destination).toHaveFocus();
+    await act(async () => expectNoWcag22Violations(document.body));
+  });
+
+  it("opens only the linked Mission beside the editable Charter draft", async () => {
+    const user = userEvent.setup();
+    const { saved, name } = installLinkedMissions();
+    render(<App />);
+    await screen.findByRole("heading", { name: "Briefing" });
+    await openAlphaFromBriefing(user);
+    const card = await screen.findByRole("article", { name });
+    await user.click(within(card).getByRole("button", { name: "Copy Mission link" }));
+    await user.click(screen.getByRole("button", { name: "Revise Charter" }));
+    const purpose = screen.getByLabelText("Purpose");
+    await user.clear(purpose);
+    await user.type(purpose, "New purpose");
+    expect(screen.queryByRole("article")).toBeNull();
+
+    const beforeLink = invokeMock.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "Open Beacon link" }));
+    expect(linkStatusTexts()).toEqual(["Opened the named Mission from the Beacon link."]);
+    const destination = screen.getByRole("article");
+    expect(destination).toBeVisible();
+    expect(destination).toHaveFocus();
+    expect(destination).toHaveAccessibleName(name);
+    expect(destination).toHaveAttribute("aria-current", "true");
+    expect(within(destination).getByText(saved.desiredOutcome)).toBeVisible();
+    expect(within(destination).getByText(saved.id, { exact: false })).toBeVisible();
+    expect(within(destination).queryByRole("button")).toBeNull();
+    expect(screen.getByRole("form", { name: "Revise Project Charter" })).not.toContainElement(destination);
+    expect(screen.getByLabelText("Purpose")).toBe(purpose);
+    await user.type(purpose, " revised");
+    expect(purpose).toHaveValue("New purpose revised");
+    await act(async () => expectNoWcag22Violations(document.body));
+    const ambient = ["session_status", "platform_session_monitor_status", "record_operator_activity"];
+    expect(invokeMock.mock.calls.slice(beforeLink).filter(([cmd]) => !ambient.includes(cmd))).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    const restored = screen.getByRole("article", { current: true });
+    expect(restored).toBe(screen.getByRole("article", { name }));
+    expect(within(restored).getByRole("button", { name: "Copy Mission link" })).toBeEnabled();
+    expect(invokeMock.mock.calls.filter(([cmd]) =>
+      cmd === "revise_project_charter" || cmd === "admit_mission")).toEqual([]);
+  });
+
+  it("keeps the Charter draft through retry and resolves only the latest Mission link", async () => {
+    const user = userEvent.setup();
+    const first = createDeferred<unknown>();
+    const retry = createDeferred<unknown>();
+    let reads = 0;
+    const { earlier, saved } = installLinkedMissions(() =>
+      ++reads === 1 ? first.promise : retry.promise);
+    render(<App />);
+    await screen.findByRole("heading", { name: "Briefing" });
+    await openAlphaFromBriefing(user);
+    await user.click(screen.getByRole("button", { name: "Revise Charter" }));
+    const purpose = screen.getByLabelText("Purpose");
+    await user.clear(purpose);
+    await user.type(purpose, "My draft");
+    const openLink = async (suffix: string) => {
+      await user.clear(screen.getByLabelText("Beacon link"));
+      await user.paste(`beacon:/${saved.workspaceId}/project/${saved.projectId}${suffix}`);
+      await user.click(screen.getByRole("button", { name: "Open Beacon link" }));
+    };
+    await openLink(`/mission/${saved.id}`);
+    expect(linkStatusTexts()[0]).toMatch(/not evaluated missions/i);
+    await act(async () => {
+      first.reject({ code: "mission_unavailable", message: "controlled refusal" });
+      await first.promise.catch(() => {});
+    });
+    expect(screen.queryByText("Beacon could not verify Mission state.")).toBeVisible();
+    expect(screen.queryByRole("article")).toBeNull();
+    const retryButton = screen.getByRole("button", { name: "Retry Teams and Missions" });
+    await act(async () => expectNoWcag22Violations(document.body));
+    await user.click(retryButton);
+    expect(retryButton).not.toBeInTheDocument();
+    await openLink(`/mission/${earlier.id}`);
+    expect(linkStatusTexts()[0]).toMatch(/not evaluated missions/i);
+    await user.type(purpose, " after retry");
+    await act(async () => {
+      retry.resolve([earlier, saved]);
+      await retry.promise;
+    });
+    expect(linkStatusTexts()).toEqual(["Opened the named Mission from the Beacon link."]);
+    const destination = screen.getByRole("article");
+    expect(destination).toHaveAccessibleName(`${earlier.desiredOutcome}, Mission ${earlier.id}`);
+    expect(destination).toHaveAttribute("aria-current", "true");
+    expect(destination).not.toHaveTextContent(saved.id);
+    expect(screen.getByLabelText("Purpose")).toBe(purpose);
+    expect(purpose).toHaveFocus();
+    expect(purpose).toHaveValue("My draft after retry");
+    await openLink("");
+    expect(linkStatusTexts()).toEqual(["Opened the named Project from the Beacon link."]);
+    expect(screen.queryByRole("article")).toBeNull();
+    await openLink("/mission/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+    expect(linkStatusTexts()).toEqual(["No Mission with that identity exists in this Workspace."]);
+    expect(screen.queryByRole("article")).toBeNull();
+    expect(purpose).toHaveValue("My draft after retry");
+    expect(reads).toBe(2);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "teams")).toHaveLength(2);
+    expect(invokeMock.mock.calls.filter(([cmd]) =>
+      cmd === "revise_project_charter" || cmd === "admit_mission")).toEqual([]);
+  });
+
+  it("opens the saved Mission from Briefing alongside the retained Mission draft", async () => {
+    const user = userEvent.setup();
+    const refresh = createDeferred<unknown>();
+    let reads = 0;
+    const { name } = installLinkedMissions(() => ++reads === 2 ? refresh.promise : undefined);
 
     render(<App />);
     await screen.findByRole("heading", { name: "Briefing" });

@@ -1923,6 +1923,91 @@ describe("Beacon desktop shell", () => {
     expect(screen.getByText(/Operator admitted · Charter revision 2/i)).toBeVisible();
   });
 
+  async function openStarterProposal() {
+    mockInitialState("unlocked");
+    const base = invokeMock.getMockImplementation();
+    if (!base) throw new Error("initial invoke mock is unavailable");
+    invokeMock.mockImplementation((command, args) => {
+      if (command === "starter_organization") return Promise.resolve(proposedOrganization);
+      if (command === "residents") return Promise.resolve([]);
+      return base(command, args);
+    });
+    render(<App />);
+    return screen.findByRole("region", { name: "Build your starter organization" });
+  }
+
+  it("explains conditional Sample Project staffing without assigning duties or saving edits", async () => {
+    const user = userEvent.setup();
+    const proposal = await openStarterProposal();
+    const roster = within(proposal);
+    expect(roster.getByRole("heading", { name: "Sample Project staffing" })).toBeVisible();
+    const staffing = roster.getByRole("region", { name: "Sample Project staffing" });
+    const announcement = () => within(staffing).getByRole("status");
+    expect(announcement()).toHaveTextContent(/3 selected/i);
+    expect(announcement()).toHaveTextContent(/uncovered|unfilled|short|one more|need.*fourth/i);
+    const researcher = roster.getByRole("checkbox", { name: "Include Researcher" });
+    expect(researcher).not.toBeChecked();
+    expect(announcement()).toHaveTextContent(/Include Researcher/);
+    const originalMessage = announcement().textContent;
+    const beforeEdits = invokeMock.mock.calls.length;
+    const leadName = roster.getByLabelText("Lead Display Name");
+    await user.type(leadName, "Northstar");
+    expect(announcement().textContent).toBe(originalMessage);
+
+    researcher.focus();
+    await user.keyboard(" ");
+    expect(researcher).toBeChecked();
+    expect(researcher).toHaveFocus();
+    expect(announcement()).toHaveTextContent(/4 selected/i);
+    expect(announcement()).toHaveTextContent(/only if.*Lead.*build/i);
+    expect(staffing).toHaveTextContent(/separate qualifications and permission to build/i);
+    expect(staffing).toHaveTextContent(/test, review and judge, one duty each/i);
+    expect(staffing).toHaveTextContent(/None may author the work/i);
+    expect(staffing).toHaveTextContent(/proves no qualification/i);
+    expect(staffing).toHaveTextContent(/(?:five|5) qualified Residents/i);
+    await act(async () => expectNoWcag22Violations(proposal));
+
+    const lead = roster.getByRole("checkbox", { name: "Include Lead" });
+    await user.click(lead);
+    expect(researcher).toBeChecked();
+    expect(announcement()).toHaveTextContent(/3 selected/i);
+    expect(announcement()).toHaveTextContent(/uncovered|unfilled|short|one more|need.*fourth/i);
+    expect(announcement()).not.toHaveTextContent(/include Researcher/i);
+    expect(leadName).toBeDisabled();
+    await user.click(lead);
+    await user.click(researcher);
+    expect(leadName).toHaveValue("Northstar");
+    expect(announcement().textContent).toBe(originalMessage);
+    // The shell still polls session state and records ordinary Operator activity.
+    const sessionCalls = [
+      "session_status",
+      "platform_session_monitor_status",
+      "record_operator_activity",
+    ];
+    const interactionCalls = invokeMock.mock.calls.slice(beforeEdits);
+    expect(interactionCalls.filter(([cmd]) => !sessionCalls.includes(cmd))).toEqual([]);
+  });
+
+  it("reports the Sample Project staffing shortfall for small subsets and guards empty admission", async () => {
+    const user = userEvent.setup();
+    const roster = within(await openStarterProposal());
+    const admit = roster.getByRole("button", { name: "Admit selected Residents" });
+    await user.click(roster.getByRole("checkbox", { name: "Include Builder" }));
+    expect(roster.getByRole("status")).toHaveTextContent(/2 selected.*\b(?:2|two)\b/i);
+    expect(admit).toBeEnabled();
+    await user.click(roster.getByRole("checkbox", { name: "Include Lead" }));
+    expect(roster.getByRole("status")).toHaveTextContent(/1 selected.*\b(?:3|three)\b/i);
+    expect(admit).toBeEnabled();
+    await user.click(roster.getByRole("checkbox", { name: "Include Reviewer" }));
+    expect(roster.getByRole("status")).toHaveTextContent(/0 selected.*\b(?:4|four)\b/i);
+    expect(admit).toBeDisabled();
+    expect(roster.getByRole("button", { name: "Start without Residents" })).toBeEnabled();
+    await user.click(roster.getByRole("checkbox", { name: "Include Researcher" }));
+    expect(roster.getByRole("status")).toHaveTextContent(/1 selected.*\b(?:3|three)\b/i);
+    expect(admit).toBeEnabled();
+    expect(invokeMock).not.toHaveBeenCalledWith("accept_starter_organization", expect.anything());
+  });
+
   it("edits and explicitly admits the recommended Starter Organization", async () => {
     const user = userEvent.setup();
     const accepted = {
@@ -1976,7 +2061,7 @@ describe("Beacon desktop shell", () => {
     expect(screen.getByRole("checkbox", { name: "Include Builder" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Include Reviewer" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Include Researcher" })).not.toBeChecked();
-    await user.type(screen.getByLabelText("Lead Display Name"), "Northstar");
+    await user.type(screen.getByLabelText("Lead Display Name"), "  Northstar  ");
     await user.click(screen.getByRole("checkbox", { name: "Include Reviewer" }));
     await user.click(screen.getByRole("button", { name: "Admit selected Residents" }));
 
@@ -1991,6 +2076,274 @@ describe("Beacon desktop shell", () => {
     expect(screen.getByText("2 Residents in this Workspace")).toBeVisible();
     expect(screen.getByText(/No Resident has execution authority yet/)).toBeVisible();
     await act(async () => expectNoWcagViolations(document.body));
+  });
+
+  // Start with the real proposal screen, then control only the one-time decision
+  // and its reads. Count the writes independently of activity and session polling.
+  const starterAdmit = "Admit selected Residents";
+  const starterCheck = "Check Starter decision";
+  const starterButton = (name: string) => screen.getByRole("button", { name });
+  const starterWrites = () => invokeMock.mock.calls.filter(
+    ([cmd]) => cmd === "accept_starter_organization" || cmd === "discard_starter_organization",
+  );
+  const northstar = { ...inactiveResident, displayName: "Northstar" };
+  const northstarAdmission = {
+    ...acceptedOrganization,
+    residents: [{ ...acceptedOrganization.residents[0], displayName: northstar.displayName }],
+  };
+  const skippedStarter = { ...proposedOrganization, decision: "discarded" };
+
+  async function starterRecoveryDraft() {
+    const user = userEvent.setup();
+    await openStarterProposal();
+    await user.click(screen.getByRole("checkbox", { name: "Include Builder" }));
+    await user.click(screen.getByRole("checkbox", { name: "Include Reviewer" }));
+    await user.type(screen.getByLabelText("Lead Display Name"), "Northstar");
+    const base = invokeMock.getMockImplementation()!;
+    const decision = vi.fn<() => Promise<unknown>>().mockRejectedValue({ code: "local_request_failed" });
+    const organization = vi.fn<() => Promise<unknown>>().mockResolvedValue(northstarAdmission);
+    const roster = vi.fn<() => Promise<unknown>>().mockResolvedValue([northstar]);
+    invokeMock.mockImplementation((command, args) => {
+      if (command === "accept_starter_organization" || command === "discard_starter_organization") {
+        return decision();
+      }
+      if (command === "starter_organization") return organization();
+      if (command === "residents") return roster();
+      return base(command, args);
+    });
+    return { user, decision, organization, roster };
+  }
+
+  function expectStarterHeld() {
+    expect(starterButton(starterCheck)).toBeEnabled();
+    expect(starterButton("Projects")).toBeDisabled();
+    expect(screen.getByLabelText("Lead Display Name")).toHaveValue("Northstar");
+    expect(screen.getByRole("checkbox", { name: "Include Builder" })).not.toBeChecked();
+    for (const name of [starterAdmit, "Start without Residents", "Confirm start without Residents"]) {
+      const action = screen.queryByRole("button", { name });
+      if (action) expect(action).toBeDisabled();
+    }
+    expect(starterWrites()).toHaveLength(1);
+  }
+
+  it("Starter recovery keeps an acknowledged admission after the roster fails and checks by keyboard", async () => {
+    const { user, decision, organization, roster } = await starterRecoveryDraft();
+    decision.mockResolvedValueOnce(northstarAdmission);
+    roster.mockRejectedValueOnce({ code: "resident_lifecycle_unavailable" });
+    await user.click(starterButton(starterAdmit));
+    expectStarterHeld();
+    expect(organization).not.toHaveBeenCalled();
+    expect(roster).toHaveBeenCalledOnce();
+    expect(starterWrites()[0]).toEqual(["accept_starter_organization", {
+      proposalVersion: 1, residents: [{ role: "lead", displayName: "Northstar" }],
+    }]);
+
+    // Lifecycle can advance between admission and the first successful roster read.
+    roster.mockResolvedValueOnce([{
+      ...northstar, lifecycle: "active", latestDecisionId: N15_A, updatedAtMs: 101,
+    }]);
+    starterButton(starterCheck).focus();
+    await user.keyboard("{Enter}");
+    const list = await screen.findByRole("list", { name: "Resident roster" });
+    expect(list).toHaveTextContent("Northstar");
+    expect(within(list).getByRole("button", { name: "Suspend" })).toBeEnabled();
+    expect(starterButton("Projects")).toBeEnabled();
+    expect(organization).toHaveBeenCalledOnce();
+    expect(roster).toHaveBeenCalledTimes(2);
+    expect(starterWrites()).toHaveLength(1);
+  });
+
+  it("Starter recovery never replaces an acknowledged admission with a different decision or identity", async () => {
+    const { user, decision, organization, roster } = await starterRecoveryDraft();
+    decision.mockResolvedValueOnce(northstarAdmission);
+    roster.mockRejectedValueOnce({ code: "local_request_failed" });
+    await user.click(starterButton(starterAdmit));
+    for (const reply of [proposedOrganization, skippedStarter, {
+      ...northstarAdmission, residents: [{ ...northstarAdmission.residents[0], id: N15_A }],
+    }]) {
+      organization.mockResolvedValue(reply);
+      roster.mockResolvedValue(reply.decision === "accepted" ? [{ ...northstar, id: N15_A }] : []);
+      await user.click(starterButton(starterCheck));
+      expectStarterHeld();
+    }
+    expect(organization).toHaveBeenCalledTimes(3);
+  });
+
+  it("Starter recovery checks a different admission reply before adopting it", async () => {
+    const { user, decision, organization, roster } = await starterRecoveryDraft();
+    // The submitter entered Northstar. This response admits a Lead without that name.
+    decision.mockResolvedValueOnce(acceptedOrganization);
+    roster.mockResolvedValue(residentRoster);
+    organization.mockResolvedValue(acceptedOrganization);
+    await user.click(starterButton(starterAdmit));
+    expectStarterHeld();
+    expect(roster).not.toHaveBeenCalled();
+    await user.click(starterButton(starterCheck));
+    expect(await screen.findByRole("list", { name: "Resident roster" })).not.toHaveTextContent("Northstar");
+    expect(organization).toHaveBeenCalledOnce();
+    expect(roster).toHaveBeenCalledOnce();
+    expect(starterWrites()).toHaveLength(1);
+  });
+
+  it.each([
+    ["non-string decision", { ...proposedOrganization, decision: ["proposed"] }, []],
+    ["repeated identity", {
+      ...northstarAdmission,
+      residents: [...northstarAdmission.residents, { ...northstarAdmission.residents[0], role: "builder" }],
+    }, [northstar]],
+    ["repeated identity in a different case", {
+      ...northstarAdmission,
+      residents: [
+        { ...northstarAdmission.residents[0], id: "abcd0000-1111-4111-8111-222222222222" },
+        { ...northstarAdmission.residents[0], role: "builder", id: "ABCD0000-1111-4111-8111-222222222222" },
+      ],
+    }, [northstar]],
+    ["non-string lifecycle", northstarAdmission, [{
+      ...northstar, lifecycle: ["active"], latestDecisionId: N15_A, updatedAtMs: 101,
+    }]],
+  ] as const)("Starter recovery rejects a %s and allows a corrected read", async (_, invalid, rows) => {
+    const { user, organization, roster } = await starterRecoveryDraft();
+    await user.click(starterButton(starterAdmit));
+    organization.mockResolvedValueOnce(invalid);
+    roster.mockResolvedValue(rows);
+    await user.click(starterButton(starterCheck));
+    expectStarterHeld();
+    roster.mockResolvedValue([northstar]);
+    await user.click(starterButton(starterCheck));
+    expect(await screen.findByRole("list", { name: "Resident roster" })).toHaveTextContent("Northstar");
+    expect(starterWrites()).toHaveLength(1);
+  });
+
+  it("Starter recovery only announces a check when that action is running", async () => {
+    const { user, organization } = await starterRecoveryDraft();
+    await user.click(starterButton(starterAdmit));
+    const base = invokeMock.getMockImplementation()!;
+    let release!: (result: unknown) => void;
+    invokeMock.mockImplementation((command, args) =>
+      command === "set_session_timeout"
+        ? new Promise((resolve) => { release = resolve; })
+        : base(command, args),
+    );
+    await user.click(starterButton("Save timeout"));
+    expect(screen.queryByText(/Checking the Starter decision/)).toBeNull();
+    expect(organization).not.toHaveBeenCalled();
+    await act(async () => release(sessionPolicy));
+    expectStarterHeld();
+    organization.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    await user.click(starterButton(starterCheck));
+    expect(screen.getByText(/Checking the Starter decision/)).toBeVisible();
+    await act(async () => release(northstarAdmission));
+    expect(await screen.findByRole("list", { name: "Resident roster" })).toHaveTextContent("Northstar");
+  });
+
+  it("Starter recovery checks another accepted roster against its Workspace, IDs, roles and names", async () => {
+    const { user, decision, organization, roster } = await starterRecoveryDraft();
+    decision.mockRejectedValueOnce({ code: "starter_decision_recorded" });
+    await user.click(starterButton(starterAdmit));
+    expectStarterHeld();
+    organization.mockResolvedValueOnce({ ...acceptedOrganization, workspaceId: N15_A });
+    await user.click(starterButton(starterCheck));
+    expectStarterHeld();
+    expect(roster).not.toHaveBeenCalled();
+    // Another submission was accepted. This screen's edited display name is not evidence of it.
+    organization.mockResolvedValue(acceptedOrganization);
+    const badRosters = [
+      [],
+      [{ ...inactiveResident, workspaceId: N15_A }],
+      [{ ...inactiveResident, id: N15_A }],
+      [{ ...inactiveResident, role: "builder" }],
+      [northstar],
+      [inactiveResident, { ...inactiveResident, id: N15_A, role: "builder" }],
+    ];
+    for (const rows of badRosters) {
+      roster.mockResolvedValueOnce(rows);
+      await user.click(starterButton(starterCheck));
+      expectStarterHeld();
+    }
+    roster.mockResolvedValueOnce(residentRoster);
+    await user.click(starterButton(starterCheck));
+    const list = await screen.findByRole("list", { name: "Resident roster" });
+    expect(list).toHaveTextContent("Lead");
+    expect(list).not.toHaveTextContent("Northstar");
+    expect(starterButton("Projects")).toBeEnabled();
+    expect(roster).toHaveBeenCalledTimes(badRosters.length + 1);
+    expect(starterWrites()).toHaveLength(1);
+  });
+
+  it("Starter recovery restores Briefing after a lost reply and a verified discarded decision", async () => {
+    const { user, organization, roster } = await starterRecoveryDraft();
+    await user.click(starterButton("Start without Residents"));
+    await user.click(starterButton("Confirm start without Residents"));
+    expectStarterHeld();
+    organization.mockRejectedValueOnce({ code: "starter_organization_unavailable" })
+      .mockResolvedValue(skippedStarter);
+    await user.click(starterButton(starterCheck));
+    expectStarterHeld();
+    expect(roster).not.toHaveBeenCalled();
+    // A discarded proposal cannot account for a nonempty roster.
+    await user.click(starterButton(starterCheck));
+    expectStarterHeld();
+    roster.mockResolvedValueOnce([]);
+    await user.click(starterButton(starterCheck));
+    expect(await screen.findByRole("heading", { name: "Briefing" })).toBeVisible();
+    expect(screen.queryByRole("list", { name: "Resident roster" })).not.toBeInTheDocument();
+    expect(starterButton("Projects")).toBeEnabled();
+    expect(starterWrites()).toEqual([["discard_starter_organization", { proposalVersion: 1 }]]);
+  });
+
+  it("Starter recovery returns a pending proposal to editing without replaying discard confirmation", async () => {
+    const { user, decision, organization, roster } = await starterRecoveryDraft();
+    await user.click(starterButton("Start without Residents"));
+    await user.click(starterButton("Confirm start without Residents"));
+    organization.mockResolvedValueOnce(proposedOrganization);
+    roster.mockResolvedValueOnce([]);
+    await user.click(starterButton(starterCheck));
+    expect(screen.queryByRole("button", { name: starterCheck })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Confirm start without Residents" })).not.toBeInTheDocument();
+    expect(starterButton("Start without Residents")).toBeEnabled();
+    expect(screen.getByLabelText("Lead Display Name")).toHaveValue("Northstar");
+    expect(screen.getByRole("checkbox", { name: "Include Reviewer" })).not.toBeChecked();
+    expect(starterWrites()).toHaveLength(1);
+    decision.mockResolvedValueOnce(northstarAdmission);
+    await user.click(starterButton(starterAdmit));
+    expect(await screen.findByRole("list", { name: "Resident roster" })).toHaveTextContent("Northstar");
+    expect(starterWrites().map(([cmd]) => cmd)).toEqual([
+      "discard_starter_organization", "accept_starter_organization",
+    ]);
+  });
+
+  it("Starter recovery leaves definite roster errors editable without another read", async () => {
+    const { user, decision, organization, roster } = await starterRecoveryDraft();
+    decision.mockRejectedValueOnce({ code: "invalid_starter_roster" });
+    await user.click(starterButton(starterAdmit));
+    expect(screen.queryByRole("button", { name: starterCheck })).not.toBeInTheDocument();
+    expect(starterButton(starterAdmit)).toBeEnabled();
+    await user.type(screen.getByLabelText("Lead Display Name"), " II");
+    expect(screen.getByLabelText("Lead Display Name")).toHaveValue("Northstar II");
+    expect(organization).not.toHaveBeenCalled();
+    expect(roster).not.toHaveBeenCalled();
+    expect(starterWrites()).toHaveLength(1);
+  });
+
+  it("Starter recovery ignores a late accepted reply after locking and does not continue reading", async () => {
+    const { user, organization, roster } = await starterRecoveryDraft();
+    await user.click(starterButton(starterAdmit));
+    let release!: (result: unknown) => void;
+    organization.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    await user.click(starterButton(starterCheck));
+    expect(organization).toHaveBeenCalledOnce();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command, args) =>
+      command === "session_status" ? Promise.resolve(status("locked")) : base(command, args),
+    );
+    fireEvent.blur(window);
+    fireEvent.focus(window);
+    await screen.findByRole("heading", { name: "Welcome back" });
+    await act(async () => release(northstarAdmission));
+    expect(roster).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+    expect(screen.queryByRole("list", { name: "Resident roster" })).not.toBeInTheDocument();
+    expect(starterWrites()).toHaveLength(1);
   });
 
   it("controls Resident availability and confirms terminal retirement", async () => {
@@ -3840,8 +4193,8 @@ describe("Beacon desktop shell", () => {
       missionId: C3_MISSION,
       completionId: "11111111-2222-4333-8444-555555555555",
       actor: "operator",
-      accountableResidentId: "66666666-7777-4888-8999-aaaaaaaaaaaa",
-      accountableResidentConfigurationId: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      accountableResidentId: "66666666-6666-4666-8666-666666666666",
+      accountableResidentConfigurationId: "77777777-7777-4777-8777-777777777777",
       disposition: "concluded",
       conditionResults: [
         { ordinal: 0, outcome: "met", supportCount: 2, note: null },
@@ -3942,7 +4295,7 @@ describe("Beacon desktop shell", () => {
     await screen.findByText(C3_OUTCOME);
   }
 
-  it("reloads candidate recall after the product locks and unlocks", async () => {
+  it.each([1, 2])("reloads candidate recall after locking during read %i", async (pendingRead) => {
     const user = userEvent.setup();
     installC3(() => Promise.resolve(null));
     const base = invokeMock.getMockImplementation()!;
@@ -3960,13 +4313,16 @@ describe("Beacon desktop shell", () => {
       }
       if (command === "list_mission_outcome_candidates") {
         lists += 1;
-        if (lists === 1) return oldReply;
+        if (lists === pendingRead) return oldReply;
         return Promise.resolve({ candidates: [], nextAfterManifestDigest: null });
       }
       return base(command, args, options);
     });
 
     await openC3Mission(user);
+    if (pendingRead === 2) {
+      await user.click(await screen.findByRole("button", { name: "Refresh prepared candidates" }));
+    }
     expect(await screen.findByText("Looking up prepared candidates…")).toBeVisible();
     phase = "locked";
     fireEvent.blur(window);
@@ -3979,11 +4335,11 @@ describe("Beacon desktop shell", () => {
     expect(await screen.findByRole("heading", { name: "Briefing" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Projects" }));
     await user.click(await screen.findByRole("button", { name: /Completion Project/i }));
-    expect(await screen.findByText("No candidates have been prepared for this Mission.")).toBeVisible();
+    expect(await screen.findByText("No candidates were found for this Mission at the last check.")).toBeVisible();
     await act(async () => resolveOld({ candidates: "invalid", nextAfterManifestDigest: null }));
     expect(screen.queryByText("Beacon could not verify the prepared candidates for this Mission."))
       .not.toBeInTheDocument();
-    expect(lists).toBe(2);
+    expect(lists).toBe(pendingRead + 1);
     await act(async () => expectNoWcagViolations(document.body));
   });
 

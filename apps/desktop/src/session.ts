@@ -946,16 +946,32 @@ export async function loadMissionPublications(missionId: string): Promise<Public
   );
 }
 
+export type PublishedDocument = ExportedOutcome & { text: string };
+
 export async function loadOutcomeDocument(
   missionId: string,
-  version: number | null,
-): Promise<ExportedOutcome> {
-  return invokeAndValidate(
+  publication: PublicationSummary,
+  knownCount: number,
+): Promise<PublishedDocument> {
+  const version = publication.publicationVersion;
+  const result = await invokeAndValidate(
     "outcome_document",
     { missionId, version },
     isExportedOutcome,
     "Outcome document",
   );
+  // The digest names the Artifact record, including its metadata. It cannot
+  // be recomputed from the Markdown alone. Later publications may exist.
+  if (
+    result.publicationVersion !== version ||
+    result.digest.value !== publication.candidateArtifactDigest ||
+    result.publicationVersionCount < knownCount
+  ) {
+    throw new Error("Beacon received a different Outcome publication.");
+  }
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+    .decode(Uint8Array.from(result.bytes));
+  return { ...result, text };
 }
 
 export async function loadProjectPolicyHistory(projectId: string): Promise<ProjectPolicy[]> {
@@ -1301,7 +1317,7 @@ export function describeLocalAccountError(error: unknown): string {
     case "outcome_unverified":
       return "Beacon could not verify this Mission's Outcome Document.";
     case "stale_mission_team":
-      return "The Team or a Resident configuration changed. Reload before admitting the Mission.";
+      return "The previous admission was refused because the Team or a Resident configuration changed. Recheck the Mission Team before trying again.";
     case "mission_member_ineligible":
       return "A Team member is no longer eligible for Mission admission.";
     case "mission_unavailable":
@@ -1323,6 +1339,295 @@ export function describeLocalAccountError(error: unknown): string {
     default:
       return "Beacon could not complete that local request.";
   }
+}
+
+type LeadHistory = {
+  evidenceKind: TrackRecordEvidenceKind;
+  requirement: { kind: "no_threshold" } | { kind: "history_unavailable"; minimumCount: number };
+};
+export type LeadPolicy =
+  | { kind: "unpublished" }
+  | { kind: "misaligned"; revision: number; charterRevision: number; appliesToCurrentCharter: boolean }
+  | (Omit<TeamLeadSelectionPolicy, "trackRecordRequirements"> & {
+      kind: "aligned";
+      revision: number;
+      charterRevision: number;
+      history: LeadHistory[];
+    });
+
+const leadComparisonGaps = [
+  "admission_charter_changed",
+  "policy_unpublished",
+  "policy_charter_changed",
+  "configuration_changed",
+  "configuration_cleared",
+] as const;
+export type LeadComparisonGap = (typeof leadComparisonGaps)[number];
+export type LeadMember = MissionMemberView & {
+  currentConfigurationId: string;
+  configurationChanged: boolean;
+  lifecycle: ResidentLifecycle;
+  binding:
+    | { kind: "cleared" }
+    | {
+        kind: "configured";
+        activationId: string;
+        latestActivationId: string;
+        latestState: "active" | "inactive";
+        superseded: boolean;
+      };
+  capabilities:
+    | { kind: "missing"; values: BeaconCapability[] }
+    | { kind: "unavailable"; values: LeadComparisonGap[] };
+};
+export type MissionLeadState =
+  | { kind: "closed"; completionId: string; disposition: "concluded" | "abandoned" }
+  | {
+      kind: "requirements";
+      currentCharterRevision: number;
+      admittedCharterCurrent: boolean;
+      budgetBoundary: "no_spend";
+      policy: LeadPolicy;
+      members: LeadMember[];
+    };
+
+function isPositiveU32(value: unknown): value is number {
+  return isPositiveInteger(value) && value <= MAX_U32_COUNT;
+}
+
+function isLeadHistory(value: unknown, index: number): value is LeadHistory {
+  if (!hasExactKeys(value, ["evidenceKind", "requirement"])) return false;
+  if (value.evidenceKind !== trackRecordEvidenceKinds[index]) return false;
+  const { requirement } = value;
+  return (
+    (hasExactKeys(requirement, ["kind"]) && requirement.kind === "no_threshold") ||
+    (hasExactKeys(requirement, ["kind", "minimumCount"]) &&
+      requirement.kind === "history_unavailable" && isPositiveU32(requirement.minimumCount))
+  );
+}
+
+function isLeadPolicy(
+  value: unknown,
+  currentRevision: number,
+  admissionCurrent: boolean,
+): value is LeadPolicy {
+  if (hasExactKeys(value, ["kind"])) return value.kind === "unpublished";
+  if (hasExactKeys(value, ["appliesToCurrentCharter", "charterRevision", "kind", "revision"])) {
+    return (
+      value.kind === "misaligned" &&
+      isPositiveU32(value.revision) &&
+      isPositiveU32(value.charterRevision) &&
+      value.charterRevision <= currentRevision &&
+      value.appliesToCurrentCharter === (value.charterRevision === currentRevision) &&
+      !(admissionCurrent && value.appliesToCurrentCharter)
+    );
+  }
+  return (
+    hasExactKeys(value, [
+      "ambiguityRule", "availabilityRule", "charterRevision", "conflictRule", "history",
+      "kind", "requiredCapabilities", "revision",
+    ]) &&
+    value.kind === "aligned" && admissionCurrent && value.charterRevision === currentRevision &&
+    isPositiveU32(value.revision) &&
+    isOrderedUniqueClosedValues(value.requiredCapabilities, beaconCapabilities, false) &&
+    value.requiredCapabilities.includes("work.coordinate_mission") &&
+    value.availabilityRule === "current_team_eligibility" &&
+    value.conflictRule === "require_no_declared_conflict" &&
+    value.ambiguityRule === "require_operator_decision" &&
+    Array.isArray(value.history) &&
+    value.history.length === trackRecordEvidenceKinds.length &&
+    value.history.every(isLeadHistory) &&
+    value.history.some((item) => item.requirement.kind === "history_unavailable")
+  );
+}
+
+function isLeadBinding(value: unknown): value is LeadMember["binding"] {
+  if (hasExactKeys(value, ["kind"])) return value.kind === "cleared";
+  return (
+    hasExactKeys(value, ["activationId", "kind", "latestActivationId", "latestState", "superseded"]) &&
+    value.kind === "configured" &&
+    isUuid(value.activationId) && isUuid(value.latestActivationId) &&
+    value.superseded === (value.activationId !== value.latestActivationId) &&
+    (value.latestState === "active" || value.latestState === "inactive")
+  );
+}
+
+function isLeadMember(
+  value: unknown,
+  admitted: MissionMemberView,
+  policy: LeadPolicy,
+  admissionCurrent: boolean,
+): value is LeadMember {
+  if (
+    !hasExactKeys(value, [
+      "admissionConfigurationId", "binding", "capabilities", "configurationChanged",
+      "currentConfigurationId", "lifecycle", "residentId",
+    ]) ||
+    value.residentId !== admitted.residentId ||
+    value.admissionConfigurationId !== admitted.admissionConfigurationId ||
+    !isUuid(value.currentConfigurationId) ||
+    value.configurationChanged !== (value.currentConfigurationId !== admitted.admissionConfigurationId) ||
+    !(value.lifecycle === "active" || value.lifecycle === "inactive" ||
+      value.lifecycle === "suspended" || value.lifecycle === "retired") ||
+    !isLeadBinding(value.binding) ||
+    (value.binding.kind === "cleared" && !value.configurationChanged) ||
+    !hasExactKeys(value.capabilities, ["kind", "values"])
+  ) return false;
+
+  // Check the consistency of the wire tags. Only Work knows the configured capabilities.
+  const { kind, values } = value.capabilities;
+  if (kind === "missing") {
+    return policy.kind === "aligned" && !value.configurationChanged &&
+      value.binding.kind === "configured" &&
+      isOrderedUniqueClosedValues(values, policy.requiredCapabilities, true);
+  }
+  return (
+    kind === "unavailable" && isOrderedUniqueClosedValues(values, leadComparisonGaps, false) &&
+    values.includes("admission_charter_changed") === !admissionCurrent &&
+    values.includes("policy_unpublished") === (policy.kind === "unpublished") &&
+    values.includes("policy_charter_changed") ===
+      (policy.kind === "misaligned" && !policy.appliesToCurrentCharter) &&
+    values.includes("configuration_changed") === value.configurationChanged &&
+    values.includes("configuration_cleared") === (value.binding.kind === "cleared")
+  );
+}
+
+function isMissionLeadState(value: unknown, mission: MissionView): value is MissionLeadState {
+  if (hasExactKeys(value, ["completionId", "disposition", "kind"])) {
+    return value.kind === "closed" && isUuid(value.completionId) &&
+      (value.disposition === "concluded" || value.disposition === "abandoned");
+  }
+  if (!hasExactKeys(value, [
+    "admittedCharterCurrent", "budgetBoundary", "currentCharterRevision", "kind", "members", "policy",
+  ])) return false;
+  const { currentCharterRevision, admittedCharterCurrent, policy, members } = value;
+  return (
+    value.kind === "requirements" && value.budgetBoundary === "no_spend" &&
+    isPositiveU32(currentCharterRevision) && currentCharterRevision >= mission.charterRevision &&
+    admittedCharterCurrent === (mission.charterRevision === currentCharterRevision) &&
+    isLeadPolicy(policy, currentCharterRevision, admittedCharterCurrent) &&
+    Array.isArray(members) && members.length > 0 && members.length <= 256 &&
+    members.length === mission.members.length &&
+    members.every((member, index) =>
+      isLeadMember(member, mission.members[index], policy, admittedCharterCurrent),
+    )
+  );
+}
+
+type LeadAdmissionIdentity = {
+  missionId: string;
+  workspaceId: string;
+  projectId: string;
+  teamId: string;
+  admittedCharterRevision: number;
+};
+
+function matchesLeadAdmission(value: unknown, mission: MissionView): value is LeadAdmissionIdentity {
+  return (
+    hasExactKeys(value, [
+      "admittedCharterRevision", "missionId", "projectId", "teamId", "workspaceId",
+    ]) &&
+    value.missionId === mission.id &&
+    value.workspaceId === mission.workspaceId &&
+    value.projectId === mission.projectId &&
+    value.teamId === mission.teamId &&
+    value.admittedCharterRevision === mission.charterRevision
+  );
+}
+
+export type MissionLeadEvidence = MissionMemberView & {
+  target: LeadAdmissionIdentity;
+  source: LeadAdmissionIdentity;
+  currentConfigurationId: string;
+  policyRevision: number;
+  minimumCount: number;
+  targetAdmissionEvent: number;
+  sourceAdmissionEvent: number;
+  completion: null | {
+    completionId: string;
+    digest: string;
+    recordedEvent: number;
+    disposition: "concluded" | "abandoned";
+    accountableResidentId: string;
+    accountableConfigurationId: string;
+    outcomes: CompletionConditionResult["outcome"][];
+  };
+};
+
+/** A record may name someone else. Bind it to that exact source admission,
+ * never to the current configuration or to the candidate by assumption. */
+function isSourceCompletion(
+  value: unknown,
+  source: MissionView,
+  sourceEvent: number,
+  targetEvent: number,
+): value is MissionLeadEvidence["completion"] {
+  if (value === null) return true;
+  return (
+    hasExactKeys(value, [
+      "accountableConfigurationId", "accountableResidentId", "completionId", "digest",
+      "disposition", "outcomes", "recordedEvent",
+    ]) &&
+    isUuid(value.completionId) && isDigestValue(value.digest) &&
+    isPositiveInteger(value.recordedEvent) &&
+    value.recordedEvent > sourceEvent && value.recordedEvent !== targetEvent &&
+    (value.disposition === "concluded" || value.disposition === "abandoned") &&
+    source.members.some((item) =>
+      item.residentId === value.accountableResidentId &&
+      item.admissionConfigurationId === value.accountableConfigurationId,
+    ) &&
+    Array.isArray(value.outcomes) && value.outcomes.length === source.successConditions.length &&
+    value.outcomes.every((outcome: unknown) =>
+      typeof outcome === "string" && (COMPLETION_OUTCOMES as readonly string[]).includes(outcome),
+    )
+  );
+}
+
+export function loadMissionLeadEvidence(
+  mission: MissionView,
+  member: LeadMember,
+  source: MissionView,
+  policyRevision: number,
+  minimumCount: number,
+): Promise<MissionLeadEvidence> {
+  return invokeAndValidate(
+    "inspect_mission_lead_evidence",
+    { missionId: mission.id, residentId: member.residentId, sourceMissionId: source.id },
+    (value): value is MissionLeadEvidence =>
+      hasExactKeys(value, [
+        "admissionConfigurationId", "completion", "currentConfigurationId", "minimumCount",
+        "policyRevision", "residentId", "source", "sourceAdmissionEvent", "target", "targetAdmissionEvent",
+      ]) &&
+      mission.id !== source.id && mission.workspaceId === source.workspaceId &&
+      mission.projectId === source.projectId &&
+      matchesLeadAdmission(value.target, mission) && matchesLeadAdmission(value.source, source) &&
+      value.residentId === member.residentId &&
+      value.admissionConfigurationId === member.admissionConfigurationId &&
+      value.currentConfigurationId === member.currentConfigurationId &&
+      value.policyRevision === policyRevision && value.minimumCount === minimumCount &&
+      isPositiveInteger(value.sourceAdmissionEvent) && isPositiveInteger(value.targetAdmissionEvent) &&
+      value.sourceAdmissionEvent !== value.targetAdmissionEvent &&
+      isSourceCompletion(value.completion, source, value.sourceAdmissionEvent, value.targetAdmissionEvent),
+    "Mission Lead evidence response",
+  );
+}
+
+/** Only the Mission ID leaves the card. Refuse an answer for any other admission. */
+export async function loadMissionLeadRequirements(mission: MissionView): Promise<MissionLeadState> {
+  const answer = await invokeAndValidate(
+    "get_mission_lead_requirements",
+    { missionId: mission.id },
+    (value): value is { identity: unknown; state: MissionLeadState } => {
+      if (!hasExactKeys(value, ["identity", "state"])) return false;
+      const { identity } = value;
+      return (
+        matchesLeadAdmission(identity, mission) &&
+        isMissionLeadState(value.state, mission)
+      );
+    },
+    "Team Lead requirements response",
+  );
+  return answer.state;
 }
 
 /** This Mission's verified completion, or `null` when the Workspace recorded none.
@@ -1525,6 +1830,7 @@ export async function recordMissionClassification(
  *  transport have their own bars. */
 export async function loadMissionClassification(
   missionId: string,
+  projectId: string,
 ): Promise<ClassificationObservation> {
   const value = await invokeAndValidate(
     "get_mission_classification",
@@ -1535,7 +1841,13 @@ export async function loadMissionClassification(
   // The outer id AND the nested record's: an observation whose `latest` belongs to another Mission is
   // incoherent, and rendering it would show one Mission's record under another's heading. Refused at
   // the same validation boundary as every other shape fault, not repaired.
-  if (value.missionId !== missionId || (value.latest !== null && value.latest.missionId !== missionId)) {
+  // Both Policy citations must belong to the Project on the current Mission card.
+  if (
+    value.missionId !== missionId ||
+    (value.latest !== null && value.latest.missionId !== missionId) ||
+    (value.publishedPolicy !== null && value.publishedPolicy.projectId !== projectId) ||
+    (value.latest !== null && value.latest.policy.projectId !== projectId)
+  ) {
     throw new Error("Beacon received an invalid Mission classification.");
   }
   return value;
@@ -1547,9 +1859,9 @@ export async function loadMissionClassification(
 // cap here would accept a record the owner would refuse and call it recorded content.
 const COMPLETION_SHORT_TEXT_SCALARS = 500;
 const COMPLETION_MAX_CONDITIONS = 20;
-const COMPLETION_MAX_SUPPORT_PER_CONDITION = 8;
+export const COMPLETION_MAX_SUPPORT_PER_CONDITION = 8;
 const COMPLETION_MAX_DELIVERED_ARTIFACTS = 32;
-const COMPLETION_MAX_NARRATIVE_ITEMS = 32;
+export const COMPLETION_MAX_NARRATIVE_ITEMS = 32;
 
 const COMPLETION_OUTCOMES = ["met", "not_met", "not_assessed", "assessment_inconclusive"] as const;
 
@@ -1886,6 +2198,8 @@ function isPreparedOutcomeCandidate(value: unknown): value is PreparedOutcomeCan
   if (value.appendixMode !== "included" && value.appendixMode !== "policy_state_not_high_impact") {
     return false;
   }
+  // Both preparation and recall must honor an explicit request for the appendix.
+  if (value.appendixRequest === "include" && value.appendixMode !== "included") return false;
   // Each canonicalizer is named here, exactly. A digest whose canonicalizer is another module's is
   // a different identity wearing the right shape, and accepting it would let this screen show one
   // record's hex under another record's label.
@@ -2121,11 +2435,7 @@ export async function prepareOutcomeCandidate(request: {
     isPreparedOutcomeCandidate,
     "Outcome candidate",
   );
-  if (
-    value.missionId !== request.missionId ||
-    value.appendixRequest !== request.appendixRequest ||
-    (value.appendixRequest === "include" && value.appendixMode !== "included")
-  ) {
+  if (value.missionId !== request.missionId || value.appendixRequest !== request.appendixRequest) {
     throw new Error("Beacon received an invalid Outcome candidate.");
   }
   return value;
@@ -2339,7 +2649,7 @@ function isStarterOrganizationView(value: unknown): value is StarterOrganization
     ]) ||
     !isUuid(value.workspaceId) ||
     value.proposalVersion !== 1 ||
-    !["proposed", "accepted", "discarded"].includes(String(value.decision)) ||
+    (value.decision !== "proposed" && value.decision !== "accepted" && value.decision !== "discarded") ||
     !Array.isArray(value.templates) ||
     !Array.isArray(value.residents)
   ) {
@@ -2361,10 +2671,13 @@ function isStarterOrganizationView(value: unknown): value is StarterOrganization
     return false;
   }
   const roles = new Set<string>();
+  const identities = new Set<string>();
   const residentsValid = value.residents.every((resident) => {
     if (!hasExactKeys(resident, ["displayName", "id", "lifecycle", "role"])) return false;
     if (!isUuid(resident.id) || !starterRoles.includes(resident.role as StarterRole)) return false;
-    if (roles.has(String(resident.role))) return false;
+    const id = resident.id.toLowerCase();
+    if (identities.has(id) || roles.has(String(resident.role))) return false;
+    identities.add(id);
     roles.add(String(resident.role));
     return (
       resident.lifecycle === "inactive" &&
@@ -2397,7 +2710,8 @@ function isResidentAgentView(value: unknown): value is ResidentAgentView {
     !isUuid(value.id) ||
     !isUuid(value.workspaceId) ||
     !starterRoles.includes(value.role as StarterRole) ||
-    !["inactive", "active", "suspended", "retired"].includes(String(value.lifecycle)) ||
+    (value.lifecycle !== "inactive" && value.lifecycle !== "active" &&
+      value.lifecycle !== "suspended" && value.lifecycle !== "retired") ||
     !(value.latestDecisionId === null || isUuid(value.latestDecisionId)) ||
     !isNonnegativeInteger(value.createdAtMs) ||
     !isNonnegativeInteger(value.updatedAtMs) ||
@@ -2761,6 +3075,7 @@ function isPublicationHistory(value: unknown): value is PublicationSummary[] {
   if (!Array.isArray(value) || value.length > 512 || !value.every(isPublicationSummary)) {
     return false;
   }
+  if (new Set(value.map((row) => row.publicationId.toLowerCase())).size !== value.length) return false;
   // Newest first, contiguous down to 1, and exactly one current version. The service already
   // guarantees this; the guard states it so a wire that ever disagreed is refused rather than drawn.
   return value.every((summary, index) => {
@@ -2779,15 +3094,14 @@ function isExportedOutcome(value: unknown): value is ExportedOutcome {
       "publicationVersionCount",
     ]) &&
     Array.isArray(value.bytes) &&
+    value.bytes.length > 0 && value.bytes.length <= MAX_CANDIDATE_CONTENT_BYTES &&
     value.bytes.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255) &&
-    hasExactKeys(value.digest, ["algorithm", "canonicalizer", "value"]) &&
-    typeof value.digest.algorithm === "string" &&
-    typeof value.digest.canonicalizer === "string" &&
-    isDigestValue(value.digest.value) &&
+    isOutcomeDigest(value.digest, "beacon.artifact.v1") &&
     isPositiveInteger(value.publicationVersion) &&
     isPositiveInteger(value.publicationVersionCount) &&
+    value.publicationVersionCount <= 0xffff_ffff && // The native count is a u32.
     value.publicationVersion <= value.publicationVersionCount &&
-    typeof value.mediaType === "string"
+    value.mediaType === CANDIDATE_MEDIA_TYPE
   );
 }
 

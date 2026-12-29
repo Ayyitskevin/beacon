@@ -750,6 +750,79 @@ describe("Beacon desktop shell", () => {
     ],
   } as const;
 
+  it("does not report a cached empty Mission list while checking or retrying the pair", async () => {
+    const user = userEvent.setup();
+    const team = b12Team(N15_A, "Alpha Team");
+    const mission = {
+      ...alphaMission,
+      teamId: team.id,
+      members: team.members.map((member) => ({
+        residentId: member.residentId,
+        admissionConfigurationId: member.currentConfigurationId,
+      })),
+    };
+    const refresh = createDeferred<unknown>();
+    const retry = createDeferred<unknown>();
+    let teamReads = 0;
+    let missionReads = 0;
+    installN16ProjectAdapter();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "teams") {
+        teamReads += 1;
+        return teamReads === 3 ? retry.promise : Promise.resolve([team]);
+      }
+      if (cmd === "missions") {
+        missionReads += 1;
+        if (missionReads === 2) return refresh.promise;
+        return Promise.resolve(missionReads === 1 ? [] : [mission]);
+      }
+      return base(cmd, args);
+    });
+
+    render(<App />);
+    await screen.findByRole("heading", { name: "Briefing" });
+    await openAlphaFromBriefing(user);
+    const empty = "No Missions have been admitted for this Project.";
+    const checking = "Checking Missions and Team eligibility.";
+    const admit = () => screen.getByRole("button", { name: "Admit Mission" });
+    expect(await screen.findByText(empty)).toBeVisible();
+    expect(admit()).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Briefing" }));
+    await user.click(screen.getByRole("button", { name: "Projects" }));
+    expect([teamReads, missionReads]).toEqual([2, 2]);
+    expect(screen.queryByText(empty)).toBeNull();
+    expect(screen.getByText(checking)).toBeVisible();
+    expect(admit()).toBeDisabled();
+    await act(async () => expectNoWcagViolations(document.body));
+
+    await act(async () => {
+      refresh.reject({ code: "mission_unavailable" });
+      await refresh.promise.catch(() => {});
+    });
+    expect(screen.queryByText(empty)).toBeNull();
+    expect(screen.queryByText(checking)).toBeNull();
+    expect(admit()).toBeDisabled();
+    await user.click(screen.getAllByRole("button", { name: "Retry Teams and Missions" })[0]);
+    // This time Missions has returned a row, but Teams has not answered yet.
+    expect([teamReads, missionReads]).toEqual([3, 3]);
+    expect(screen.getByText(checking)).toBeVisible();
+    expect(screen.queryByText(empty)).toBeNull();
+    expect(screen.queryByText(mission.desiredOutcome)).toBeNull();
+    expect(admit()).toBeDisabled();
+    await act(async () => {
+      retry.resolve([team]);
+      await retry.promise;
+    });
+    expect(screen.getByText(mission.desiredOutcome)).toBeVisible();
+    expect(screen.queryByText(checking)).toBeNull();
+    expect(screen.queryByText(empty)).toBeNull();
+    expect(admit()).toBeEnabled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "form_team" || cmd === "admit_mission")).toBe(false);
+    await act(async () => expectNoWcagViolations(document.body));
+  });
+
   it.each([
     ["teams", "projectId", N15_B],
     ["teams", "workspaceId", RECOVERY_WS2],

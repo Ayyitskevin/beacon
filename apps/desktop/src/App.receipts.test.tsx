@@ -29,6 +29,69 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 describe("Beacon desktop shell", () => {
   resetDesktopBetweenTests();
 
+  function expectRecordedRun(runId: string) {
+    const panel = screen.getByRole("region", { name: "Check preflight" });
+    expect(within(panel).getByText(/runs no checks and cannot confirm/)).toBeVisible();
+    expect(panel).not.toHaveTextContent(/\b(passed|succeeded|success)\b/i);
+    expect(within(panel).getByText(new RegExp(`^Run(?: ID)?:? ${runId}$`))).toBeVisible();
+  }
+
+  function expectRunAbsent(container: HTMLElement, runId: string) {
+    expect(container).not.toHaveTextContent(runId);
+    expect(within(container).queryByTitle(runId)).toBeNull();
+  }
+
+  it("opens the sixth Receipt's Project by ID after paging through a single reading", async () => {
+    const user = userEvent.setup();
+    const initialRows = Array.from({ length: 6 }, (_, index) =>
+      bcn300RecentRow(
+        `0000000${index}-1111-4111-8111-111111111111`, 1_756_000_000_100 - index,
+        "verified", index === 5 ? N15_B : N15_A, "Shared name",
+      ),
+    );
+    const { counts } = installBcn300Adapter({ initialRows });
+    const { container } = render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Older Receipts" }));
+    const list = screen.getByRole("list", { name: "Recent Receipts" });
+    await user.click(within(list).getByTitle(initialRows[5].runId));
+    expect(within(list).getByText(N15_B)).toBeVisible();
+    await act(async () => expectNoWcagViolations(container));
+    await user.click(within(list).getByRole("button", { name: "Open Shared name Project" }));
+    expect(await screen.findByRole("heading", { name: "Bravo Project" })).toBeVisible();
+    expect(counts).toEqual({ recentReads: 1, preflightCalls: 0 });
+  });
+
+  it("finds a full Run ID on another page and opens its same-name Project without another read", async () => {
+    const user = userEvent.setup();
+    const initialRows = Array.from({ length: 7 }, (_, index) =>
+      bcn300RecentRow(
+        `c0ffee00-1111-4111-8111-11111111111${index}`,
+        1_756_000_000_100 - index,
+        "verified",
+        index === 6 ? N15_B : N15_A,
+        "Shared name",
+      ),
+    );
+    const { counts } = installBcn300Adapter({ initialRows });
+    const { container } = render(<App />);
+    await screen.findByRole("button", { name: "Older Receipts" });
+    await user.click(screen.getByText("Find Receipt by Run ID"));
+    const field = screen.getByRole("searchbox", { name: "Full Run ID" });
+    const run = initialRows[6].runId;
+    await user.type(field, `${run}{Enter}`);
+    const list = within(screen.getByRole("list", { name: "Recent Receipts" }));
+    expect(list.getAllByRole("listitem")).toHaveLength(2);
+    expect(list.getByTitle(run)).toHaveFocus();
+    const row = within(list.getByTitle(run).closest("li")!);
+    expect(row.getByText(run)).toBeVisible();
+    expect(row.getByText(N15_B)).toBeVisible();
+    expect(list.getByText(N15_A)).not.toBeVisible();
+    await act(async () => expectNoWcagViolations(container));
+    await user.click(row.getByRole("button", { name: "Open Shared name Project" }));
+    expect(await screen.findByRole("heading", { name: "Bravo Project" })).toBeVisible();
+    expect(counts).toEqual({ recentReads: 1, preflightCalls: 0 });
+  });
+
   it.each([
     { label: "0 to 1", startPopulated: false, newRunId: BCN300_RUN_1, expectedPrefixes: ["Run 11111111"] },
     { label: "1 to 2", startPopulated: true, newRunId: BCN300_RUN_2, expectedPrefixes: ["Run 22222222", "Run 11111111"] },
@@ -71,12 +134,15 @@ describe("Beacon desktop shell", () => {
       expect(screen.getByText(N15_A_COMMAND)).toBeVisible();
       expect(screen.queryByText(/Recorded as Run/)).toBeNull();
       expect(counts.preflightCalls).toBe(1);
+      expectRecordedRun(newRunId);
 
       await user.click(screen.getByRole("button", { name: "Briefing" }));
       await screen.findByRole("heading", { name: "Briefing" });
       expect(screen.queryByText("No Receipts yet.")).toBeNull();
       expect(screen.queryByRole("list", { name: "Recent Receipts" })).toBeNull();
       expect(screen.queryByText(/found (0|1) Receipt/)).toBeNull();
+      if (startPopulated) expectRunAbsent(container, BCN300_RUN_1);
+      expectRunAbsent(container, newRunId);
       expect(
         screen.getByText("Preflight recorded. Refresh Receipts to update this list."),
       ).toBeVisible();
@@ -86,6 +152,11 @@ describe("Beacon desktop shell", () => {
       const list = await screen.findByRole("list", { name: "Recent Receipts" });
       const items = within(list).getAllByRole("listitem");
       expect(items).toHaveLength(expectedPrefixes.length);
+      const row = within(items[0]);
+      expect(row.getByText(newRunId)).not.toBeVisible();
+      await user.click(row.getByTitle(newRunId));
+      expect(row.getByText(newRunId)).toBeVisible();
+      expect(row.getByText(N15_A)).toBeVisible();
       expectedPrefixes.forEach((prefix, index) => {
         expect(items[index].textContent).toContain(prefix);
         expect(items[index].textContent).toContain("Alpha Project");
@@ -98,6 +169,7 @@ describe("Beacon desktop shell", () => {
 
       await user.click(within(items[0]).getByRole("button", { name: "Open Alpha Project Project" }));
       expect(await screen.findByRole("heading", { name: "Alpha Project" })).toBeVisible();
+      expectRunAbsent(container, newRunId);
       expect(counts.recentReads).toBe(2);
       await act(async () => expectNoWcagViolations(container));
     },
@@ -141,6 +213,7 @@ describe("Beacon desktop shell", () => {
     expect(screen.getByText(N15_A_COMMAND)).toBeVisible();
     expect(screen.queryByText("Execution would be admissible")).toBeNull();
     expect(screen.queryByText(/Recorded as Run/)).toBeNull();
+    expectRecordedRun(BCN300_RUN_1);
 
     await user.click(screen.getByRole("button", { name: "Briefing" }));
     expect(screen.queryByText("No Receipts yet.")).toBeNull();
@@ -201,6 +274,7 @@ describe("Beacon desktop shell", () => {
 
       await user.click(screen.getByRole("button", { name: "Preflight checks" }));
       expect(await screen.findByRole("alert")).toHaveTextContent(expectedError);
+      expectRunAbsent(container, BCN300_RUN_1);
       expect(screen.queryByText("Execution would be admissible")).toBeNull();
       expect(screen.queryByText(N15_A_COMMAND)).toBeNull();
       expect(screen.queryByText(/Recorded as Run/)).toBeNull();
@@ -236,6 +310,7 @@ describe("Beacon desktop shell", () => {
 
     await user.click(screen.getByRole("button", { name: "Preflight checks" }));
     expect(await screen.findByRole("button", { name: "Preflighting…" })).toBeDisabled();
+    expectRunAbsent(container, BCN300_RUN_1);
     expect(screen.queryByText("Execution would be admissible")).toBeNull();
     expect(screen.queryByText(N15_A_COMMAND)).toBeNull();
 
@@ -244,6 +319,36 @@ describe("Beacon desktop shell", () => {
       await heldSecond;
     });
     expect(await screen.findByText("Execution would be admissible")).toBeVisible();
+    expect(screen.getByText(/This is not a passing check\./)).toBeVisible();
+    expectRunAbsent(container, BCN300_RUN_1);
+    expectRecordedRun(BCN300_RUN_2);
+    await act(async () => expectNoWcagViolations(container));
+  });
+
+  it("keeps only the repeat Run ID when its confirmed preflight reports a different repository revision", async () => {
+    const user = userEvent.setup();
+    const { counts } = installBcn300Adapter({
+      onPreflight: (attempt, projectId) =>
+        attempt === 1
+          ? undefined
+          : Promise.resolve(bcn300Receipt(projectId, BCN300_RUN_2, N15_A_COMMAND, "verified", 2)),
+    });
+    const { container } = render(<App />);
+    await screen.findByRole("heading", { name: "Briefing" });
+    await openAlphaFromBriefing(user);
+    await user.click(screen.getByRole("button", { name: "Preflight checks" }));
+    expect(await screen.findByText("Execution would be admissible")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Preflight checks" }));
+    expect(await screen.findByText(/Preflight recorded for a different revision/)).toBeVisible();
+    expectRunAbsent(container, BCN300_RUN_1);
+    expectRecordedRun(BCN300_RUN_2);
+    const panel = screen.getByRole("region", { name: "Check preflight" });
+    expect(within(panel).getByRole("status")).toHaveTextContent(BCN300_RUN_2);
+    expect(panel).not.toHaveTextContent("Execution would be admissible");
+    expect(panel).not.toHaveTextContent(N15_A_COMMAND);
+    expect(panel).not.toHaveTextContent(/repository revision [12]\b/i);
+    expect(counts).toEqual({ recentReads: 1, preflightCalls: 2 });
     await act(async () => expectNoWcagViolations(container));
   });
 
@@ -334,6 +439,7 @@ describe("Beacon desktop shell", () => {
     expect(
       await screen.findByText(/Beacon could not read recent Run and Receipt state\./),
     ).toBeVisible();
+    expectRunAbsent(container, BCN300_RUN_1);
     expect(screen.queryByText("No Receipts yet.")).toBeNull();
     expect(counts.recentReads).toBe(2);
 
@@ -508,6 +614,7 @@ describe("Beacon desktop shell", () => {
       expect(screen.getByText("Execution would be admissible")).toBeVisible();
       expect(screen.getByText(N15_B_COMMAND)).toBeVisible();
       expect(screen.queryByText(N15_A_COMMAND)).toBeNull();
+      expectRunAbsent(container, BCN300_RUN_1);
 
       // Workspace-scoped freshness still marks Briefing stale without an implicit read.
       await user.click(screen.getByRole("button", { name: "Briefing" }));
@@ -616,6 +723,7 @@ describe("Beacon desktop shell", () => {
       expect(screen.queryByText("Beacon could not complete that local request.")).toBeNull();
     }
 
+    expectRunAbsent(container, BCN300_RUN_1);
     await user.type(screen.getByLabelText("Password"), "correct horse battery staple");
     await user.click(screen.getByRole("button", { name: "Unlock Beacon" }));
     await screen.findByRole("heading", { name: "Briefing" });
@@ -696,6 +804,7 @@ describe("Beacon desktop shell", () => {
       }
       expect(panel.queryByText("No Receipts yet.")).toBeNull();
       expect(panel.queryByText(/Beacon checked up to/i)).toBeNull();
+      expectRunAbsent(container, BCN300_RUN_1);
       expect(screen.queryByText("Execution would be admissible")).toBeNull();
       expect(screen.queryByText(N15_A_COMMAND)).toBeNull();
       expect(counts.recentReads).toBe(2);
@@ -904,6 +1013,7 @@ describe("Beacon desktop shell", () => {
       const panel = within(screen.getByRole("region", { name: "Recent Receipts" }));
       expect(panel.getByText("No Receipts yet.")).toBeVisible();
       expect(panel.queryByText(/Refresh Receipts to (update|check)/)).toBeNull();
+      expectRunAbsent(container, BCN300_RUN_1);
       expect(screen.queryByText("Execution would be admissible")).toBeNull();
       expect(screen.queryByText("Beacon could not complete that local request.")).toBeNull();
       expect(counts.recentReads).toBe(2);

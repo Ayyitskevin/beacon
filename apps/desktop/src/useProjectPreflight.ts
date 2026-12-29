@@ -6,7 +6,7 @@ type Observation =
   | { kind: "idle" | "pending" | "unknown" }
   | { kind: "recorded"; receipt: PreflightReceipt };
 
-export type PreflightView = Observation | { kind: "other-revision" };
+export type PreflightView = Observation | { kind: "other-revision"; runId: string };
 
 // The adapter validates shape. An identified Run also needs to belong to the
 // requested Project and agree with its own policy snapshot.
@@ -36,7 +36,7 @@ function forDisplay(
   return receipt.charterRevision === project.charter.revision &&
     receipt.repositoryRevision === repository.revision
     ? observation
-    : { kind: "other-revision" };
+    : { kind: "other-revision", runId: receipt.runId };
 }
 
 export function useProjectPreflight(project: ProjectView | null, repository: ProjectRepository | null) {

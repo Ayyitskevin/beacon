@@ -4,9 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import {
   installSampleProject,
   loadSampleProjectStatus,
+  type ProjectRepository,
+  type ProjectView,
   type SampleProjectInstallResult,
   type SampleProjectStatus,
 } from "./session";
+import { charterEditor } from "./projectDrafts";
+import type { Draft } from "./useProjectEditor";
 
 const useStyles = makeStyles({
   card: {
@@ -109,6 +113,7 @@ export function useSampleInstallation(
   }
 
   return {
+    workspaceId,
     begin,
     finish,
     // An empty result can answer only a loss already known when the read
@@ -141,9 +146,16 @@ export type SampleInstallation = ReturnType<typeof useSampleInstallation>;
 export function SampleProject({
   onInstalled,
   installationState,
+  portfolio,
 }: {
   onInstalled?: (projectId: string) => void;
   installationState?: SampleInstallation;
+  portfolio?: {
+    hasProject: ((projectId: string) => boolean) | null;
+    busy: boolean;
+    open: (projectId: string) => void;
+    refresh: () => void;
+  };
 }) {
   const classes = useStyles();
   const [status, setStatus] = useState<SampleProjectStatus | null>(null);
@@ -226,6 +238,10 @@ export function SampleProject({
     // confirms the Project exists, consume this uncertainty just once.
     if (installation) installationState?.recover(installation);
   }, [installation, installationState]);
+  const outsideWorkspace = installation && installationState && installation.workspaceId !== installationState.workspaceId;
+  const hasProject = portfolio?.hasProject;
+  const missing = installation && hasProject && !hasProject(installation.projectId);
+  const waiting = !hasProject || portfolio?.busy || busy || installationState?.pending;
   return (
     <section className={classes.card} aria-labelledby="sample-project-heading">
       <p className={classes.eyebrow}>Optional local proving project</p>
@@ -258,20 +274,116 @@ export function SampleProject({
           </Button>
         </>
       )}
-      {installation && (
+      {outsideWorkspace && (
+        <p role="alert" className={classes.error}>Beacon could not verify the Sample Project in this Workspace.</p>
+      )}
+      {installation && !outsideWorkspace && (
         <>
           <p className={classes.body}>
             Installed as a Supervised Project with two declared checks. Installation itself ran neither check.
           </p>
+          <p className={classes.details}>Project ID <bdi dir="ltr">{installation.projectId}</bdi></p>
           <p className={classes.details}>Revision {installation.baseRevision}</p>
+          {missing && (
+            <p className={classes.body} role="status">
+              The Project list does not contain exactly one match for this installation.
+            </p>
+          )}
+          {portfolio && (
+            <Button
+              className={classes.action}
+              disabled={waiting}
+              disabledFocusable={waiting}
+              onClick={() => {
+                if (waiting) return;
+                if (missing) portfolio.refresh();
+                else portfolio.open(installation.projectId);
+              }}
+            >
+              {missing ? "Refresh Project list" : "Open Sample Project"}
+            </Button>
+          )}
         </>
       )}
-      {resultMessage && <p role="status">{resultMessage}</p>}
+      {resultMessage && !outsideWorkspace && <p role="status">{resultMessage}</p>}
       {failure && (
         <p className={classes.error} role="alert">
           {failure}
         </p>
       )}
+    </section>
+  );
+}
+
+const reopenOutcomes = [
+  "Reopen a completed task by its zero-based index. Change only its state to Open.",
+  "Keep every title, task position and other task state unchanged, even when titles match.",
+  "Reject a missing index or an already-open task without changing the list.",
+];
+
+// Recheck the installation inside this editor. A Project name or a selection
+// remembered from the portfolio cannot establish the current binding.
+export function SampleReopenBrief({
+  project, repository, draft, busy, onApply,
+}: {
+  project: ProjectView;
+  repository: ProjectRepository;
+  draft: Draft<"charter">;
+  busy: boolean;
+  onApply: (outcomes: string) => void;
+}) {
+  const classes = useStyles();
+  const [status, setStatus] = useState<SampleProjectStatus | "unavailable" | null>(null);
+  useEffect(() => {
+    let active = true;
+    void loadSampleProjectStatus().then(
+      (result) => { if (active) setStatus(result); },
+      () => { if (active) setStatus("unavailable"); },
+    );
+    return () => { active = false; };
+  }, []);
+  if (status === "unavailable") {
+    return <p className={classes.body} role="status">Beacon could not verify the optional Sample brief. You can still edit this Charter.</p>;
+  }
+  if (status?.state !== "installed") return null;
+  const sample = status.installation;
+  if (
+    project.id !== sample.projectId || project.workspaceId !== sample.workspaceId ||
+    repository.projectId !== sample.projectId || repository.workspaceId !== sample.workspaceId ||
+    repository.source !== sample.repositoryPath || repository.baseRevision !== sample.baseRevision
+  ) return null;
+
+  const saved = charterEditor(project.charter).fields;
+  const untouched = draft.fields.purpose === saved.purpose &&
+    draft.fields.desiredOutcomes === saved.desiredOutcomes &&
+    draft.fields.constraints === saved.constraints &&
+    draft.fields.prohibitions === saved.prohibitions &&
+    draft.fields.autonomyProfile === saved.autonomyProfile;
+  const outcomes = [...project.charter.desiredOutcomes, ...reopenOutcomes];
+  const canAppend = untouched && outcomes.length <= 20 && new Set(outcomes).size === outcomes.length;
+  return (
+    <section className={classes.card} aria-label="Sample task tracker">
+      {canAppend && (
+        <>
+          <h3 className={classes.heading}>Reopen a completed task</h3>
+          <p className={classes.body}>Keep the current outcomes and add these three. You can edit them before publishing.</p>
+          <ul className={classes.body}>
+            {reopenOutcomes.map((line) => <li key={line}>{line}</li>)}
+          </ul>
+          <Button
+            type="button"
+            className={classes.action}
+            disabled={busy || draft.submitting}
+            onClick={() => onApply(outcomes.join("\n"))}
+          >
+            Draft Reopen brief
+          </Button>
+        </>
+      )}
+      <p className={classes.body}>
+        The tracker keeps tasks in memory. Publishing saves the brief only. Bind a new Repository
+        revision before planning work against the revised Charter.
+      </p>
     </section>
   );
 }

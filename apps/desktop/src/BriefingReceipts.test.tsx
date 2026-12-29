@@ -244,7 +244,7 @@ it("caps displayed receipts at five independently of verified exclusions", async
   const list = screen.getByRole("list", { name: "Recent Receipts" });
   expect(within(list).getAllByRole("listitem")).toHaveLength(5);
   expect(
-    screen.getByText(/Showing the 5 most recent of 6 in this reading\./),
+    screen.getByText(/Showing Receipts 1–5 of 6 in this reading\./),
   ).toBeVisible();
   const reading = screen.getByText(/up to 50 recent Runs/);
   expect(reading.textContent).toContain("found 6 Receipts");
@@ -575,7 +575,7 @@ it.each([
 
     expect(screen.getByRole("status")).toHaveTextContent(notice);
     expect(screen.queryByRole("list", { name: "Recent Receipts" })).toBeNull();
-    expect(screen.queryByText(/Showing the 5 most recent/)).toBeNull();
+    expect(screen.queryByText(/Showing Receipt/)).toBeNull();
     expect(screen.queryByText(/up to 50 recent Runs/)).toBeNull();
     expect(screen.queryByText(/verified but not shown/)).toBeNull();
 
@@ -755,3 +755,389 @@ it.each([
     }
   },
 );
+
+// The execution can start before the preflight and end after it. Each row owns
+// its clocks. The page has no field linking two neighboring Runs.
+const admitted = preflight("28c83674-22c7-43c1-8bd5-86465c46976a", 1_798_549_965_709, "verified");
+const attempt: RecentReceipt = {
+  ...receipt("b9f9bcbb-c30d-4c87-9186-01dbe59ec5f5", 1_798_549_965_706, {
+    kind: "declared_checks",
+    summary: "incomplete",
+  }),
+  endedAtMs: 1_798_549_965_772,
+  recordedAtMs: 1_798_549_965_778,
+};
+
+it("exposes the selected Receipt's identities and clocks without a new read or navigation", async () => {
+  const user = userEvent.setup();
+  const onRefresh = vi.fn();
+  const onOpenProject = vi.fn();
+  const { container } = render(renderReceipts({
+    page: page({ receipts: [admitted, attempt] }), onRefresh, onOpenProject,
+  }));
+  const [first, second] = screen.getAllByRole("listitem");
+  expect(first).toHaveTextContent("Check preflight");
+  expect(second).toHaveTextContent("at least one check has no established outcome");
+  expect(screen.getByText(/most recently started Runs first/i)).toHaveTextContent(/descending Run ID/);
+  expect(second).toHaveTextContent(`Started ${new Date(attempt.startedAtMs).toISOString()}`);
+  const control = within(second).getByTitle(attempt.runId);
+  expect(control).toHaveTextContent("Run b9f9bcbb");
+  const field = (name: string) => within(second).getByText(name).nextElementSibling;
+  expect(field("Run ID")).not.toBeVisible();
+  await user.click(control);
+  expect(control).toHaveFocus();
+  expect(field("Run ID")).toBeVisible();
+  expect(field("Run ID")?.textContent).toBe(attempt.runId);
+  expect(field("Project ID")?.textContent).toBe(attempt.projectId);
+  expect(field("Receipt version")?.textContent).toBe("2");
+  expect(field("Started (UTC)")?.textContent).toBe(new Date(attempt.startedAtMs).toISOString());
+  expect(field("Ended (UTC)")?.textContent).toBe(new Date(attempt.endedAtMs).toISOString());
+  expect(field("Recorded (UTC)")?.textContent).toBe(new Date(attempt.recordedAtMs).toISOString());
+  expect(within(first).getByText(admitted.runId)).not.toBeVisible();
+  await expectNoWcagViolations(container);
+  await user.click(control);
+  expect(field("Run ID")).not.toBeVisible();
+  expect(control).toHaveFocus();
+  expect(onOpenProject).not.toHaveBeenCalled();
+  expect(onRefresh).not.toHaveBeenCalled();
+});
+
+it("distinguishes matching prefixes at equal start times even when Projects share a name", async () => {
+  const user = userEvent.setup();
+  const onOpenProject = vi.fn();
+  const other = {
+    ...admitted,
+    runId: "28c83674-ffff-43c1-8bd5-86465c46976a",
+    projectId: "425da294-b0cb-42a1-8b42-49838f4638d1",
+  };
+  render(renderReceipts({ page: page({ receipts: [other, admitted] }), onOpenProject }));
+  const items = screen.getAllByRole("listitem");
+  for (const [i, value] of [other, admitted].entries()) {
+    const row = within(items[i]);
+    const control = row.getByTitle(value.runId);
+    expect(control).toHaveTextContent(`Run ${value.runId}`);
+    await user.click(control);
+    expect(row.getByText(value.projectId)).toBeVisible();
+    expect(row.getByText("Receipt version").nextElementSibling).toHaveTextContent("1");
+    const open = row.getByRole("button", { name: "Open Task tracker Project" });
+    expect(open).toHaveAccessibleDescription(expect.stringContaining(value.runId));
+    await user.click(open);
+    expect(onOpenProject).toHaveBeenLastCalledWith(value.projectId);
+  }
+});
+
+it.each([
+  { reason: "stale", change: { freshness: "preflight_recorded" as const } },
+  { reason: "failed", change: { failure: "Could not read." } },
+  { reason: "loading", change: { loading: true } },
+  { reason: "removed", change: { page: page({ receipts: [admitted] }) } },
+])("retires an expanded row when the reading is $reason", async ({ reason, change }) => {
+  const user = userEvent.setup();
+  const base = { page: page({ receipts: [admitted, attempt] }) };
+  const { rerender } = render(renderReceipts(base));
+  const control = screen.getByTitle(attempt.runId);
+  await user.click(control);
+  rerender(renderReceipts({ ...base, disabled: true }));
+  expect(control).toHaveFocus();
+  expect(screen.getByText(attempt.runId)).toBeVisible();
+  rerender(renderReceipts({ ...base, ...change }));
+  expect(screen.queryByText(attempt.runId)).toBeNull();
+  if (reason !== "loading") {
+    expect(screen.getByRole("button", { name: "Refresh Receipts" })).toHaveFocus();
+  }
+  rerender(renderReceipts(base));
+  expect(screen.getByText(attempt.runId)).not.toBeVisible();
+});
+
+it("does not take focus from a surviving control when a neighboring disclosure disappears", async () => {
+  const user = userEvent.setup();
+  const { rerender } = render(renderReceipts({ page: page({ receipts: [admitted, attempt] }) }));
+  await user.click(screen.getByTitle(attempt.runId));
+  const other = screen.getByTitle(admitted.runId);
+  other.focus();
+  rerender(renderReceipts({ page: page({ receipts: [admitted] }) }));
+  expect(other).toHaveFocus();
+});
+
+it("keeps hidden Receipts distinct from excluded Runs and unknown older outcomes", async () => {
+  const six = Array.from({ length: 6 }, (_, i) =>
+    preflight(`${6 - i}aaaaaaa-1111-4111-8111-111111111111`, 60 - i, "verified"),
+  );
+  const { rerender } = render(renderReceipts({ page: page({ receipts: six }) }));
+  expect(screen.queryByTitle(six[5].runId)).toBeNull();
+  expect(screen.queryByText(six[5].runId)).toBeNull();
+  expect(screen.getAllByText("Receipt version")).toHaveLength(5);
+  const reading = screen.getByText(/up to 50 recent Runs/);
+  expect(reading).not.toHaveTextContent(/unknown|excluded|older/i);
+  rerender(renderReceipts({ page: page({
+    receipts: six,
+    runsVerifiedExcludedInWindow: 1,
+    runWindowApplied: 7,
+    moreRunsExist: true,
+  }) }));
+  const counts = screen.getByText(/up to 7 recent Runs/);
+  expect(counts).toHaveTextContent(/its outcome is unknown here/i);
+  expect(counts).toHaveTextContent(/Older Runs exist. Their outcomes are unknown here/i);
+  rerender(renderReceipts({ page: page({ runsVerifiedExcludedInWindow: 2 }) }));
+  expect(screen.getByText(/up to 50 recent Runs/)).toHaveTextContent(/their outcomes are unknown here/i);
+});
+
+it("uses the full ID when even a hidden Receipt shares the prefix in a different case", () => {
+  const six = Array.from({ length: 6 }, (_, i) =>
+    preflight(`${6 - i}aaaaaaa-1111-4111-8111-111111111111`, 60 - i, "verified"),
+  );
+  six[5].runId = "6AAAAAAA-2222-4222-8222-222222222222";
+  render(renderReceipts({ page: page({ receipts: six }) }));
+  expect(screen.getByTitle(six[0].runId)).toHaveTextContent(`Run ${six[0].runId}`);
+  expect(screen.queryByTitle(six[5].runId)).toBeNull();
+  expect(screen.getByTitle(six[1].runId)).toHaveTextContent(/^Receipt details · Run 5aaaaaaa$/);
+});
+
+function readingWith(count: number) {
+  return page({
+    receipts: Array.from({ length: count }, (_, index) =>
+      preflight(`${String(index).padStart(8, "0")}-3333-4333-8333-333333333333`, 500 - index, "verified"),
+    ),
+  });
+}
+
+it.each([0, 5])("omits Receipt navigation for %i results even when older Runs exist", (count) => {
+  const reading = { ...readingWith(count), moreRunsExist: true, runsUnconfirmedInWindow: 50 - count };
+  render(renderReceipts({ page: reading }));
+  expect(screen.queryByRole("button", { name: /^(Newer|Older) Receipts/ })).toBeNull();
+  expect(screen.getByText(/Older Runs exist. Their outcomes are unknown here/)).toBeVisible();
+});
+
+it.each([6, 10, 11, 50])("browses exactly %i Receipts by keyboard without another read", async (count) => {
+  const user = userEvent.setup();
+  const reading = readingWith(count);
+  const onRefresh = vi.fn();
+  const { container } = render(renderReceipts({ page: reading, onRefresh }));
+  const older = screen.getByRole("button", { name: "Older Receipts" });
+  const newer = screen.getByRole("button", { name: "Newer Receipts" });
+  const range = screen.getByRole("status");
+  const visibleRuns = () => screen.getAllByRole("listitem")
+    .map((row) => within(row).getByTitle(/./).title);
+
+  expect(newer).toHaveAttribute("aria-disabled", "true");
+  await user.click(newer);
+  expect(range).toHaveTextContent(`Showing Receipts 1–5 of ${count} in this reading.`);
+  older.focus();
+  const seen = visibleRuns();
+  while (seen.length < count) {
+    await user.keyboard("{Enter}");
+    expect(older).toHaveFocus();
+    const group = visibleRuns();
+    expect(group).toEqual(reading.receipts.slice(seen.length, seen.length + 5).map((r) => r.runId));
+    seen.push(...group);
+  }
+  expect(seen).toEqual(reading.receipts.map((r) => r.runId));
+  expect(older).toHaveAttribute("aria-disabled", "true");
+  await user.keyboard(" ");
+  expect(range).toHaveTextContent(count % 5 === 1
+    ? `Showing Receipt ${count} of ${count} in this reading.`
+    : `Showing Receipts ${count - 4}–${count} of ${count} in this reading.`);
+  await expectNoWcagViolations(container);
+  await user.tab({ shift: true });
+  expect(newer).toHaveFocus();
+  for (let remaining = count; remaining > 5; remaining -= 5) {
+    await user.keyboard(" ");
+    expect(newer).toHaveFocus();
+  }
+  expect(visibleRuns()).toEqual(seen.slice(0, 5));
+  expect(onRefresh).not.toHaveBeenCalled();
+});
+
+it("keeps colliding IDs distinct across pages and closes details on return", async () => {
+  const user = userEvent.setup();
+  const first = "abcdefab-1111-4111-8111-111111111111";
+  const last = "ABCDEFAB-2222-4222-8222-222222222222";
+  const reading = page({
+    receipts: [execution(first, 600, "completed"), ...readingWith(4).receipts, preflight(last, 1, "verified")],
+    runsVerifiedExcludedInWindow: 42, runsInFlightInWindow: 1, runsUnconfirmedInWindow: 1,
+    moreRunsExist: true,
+  });
+  render(renderReceipts({ page: reading }));
+  const totals = screen.getByText(/found 6 Receipts/);
+  const initial = totals.textContent;
+  expect(totals).toHaveTextContent(/42 recent Runs are verified/);
+  expect(totals).toHaveTextContent(/Older Runs exist. Their outcomes are unknown here/);
+  expect(screen.getByTitle(first)).toHaveTextContent(first);
+  await user.click(screen.getByTitle(first));
+  expect(screen.getByText(first)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Older Receipts" }));
+  expect(screen.queryByTitle(first)).toBeNull();
+  expect(screen.getByTitle(last)).toHaveTextContent(last);
+  expect(screen.getByText(/found 6 Receipts/).textContent).toBe(initial);
+  await user.click(screen.getByRole("button", { name: "Newer Receipts" }));
+  expect(screen.getByText(first)).not.toBeVisible();
+});
+
+it("prevents disabled navigation and resets on a replacement reading, even at equal length", async () => {
+  const user = userEvent.setup();
+  const reading = readingWith(11);
+  const { rerender } = render(renderReceipts({ page: reading }));
+  const older = screen.getByRole("button", { name: "Older Receipts" });
+  await user.click(older);
+  rerender(renderReceipts({ page: reading, disabled: true }));
+  const newer = screen.getByRole("button", { name: "Newer Receipts" });
+  expect(older).toHaveAttribute("aria-disabled", "true");
+  expect(newer).toHaveAttribute("aria-disabled", "true");
+  await user.click(older);
+  expect(screen.getByRole("status")).toHaveTextContent(/6–10 of 11/);
+  await user.click(newer);
+  expect(screen.getByRole("status")).toHaveTextContent(/6–10 of 11/);
+  rerender(renderReceipts({ page: { ...reading } }));
+  expect(screen.getByRole("status")).toHaveTextContent(/1–5 of 11/);
+  older.focus();
+  rerender(renderReceipts({ page: readingWith(5) }));
+  expect(screen.getByRole("button", { name: "Refresh Receipts" })).toHaveFocus();
+});
+
+it.each([{ loading: true }, { failure: "Unavailable" }, { freshness: "preflight_unknown" as const }])(
+  "drops Receipt navigation when the reading is unavailable (%o)", async (change) => {
+    const user = userEvent.setup();
+    const reading = readingWith(6);
+    const { rerender } = render(renderReceipts({ page: reading }));
+    await user.click(screen.getByRole("button", { name: "Older Receipts" }));
+    rerender(renderReceipts({ page: reading, ...change }));
+    expect(screen.queryByRole("button", { name: /^(Newer|Older) Receipts/ })).toBeNull();
+    expect(screen.queryByRole("list")).toBeNull();
+    rerender(renderReceipts({ page: reading }));
+    expect(screen.getByRole("status")).toHaveTextContent(/1–5 of 6/);
+  },
+);
+
+const findRun = "Find Receipt by Run ID";
+const noMatch = "No Receipt for that Run in this reading. Its outcome is unknown here.";
+
+async function runField(user: ReturnType<typeof userEvent.setup>) {
+  const summary = screen.getByText(findRun);
+  if (!summary.closest("details")?.open) await user.click(summary);
+  const input = screen.getByRole("searchbox", { name: "Full Run ID" });
+  expect(input).toBeVisible();
+  return input;
+}
+
+it("opens the exact Run across pages and can find it again after closing its details", async () => {
+  const user = userEvent.setup();
+  const reading = readingWith(13);
+  const target = "ABCDEFAB-2222-4222-8222-222222222222";
+  reading.receipts[1].runId = "abcdefab-1111-4111-8111-111111111111";
+  reading.receipts[7].runId = target;
+  const props = { page: reading, onRefresh: vi.fn(), onOpenProject: vi.fn() };
+  const { container, rerender } = render(renderReceipts(props));
+  const totals = screen.getByText(/found 13 Receipts/).textContent;
+  expect(screen.getByText(findRun).closest("details")).not.toHaveAttribute("open");
+  expect(screen.queryByTitle(target)).toBeNull();
+  const input = await runField(user);
+  await user.click(input);
+  await user.paste(`  ${target.toLowerCase()}  `);
+  await user.keyboard("{Enter}");
+
+  const rows = screen.getAllByRole("listitem");
+  expect(rows.map((row) => within(row).getByTitle(/./).title))
+    .toEqual(reading.receipts.slice(5, 10).map((row) => row.runId));
+  expect(screen.getByText(/Showing Receipts 6–10 of 13/)).toBeVisible();
+  expect(screen.getByText(/found 13 Receipts/).textContent).toBe(totals);
+  const control = within(rows[2]).getByTitle(target);
+  expect(control).toHaveFocus();
+  expect(within(rows[2]).getByText(target)).toBeVisible();
+  await user.click(control);
+  expect(within(rows[2]).getByText(target)).not.toBeVisible();
+  const again = await runField(user);
+  await user.clear(again);
+  await user.paste(target);
+  await user.click(screen.getByRole("button", { name: "Find Receipt" }));
+  expect(screen.getByTitle(target)).toHaveFocus();
+  expect(within(screen.getAllByRole("listitem")[2]).getByText(target)).toBeVisible();
+  await expectNoWcagViolations(container);
+
+  const older = screen.getByRole("button", { name: "Older Receipts" });
+  older.focus();
+  rerender(renderReceipts(props));
+  expect(older).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(screen.getByText(/Showing Receipts 11–13 of 13/)).toBeVisible();
+  expect(props.onRefresh).not.toHaveBeenCalled();
+  expect(props.onOpenProject).not.toHaveBeenCalled();
+});
+
+it("rejects partial, malformed and overlong input and keeps a miss on the current page", async () => {
+  const user = userEvent.setup();
+  const reading = readingWith(6);
+  const first = reading.receipts[0];
+  reading.runsUnconfirmedInWindow = 44;
+  reading.moreRunsExist = true;
+  const onRefresh = vi.fn();
+  const { container } = render(renderReceipts({ page: reading, onRefresh }));
+  await user.click(screen.getByRole("button", { name: "Older Receipts" }));
+  const input = await runField(user);
+  for (const bad of [first.runId.slice(0, 8), first.runId.replace("-", "!"), first.runId + "0"]) {
+    await user.clear(input);
+    await user.paste(bad);
+    expect(input).toHaveValue(bad);
+    await user.keyboard("{Enter}");
+    expect(screen.getByText(/Enter a full Run ID/i)).toBeVisible();
+    expect(screen.queryByTitle(first.runId)).toBeNull();
+  }
+  await user.clear(input);
+  await user.paste(first.projectId);
+  await user.keyboard("{Enter}");
+  expect(screen.getByText(noMatch)).toBeVisible();
+  expect(screen.getByText(/Showing Receipt 6 of 6/)).toBeVisible();
+  expect(screen.getByText(/44 ended without a Receipt/)).toHaveTextContent(/Older Runs exist/);
+  expect(screen.getByText(reading.receipts[5].runId)).not.toBeVisible();
+  expect(onRefresh).not.toHaveBeenCalled();
+  await expectNoWcagViolations(container);
+});
+
+it("refuses a second full ID differing only by case, even when that row is off the page", async () => {
+  const user = userEvent.setup();
+  const reading = readingWith(6);
+  reading.receipts[0].runId = admitted.runId;
+  reading.receipts[5].runId = admitted.runId.toUpperCase();
+  render(renderReceipts({ page: reading }));
+  await user.click(await runField(user));
+  await user.paste(admitted.runId);
+  await user.keyboard("{Enter}");
+  expect(screen.getByText(/More than one Receipt/i)).toHaveTextContent(/unknown/i);
+  expect(screen.getByText(admitted.runId)).not.toBeVisible();
+  expect(screen.queryByTitle(reading.receipts[5].runId)).toBeNull();
+});
+
+it("does not jump to a matching Receipt while work disables the panel", async () => {
+  const user = userEvent.setup();
+  const reading = readingWith(6);
+  const target = reading.receipts[5].runId;
+  const { rerender } = render(renderReceipts({ page: reading }));
+  await user.click(await runField(user));
+  await user.paste(target);
+  rerender(renderReceipts({ page: reading, disabled: true }));
+  const find = screen.getByRole("button", { name: "Find Receipt" });
+  expect(find).toBeDisabled();
+  await user.keyboard("{Enter}");
+  await user.click(find);
+  rerender(renderReceipts({ page: reading }));
+  expect(screen.queryByTitle(target)).toBeNull();
+});
+
+it.each([
+  { loading: true }, { failure: "Unavailable" }, { freshness: "preflight_unknown" as const },
+  { page: page() }, { page: null }, { page: readingWith(1) },
+])("forgets the Receipt query and miss when the reading changes (%o)", async (change) => {
+  const user = userEvent.setup();
+  const reading = readingWith(1);
+  const { rerender } = render(renderReceipts({ page: reading }));
+  await user.click(await runField(user));
+  await user.paste(attempt.runId);
+  await user.keyboard("{Enter}");
+  expect(screen.getByText(noMatch)).toBeVisible();
+  rerender(renderReceipts({ page: reading, ...change }));
+  expect(screen.queryByText(noMatch)).toBeNull();
+  if ("page" in change && change.page?.receipts.length) expect(await runField(user)).toHaveValue("");
+  else expect(screen.queryByText(findRun)).toBeNull();
+  rerender(renderReceipts({ page: reading }));
+  expect(await runField(user)).toHaveValue("");
+  expect(screen.queryByText(noMatch)).toBeNull();
+});

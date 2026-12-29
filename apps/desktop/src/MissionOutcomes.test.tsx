@@ -230,6 +230,171 @@ function stubClipboard(writeText: unknown): void {
 const CLIPBOARD_FALLBACK =
   "Beacon could not copy the Markdown.\u0020You can select and copy the displayed document.";
 
+const selectedExport = documentFor(2);
+it.each([
+  ["version", { publicationVersion: 1 }],
+  ["publication count", { publicationVersionCount: 2 ** 32 }],
+  ["empty document", { bytes: [] }],
+  ["oversized document", { bytes: new Array(1_048_577).fill(65) }],
+  ["Artifact digest", { digest: { ...selectedExport.digest, value: first } }],
+  ["algorithm", { digest: { ...selectedExport.digest, algorithm: "sha512" } }],
+  ["canonicalizer", { digest: { ...selectedExport.digest, canonicalizer: "beacon.raw.v1" } }],
+  ["media type", { mediaType: "text/plain; charset=utf-8" }],
+  ["UTF-8", { bytes: [...selectedExport.bytes, 0xc3, 0x28] }],
+] as const)("Published selection refuses invalid %s and retries only version 2", async (_field, changed) => {
+  const user = userEvent.setup();
+  const write = vi.fn();
+  stubClipboard(write);
+  mockOutcomeInvoke(async (command) => {
+    if (command === "mission_publications") return publications;
+    if (command === "outcome_document") return { ...selectedExport, ...changed };
+    throw new Error("Unexpected command");
+  });
+  const { container } = render(<MissionOutcomes missionId={missionId} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Beacon could not verify the document for version 2.");
+  expect(screen.getByRole("button", { name: "Show version 2" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.queryByLabelText("Outcome Document")).toBeNull();
+  expect(screen.queryByText(/The corrected document/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy Markdown" })).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+  await expectNoWcagViolations(container);
+  invokeMock.mockResolvedValueOnce(selectedExport);
+  await user.click(screen.getByRole("button", { name: "Retry version 2" }));
+  expect((await screen.findByLabelText("Outcome Document")).textContent).toBe(versionTwoText);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(invokeMock.mock.calls).toEqual([
+    ["list_mission_outcome_candidates", { missionId, afterManifestDigest: null }],
+    ["mission_publications", { missionId }],
+    ["outcome_document", { missionId, version: 2 }],
+    ["outcome_document", { missionId, version: 2 }],
+  ]);
+});
+
+it("Published selection refuses duplicate publication identities even with different UUID casing", async () => {
+  const id = "aaaaaaaa-4444-4444-8444-444444444444";
+  mockOutcomeInvoke(async (command) => {
+    if (command === "mission_publications") return [
+      { ...publications[0], publicationId: id },
+      { ...publications[1], publicationId: id.toUpperCase() },
+    ];
+    throw new Error("Unexpected command");
+  });
+  render(<MissionOutcomes missionId={missionId} />);
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Retry publication history" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Show version 2" })).toBeNull();
+  expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([
+    "list_mission_outcome_candidates", "mission_publications",
+  ]);
+});
+
+it("Published selection rejects a count below history but preserves older Markdown and its BOM when history grows", async () => {
+  const user = userEvent.setup();
+  const write = vi.fn().mockResolvedValue(undefined);
+  stubClipboard(write);
+  const { container } = render(<MissionOutcomes missionId={missionId} />);
+  await screen.findByLabelText("Outcome Document");
+  // Count 1 is legal for this version alone, but version 2 was already observed.
+  invokeMock.mockResolvedValueOnce({ ...documentFor(1), publicationVersionCount: 1 });
+  await user.click(screen.getByRole("button", { name: "Show version 1" }));
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByLabelText("Outcome Document")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy Markdown" })).toBeNull();
+  invokeMock.mockResolvedValueOnce({
+    ...documentFor(1), publicationVersionCount: 3, bytes: [0xef, 0xbb, 0xbf, ...bytesOf(copyOldSource)],
+  });
+  await user.click(screen.getByRole("button", { name: "Retry version 1" }));
+  expect((await screen.findByLabelText("Outcome Document")).textContent).toBe("\ufeff" + copyOldExpected);
+  expect(screen.getByRole("button", { name: "Show version 1" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.queryByRole("row", { name: /\(current\)/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Load latest publication" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
+  expect(write.mock.calls).toEqual([["\ufeff" + copyOldExpected]]);
+  expect(invokeMock.mock.calls.slice(2)).toEqual([2, 1, 1].map((version) =>
+    ["outcome_document", { missionId, version }],
+  ));
+  await expectNoWcagViolations(container);
+});
+
+it("Published selection retires a pending export without requesting its version for the next Mission", async () => {
+  const nextMission = "33333333-3333-4333-8333-333333333333";
+  let release!: (value: unknown) => void;
+  const pending = new Promise((resolve) => { release = resolve; });
+  mockOutcomeInvoke(async (command, args) => {
+    if (command === "mission_publications") return (args as { missionId: string }).missionId === missionId ? publications : [];
+    if (command === "outcome_document") return pending;
+    throw new Error("Unexpected command");
+  });
+  const view = render(<MissionOutcomes missionId={missionId} />);
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("outcome_document", { missionId, version: 2 }));
+  view.rerender(<MissionOutcomes missionId={nextMission} />);
+  await screen.findByText("This Mission has no published Outcome.");
+  await act(async () => release({ ...selectedExport, publicationVersionCount: 3 }));
+  expect(screen.queryByLabelText("Outcome Document")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Load latest publication" })).toBeNull();
+  expect(invokeMock.mock.calls.filter(([command]) => command === "outcome_document")).toEqual([
+    ["outcome_document", { missionId, version: 2 }],
+  ]);
+  await expectNoWcagViolations(view.container);
+});
+
+it("Published selection requires unchanged history through retries before opening the appended version", async () => {
+  const user = userEvent.setup();
+  const newest = {
+    publicationId: "77777777-7777-4777-8777-777777777777", publicationVersion: 3,
+    candidateArtifactDigest: "e".repeat(64), evaluationDigest: "f".repeat(64), isCurrent: true,
+  };
+  const previous = { ...publications[0], isCurrent: false };
+  const appended = [newest, previous, publications[1]];
+  const contradictions = [
+    publications,
+    [newest, { ...previous, evaluationDigest: firstEvaluation }, publications[1]],
+    [newest, previous, { ...publications[1], candidateArtifactDigest: second }],
+    [newest, previous, { ...publications[1], publicationId: "88888888-8888-4888-8888-888888888888" }],
+  ];
+  const candidate = {
+    missionId, manifestId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    appendixRequest: "include", appendixMode: "included",
+    manifestDigest: { algorithm: "sha256", canonicalizer: "beacon.outcome.manifest.v2", value: first },
+    candidateArtifactDigest: selectedExport.digest,
+    candidateContentDigest: { algorithm: "sha256", canonicalizer: "beacon.raw.v1", value: firstEvaluation },
+    candidateContentBytes: 11, mediaType: selectedExport.mediaType,
+  };
+  invokeMock.mockResolvedValueOnce({ candidates: [candidate], nextAfterManifestDigest: null })
+    .mockResolvedValueOnce(publications)
+    .mockResolvedValueOnce({ ...selectedExport, publicationVersionCount: 3 });
+  const { container } = render(<MissionOutcomes missionId={missionId} />);
+  expect((await screen.findByLabelText("Outcome Document")).textContent).toBe(versionTwoText);
+  const select = screen.getByRole("button", { name: /Select candidate/ });
+  await user.click(select);
+  expect(invokeMock).toHaveBeenCalledTimes(3);
+  let load = screen.getByRole("button", { name: "Load latest publication" });
+  for (const rows of contradictions) {
+    invokeMock.mockResolvedValueOnce(rows);
+    await user.click(load);
+    expect(await screen.findByRole("alert")).toBeVisible();
+    load = screen.getByRole("button", { name: "Retry publication history" });
+    expect(select).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: "Show version 3" })).toBeNull();
+  }
+  invokeMock.mockResolvedValueOnce(appended).mockResolvedValueOnce({
+    ...documentFor(3), publicationVersionCount: 3, bytes: bytesOf("# Third publication\n"),
+    digest: { ...selectedExport.digest, value: newest.candidateArtifactDigest },
+  });
+  await user.click(load);
+  expect(await screen.findByRole("row", { name: /3 \(current\)/ })).toBeVisible();
+  expect((await screen.findByLabelText("Outcome Document")).textContent).toBe("# Third publication\n");
+  expect(screen.queryByRole("button", { name: "Load latest publication" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(select).toBeInTheDocument();
+  expect(select).toHaveAttribute("aria-pressed", "true");
+  expect(invokeMock.mock.calls.slice(3)).toEqual([
+    ...Array(contradictions.length + 1).fill(["mission_publications", { missionId }]),
+    ["outcome_document", { missionId, version: 3 }],
+  ]);
+  await expectNoWcagViolations(container);
+});
+
 it("copies the exact stored bytes of the selected version, not the current one", async () => {
   mockCopyFixtures();
   const written: string[] = [];

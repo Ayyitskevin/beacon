@@ -9,11 +9,12 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import type { FormEvent } from "react";
+import { type FormEvent, useId, useRef, useState } from "react";
 
-import type { ProjectRepository, RepositoryDraft, RepositorySourceKind } from "./session";
+import type { DeclaredCheck, ProjectRepository, RepositoryDraft, RepositorySourceKind } from "./session";
+import { argumentCount, commandText } from "./declaredCommand";
 import { CharterDraftNotice } from "./CharterDraftNotice";
-import type { CheckRow } from "./projectDrafts";
+import type { CheckRow, RepositoryInput } from "./projectDrafts";
 import type { Draft } from "./useProjectEditor";
 
 const useStyles = makeStyles({
@@ -51,6 +52,18 @@ const useStyles = makeStyles({
   },
   summaryHeading: { margin: 0, fontWeight: tokens.fontWeightSemibold },
   summaryDetail: { margin: 0, color: tokens.colorNeutralForeground2, wordBreak: "break-word" },
+  declaredList: {
+    listStyleType: "none",
+    margin: 0,
+    padding: 0,
+    "& li": { marginTop: tokens.spacingVerticalS },
+  },
+  command: {
+    fontFamily: tokens.fontFamilyMonospace,
+    fontSize: tokens.fontSizeBase200,
+    overflowWrap: "anywhere",
+    whiteSpace: "pre-wrap",
+  },
   form: {
     display: "grid",
     rowGap: tokens.spacingVerticalL,
@@ -64,7 +77,16 @@ const useStyles = makeStyles({
     ...shorthands.borderTop(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
   },
   actions: { display: "flex", columnGap: tokens.spacingHorizontalS },
+  review: { display: "grid", rowGap: tokens.spacingVerticalS, overflowWrap: "anywhere" },
   history: { marginTop: tokens.spacingVerticalL },
+  historyRow: {
+    display: "flex",
+    columnGap: tokens.spacingHorizontalM,
+    rowGap: tokens.spacingVerticalXS,
+    flexWrap: "wrap",
+    alignItems: "center",
+    marginBottom: tokens.spacingVerticalS,
+  },
   historySummary: {
     cursor: "pointer",
     fontWeight: tokens.fontWeightSemibold,
@@ -121,47 +143,9 @@ export function ProjectRepositorySection({
             planning work against it.
           </p>
         )}
-        <div className={classes.summary} aria-label="Repository binding">
-          <div>
-            <p className={classes.summaryHeading}>{sourceKindLabel(saved.sourceKind)} source</p>
-            <p className={classes.summaryDetail}>{saved.source}</p>
-          </div>
-          <div>
-            <p className={classes.summaryHeading}>Pinned base revision</p>
-            <p className={classes.summaryDetail}>{saved.baseRevision}</p>
-          </div>
-          <div>
-            <p className={classes.summaryHeading}>Declared checks</p>
-            <p className={classes.summaryDetail}>
-              {saved.declaredChecks
-                .map(
-                  (check) =>
-                    `${check.name}: ${check.argv.join(" ")} (in ${check.workingDirectory})`,
-                )
-                .join(" · ")}
-            </p>
-          </div>
-          <div>
-            <p className={classes.summaryHeading}>Check results</p>
-            <p className={classes.summaryDetail}>{declarationBoundary}</p>
-          </div>
-        </div>
+        <BindingDetails saved={saved} label="Repository binding" />
         {history !== null && history.length > 0 && (
-          <details className={classes.history}>
-            <summary className={classes.historySummary}>
-              {history.length} preserved Repository{" "}
-              {history.length === 1 ? "revision" : "revisions"}
-            </summary>
-            <ol>
-              {[...history].reverse().map((revision) => (
-                <li key={revision.revision}>
-                  Revision {revision.revision} · Charter revision {revision.charterRevision} ·{" "}
-                  {revision.baseRevision.slice(0, 7)}
-                  {revision.revision === saved.revision ? " (current)" : ""}
-                </li>
-              ))}
-            </ol>
-          </details>
+          <RepositoryHistory key={projectId} history={history} saved={saved} />
         )}
       </>
     );
@@ -203,6 +187,8 @@ export function ProjectRepositorySection({
             key={projectId}
             draft={draft}
             nextRevision={nextRevision}
+            saved={repository?.projectId === projectId && repository.revision === composerBaseRevision
+              ? repository : null}
             busy={busy}
             onCancel={onCancel}
             onSubmit={onSubmit}
@@ -218,8 +204,104 @@ export function ProjectRepositorySection({
   );
 }
 
+function BindingDetails({ saved, label }: { saved: ProjectRepository; label: string }) {
+  const classes = useStyles();
+  return (
+    <div className={classes.summary} aria-label={label}>
+      <div>
+        <p className={classes.summaryHeading}>{sourceKindLabel(saved.sourceKind)} source</p>
+        <p className={classes.command}>{commandText([saved.source])}</p>
+      </div>
+      <div>
+        <p className={classes.summaryHeading}>Pinned base revision</p>
+        <p className={classes.summaryDetail}>{saved.baseRevision}</p>
+      </div>
+      <div>
+        <p className={classes.summaryHeading}>Declared checks</p>
+        <ul className={classes.declaredList}>
+          {saved.declaredChecks.map((check) => (
+            <li key={check.name}>
+              <code className={classes.command}>{check.name}: {commandText(check.argv)}</code>
+              <p className={classes.summaryDetail}>
+                {argumentCount(check.argv)} · Working directory:{" "}
+                <span className={classes.command}>{commandText([check.workingDirectory])}</span>
+              </p>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div>
+        <p className={classes.summaryHeading}>Check results</p>
+        <p className={classes.summaryDetail}>{declarationBoundary}</p>
+      </div>
+    </div>
+  );
+}
+
+function RepositoryHistory({ history, saved }: {
+  history: ProjectRepository[];
+  saved: ProjectRepository;
+}) {
+  const classes = useStyles();
+  const panel = useId();
+  // An earlier revision belongs to one loaded history. A later save can fill
+  // a gap or replace that history without switching the selected Project.
+  const [selection, setSelection] = useState<{
+    history: ProjectRepository[];
+    revision: number;
+  } | null>(null);
+  const selected = selection?.history === history ? selection.revision : null;
+
+  return (
+    <details
+      className={classes.history}
+      onToggle={(event) => { if (!event.currentTarget.open) setSelection(null); }}
+    >
+      <summary className={classes.historySummary}>
+        {history.length} preserved Repository {history.length === 1 ? "revision" : "revisions"}
+      </summary>
+      <ol>
+        {[...history].reverse().map((entry) => {
+          const current = entry.revision === saved.revision;
+          const revision = current ? saved : entry;
+          const number = revision.revision;
+          const expanded = !current && number === selected;
+          return (
+            <li key={number}>
+              <div className={classes.historyRow}>
+                <span>
+                  Revision {number} · Charter revision {revision.charterRevision} ·{" "}
+                  {revision.baseRevision.slice(0, 7)}
+                  {current ? " (current)" : ""}
+                </span>
+                {number < saved.revision && (
+                  <Button
+                    size="small"
+                    aria-expanded={expanded}
+                    aria-controls={expanded ? panel : undefined}
+                    onClick={() => setSelection(expanded ? null : { history, revision: number })}
+                  >
+                    {expanded ? "Hide" : "Inspect"} revision {number}
+                  </Button>
+                )}
+              </div>
+              {expanded && (
+                <div id={panel} role="group" aria-label={`Saved declarations for revision ${number}`}>
+                  <p className={classes.summaryHeading}>Saved declarations · revision {number}</p>
+                  <BindingDetails saved={revision} label={`Earlier binding ${number}`} />
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </details>
+  );
+}
+
 function ProjectRepositoryComposer({
   draft,
+  saved,
   nextRevision,
   busy,
   onCancel,
@@ -227,6 +309,7 @@ function ProjectRepositoryComposer({
   charterRevision,
 }: {
   draft: Draft<"repository">;
+  saved: ProjectRepository | null;
   nextRevision: number;
   busy: boolean;
   onCancel: () => void;
@@ -242,21 +325,26 @@ function ProjectRepositoryComposer({
     setCheckRows(checkRows.map((row, position) => (position === index ? { ...row, ...patch } : row)));
   }
 
+  // Compare the exact trimmed, sorted payload that the Operator can submit.
+  const declaration: RepositoryDraft | null = isSubmittable(source, baseRevision, checkRows)
+    ? {
+        sourceKind,
+        source: pathValue(source),
+        baseRevision: baseRevision.trim(),
+        declaredChecks: [...checkRows]
+          .map((row) => ({
+            name: row.name.trim(),
+            argv: argumentsOf(row.argumentsText),
+            workingDirectory: pathValue(row.workingDirectory),
+          }))
+          .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0)),
+      }
+    : null;
+
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (busy || changed || !isSubmittable(source, baseRevision, checkRows)) return;
-    onSubmit({
-      sourceKind,
-      source: source.trim(),
-      baseRevision: baseRevision.trim(),
-      declaredChecks: [...checkRows]
-        .map((row) => ({
-          name: row.name.trim(),
-          argv: argumentsOf(row.argumentsText),
-          workingDirectory: row.workingDirectory.trim(),
-        }))
-        .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0)),
-    });
+    if (busy || changed || !declaration) return;
+    onSubmit(declaration);
   }
 
   return (
@@ -272,7 +360,7 @@ function ProjectRepositoryComposer({
         <RadioGroup
           aria-label="Source kind"
           value={sourceKind}
-          disabled={busy}
+          disabled={busy || typeof source !== "string"}
           onChange={(_, data) => {
             draft.onEdited({ sourceKind: data.value as RepositorySourceKind });
           }}
@@ -281,17 +369,12 @@ function ProjectRepositoryComposer({
             <Radio key={choice.value} value={choice.value} label={choice.label} />
           ))}
         </RadioGroup>
-        <Field label="Repository source" required>
-          <Input
-            aria-label="Repository source"
-            value={source}
-            disabled={busy}
-            required
-            onChange={(_, data) => {
-              draft.onEdited({ source: data.value });
-            }}
-          />
-        </Field>
+        <RepositoryField
+          label="Repository source"
+          value={source}
+          busy={busy}
+          onChange={(value) => draft.onEdited({ source: value })}
+        />
         <Field label="Pinned base revision" required>
           <Input
             aria-label="Pinned base revision"
@@ -323,24 +406,19 @@ function ProjectRepositoryComposer({
                 onChange={(_, data) => updateRow(index, { name: data.value })}
               />
             </Field>
-            <Field label={`Check ${index + 1} arguments`} required>
-              <Textarea
-                aria-label={`Check ${index + 1} arguments`}
-                value={row.argumentsText}
-                disabled={busy}
-                required
-                onChange={(_, data) => updateRow(index, { argumentsText: data.value })}
-              />
-            </Field>
-            <Field label={`Check ${index + 1} working directory`} required>
-              <Input
-                aria-label={`Check ${index + 1} working directory`}
-                value={row.workingDirectory}
-                disabled={busy}
-                required
-                onChange={(_, data) => updateRow(index, { workingDirectory: data.value })}
-              />
-            </Field>
+            <RepositoryField
+              label={`Check ${index + 1} arguments`}
+              value={row.argumentsText}
+              busy={busy}
+              multiline
+              onChange={(value) => updateRow(index, { argumentsText: value })}
+            />
+            <RepositoryField
+              label={`Check ${index + 1} working directory`}
+              value={row.workingDirectory}
+              busy={busy}
+              onChange={(value) => updateRow(index, { workingDirectory: value })}
+            />
             {checkRows.length > 1 && (
               <Button
                 type="button"
@@ -365,11 +443,14 @@ function ProjectRepositoryComposer({
         </Button>
       </fieldset>
 
+      {saved && !changed && declaration && (
+        <BindingReview saved={saved} declaration={declaration} charterRevision={charterRevision} />
+      )}
       <div className={classes.actions}>
         <Button
           appearance="primary"
           type="submit"
-          disabled={busy || changed || !isSubmittable(source, baseRevision, checkRows)}
+          disabled={busy || changed || !declaration}
         >
           Bind Repository revision {nextRevision}
         </Button>
@@ -381,22 +462,176 @@ function ProjectRepositoryComposer({
   );
 }
 
-function argumentsOf(argumentsText: string): string[] {
+function BindingReview({ saved, declaration, charterRevision }: {
+  saved: ProjectRepository;
+  declaration: RepositoryDraft;
+  charterRevision: number;
+}) {
+  const classes = useStyles();
+  const previous = new Map(saved.declaredChecks.map((check) => [check.name, check]));
+  const proposed = new Map(declaration.declaredChecks.map((check) => [check.name, check]));
+  if (proposed.size !== declaration.declaredChecks.length) {
+    return <p className={classes.warning}>Use a different name for each check to compare the binding.</p>;
+  }
+
+  const sourceChanged = saved.sourceKind !== declaration.sourceKind || saved.source !== declaration.source;
+  const baseChanged = saved.baseRevision !== declaration.baseRevision;
+  const changes = Array.from(new Set([...previous.keys(), ...proposed.keys()])).map((name) => {
+    const before = previous.get(name);
+    const after = proposed.get(name);
+    if (before && after &&
+      before.workingDirectory === after.workingDirectory &&
+      before.argv.length === after.argv.length &&
+      before.argv.every((arg, index) => arg === after.argv[index])
+    ) return null;
+
+    return (
+      <li key={name}>
+        <p className={classes.summaryHeading}>
+          {before ? (after ? "Changed" : "Removed") : "Added"} check {commandText([name])}
+        </p>
+        {before && checkLine("Saved", before)}
+        {after && checkLine("Proposed", after)}
+      </li>
+    );
+  }).filter(Boolean);
+  const unchanged = !sourceChanged && !baseChanged && changes.length === 0;
+  const newCharter = saved.charterRevision !== charterRevision;
+
+  function checkLine(label: string, check: DeclaredCheck) {
+    return (
+      <p className={classes.summaryDetail}>
+        {label} · <code className={classes.command}>{commandText(check.argv)}</code> · Directory{" "}
+        <code className={classes.command}>{commandText([check.workingDirectory])}</code>
+      </p>
+    );
+  }
+
+  return (
+    <section aria-label="Binding review" className={classes.review}>
+      <h4 className={classes.summaryHeading}>Binding review</h4>
+      <p className={classes.summaryDetail}>
+        Repository revision {saved.revision}
+        {(!unchanged || newCharter) && ` → ${saved.revision + 1}`}
+        {" · "}Charter revision {saved.charterRevision}{newCharter && ` → ${charterRevision}`}
+      </p>
+      {sourceChanged && (
+        <div>
+          <p className={classes.summaryHeading}>Source changed</p>
+          <div className={classes.command}>{sourceKindLabel(saved.sourceKind)} · {commandText([saved.source])}</div>
+          <div className={classes.command}>→ {sourceKindLabel(declaration.sourceKind)} · {commandText([declaration.source])}</div>
+        </div>
+      )}
+      {baseChanged && (
+        <div>
+          <p className={classes.summaryHeading}>Pinned base changed</p>
+          <div className={classes.command}>{saved.baseRevision} → {commandText([declaration.baseRevision])}</div>
+        </div>
+      )}
+      {changes.length > 0 && <ul className={classes.declaredList}>{changes}</ul>}
+      {unchanged && (
+        <p className={classes.summaryHeading}>Source, pinned base and checks unchanged.</p>
+      )}
+      {unchanged && !newCharter && (
+        <p className={classes.warning}>Change the source, pinned base or checks to save a new revision.</p>
+      )}
+      <p className={classes.summaryDetail}>Binding alone runs no checks.</p>
+    </section>
+  );
+}
+
+function RepositoryField({
+  label, value, busy, multiline, onChange,
+}: {
+  label: string;
+  value: RepositoryInput<string | string[]>;
+  busy: boolean;
+  multiline?: boolean;
+  onChange: (value: string) => void;
+}) {
+  const classes = useStyles();
+  const replacing = useRef(false);
+  if (typeof value !== "string") {
+    const words = Array.isArray(value.saved) ? value.saved : [value.saved];
+    return (
+      <div>
+        <p className={classes.summaryHeading}>{label}</p>
+        <code className={classes.command}>{commandText(words)}</code>
+        <p className={classes.body}>
+          The editor cannot preserve this spacing or line break.
+          Beacon will keep the saved value unless you replace it.
+        </p>
+        <Button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            replacing.current = true;
+            onChange("");
+          }}
+        >
+          Replace {label.toLowerCase()}
+        </Button>
+      </div>
+    );
+  }
+
+  function focusReplacement(field: HTMLInputElement | HTMLTextAreaElement | null) {
+    if (field && replacing.current) {
+      replacing.current = false;
+      field.focus();
+    }
+  }
+
+  return (
+    <Field label={label} required>
+      {multiline ? (
+        <Textarea
+          ref={focusReplacement}
+          aria-label={label}
+          value={value}
+          disabled={busy}
+          required
+          onChange={(_, data) => onChange(data.value)}
+        />
+      ) : (
+        <Input
+          ref={focusReplacement}
+          aria-label={label}
+          value={value}
+          disabled={busy}
+          required
+          onChange={(_, data) => onChange(data.value)}
+        />
+      )}
+    </Field>
+  );
+}
+
+function pathValue(input: RepositoryInput<string>): string {
+  return typeof input === "string" ? input.trim() : input.saved;
+}
+
+function argumentsOf(argumentsText: CheckRow["argumentsText"]): string[] {
+  if (typeof argumentsText !== "string") return argumentsText.saved;
   return argumentsText
     .split("\n")
     .map((argument) => argument.trim())
     .filter((argument) => argument.length > 0);
 }
 
-function isSubmittable(source: string, baseRevision: string, checkRows: CheckRow[]): boolean {
+function isSubmittable(
+  source: RepositoryInput<string>,
+  baseRevision: string,
+  checkRows: CheckRow[],
+): boolean {
   return (
-    source.trim().length > 0 &&
+    pathValue(source).length > 0 &&
     baseRevision.trim().length > 0 &&
     checkRows.length > 0 &&
     checkRows.every(
       (row) =>
         row.name.trim().length > 0 &&
-        row.workingDirectory.trim().length > 0 &&
+        pathValue(row.workingDirectory).length > 0 &&
         argumentsOf(row.argumentsText).length > 0,
     )
   );

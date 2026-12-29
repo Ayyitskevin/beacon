@@ -3230,6 +3230,96 @@ fn c4_preview_is_read_only_and_complete() {
     );
 }
 
+fn c4_check_narrative_relations(
+    field: &'static str,
+    items: fn(&mut beacond::CompletionIntentRequest) -> &mut Vec<beacond::NarrativeItemDto>,
+) {
+    use beacond::CompletionCommandError::MalformedRequest;
+
+    let (store, accounts, _prepared, mission) = c4_admitted("c4-narrative", 1);
+    let owner = c4_owner(&store, &accounts);
+    let count = u32::try_from(mission.success_conditions.len()).unwrap();
+    let mut valid = c4_request(&mission, mission.members[0].resident_id);
+    let notes = items(&mut valid);
+    let kind = notes[0].kind.clone();
+    // Narrative positions are independent of the referenced condition order.
+    let links = [Some(count - 1), None, Some(0)];
+    *notes = links
+        .into_iter()
+        .enumerate()
+        .map(|(index, condition_ordinal)| beacond::NarrativeItemDto {
+            ordinal: u32::try_from(index).unwrap(),
+            kind: kind.clone(),
+            condition_ordinal,
+            summary: format!("Follow-up item {index}"),
+        })
+        .collect();
+    let before = domain_row_counts(&store);
+    let preview = owner.preview(valid.clone()).unwrap();
+    assert_eq!(preview.request.unfinished_work, valid.unfinished_work);
+    assert_eq!(preview.request.uncertainty, valid.uncertainty);
+
+    for ordinal in [count, u32::MAX] {
+        let mut request = valid.clone();
+        items(&mut request)[1].condition_ordinal = Some(ordinal);
+        let checked = owner.preview(request.clone()).err();
+        // Reuse the reviewed, valid request's token. IntentChanged alone would miss the defect.
+        let recorded = owner.record(request, &preview.intent_sha256).err();
+        assert!(
+            matches!(checked, Some(MalformedRequest(name)) if name == field)
+                && matches!(recorded, Some(MalformedRequest(name)) if name == field),
+            "{field} at {ordinal}: preview {checked:?}, record {recorded:?}"
+        );
+        assert_eq!(domain_row_counts(&store), before);
+        assert!(owner.get_intent(mission.id).unwrap().is_none());
+    }
+
+    let recorded = owner.record(valid, &preview.intent_sha256).unwrap();
+    assert_eq!(recorded.intent_sha256, preview.intent_sha256);
+    assert_eq!(
+        domain_row_counts(&store),
+        (1, i64::from(count), before.2 + 1)
+    );
+    let stored =
+        beacond::MissionCompletionV1::from_canonical_bytes(&c4_stored_bytes(&store)[0].1).unwrap();
+    assert!(
+        stored
+            .unfinished_work
+            .iter()
+            .map(|item| item.condition_ordinal)
+            .eq(preview
+                .request
+                .unfinished_work
+                .iter()
+                .map(|item| item.condition_ordinal))
+    );
+    assert!(
+        stored
+            .uncertainty
+            .iter()
+            .map(|item| item.condition_ordinal)
+            .eq(preview
+                .request
+                .uncertainty
+                .iter()
+                .map(|item| item.condition_ordinal))
+    );
+}
+
+#[test]
+fn c4_unfinished_work_references_only_admitted_conditions() {
+    c4_check_narrative_relations("unfinishedWork.conditionOrdinal", |request| {
+        &mut request.unfinished_work
+    });
+}
+
+#[test]
+fn c4_uncertainty_references_only_admitted_conditions() {
+    c4_check_narrative_relations("uncertainty.conditionOrdinal", |request| {
+        &mut request.uncertainty
+    });
+}
+
 #[test]
 fn c4_record_is_one_atomic_transaction() {
     let (store, accounts, _prepared, mission) = c4_admitted("c4-atomic", 1);
@@ -3817,4 +3907,2023 @@ fn c4_the_owner_keeps_its_authentication_refusal() {
         (0, 0, domain_row_counts(&store).2),
         "C4.OWNER.AUTHENTICATION_RETAINED: a locked session wrote a completion"
     );
+}
+
+// Lead requirements exercise the ordinary Mission owner against a disposable local store.
+// The loopback model inspector exits during setup. An independent observer checks the reads.
+mod lead_requirements {
+    use super::*;
+    use BeaconCapability::{ArtifactProduce, WorkCoordinateMission};
+    use beacond::{
+        LeadCapabilityComparison, LeadPolicy, MissionLeadRequirements,
+        MissionLeadRequirementsError, MissionLeadState, ProjectPolicyService,
+        TrackRecordEvidenceKind,
+    };
+
+    struct Fixture {
+        accounts: Arc<OperatorAccountService>,
+        prepared: PreparedTeam,
+        mission: beacond::MissionView,
+        store: TestStore,
+    }
+
+    fn charter(purpose: &str) -> ProjectCharterDraft {
+        ProjectCharterDraft {
+            purpose: purpose.to_owned(),
+            desired_outcomes: vec!["Explain the Team Lead’s coordination requirements.".to_owned()],
+            constraints: vec!["Read local evidence only.".to_owned()],
+            prohibitions: vec!["No external calls.".to_owned()],
+            autonomy_profile: AutonomyProfile::Supervised,
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let store = TestStore::new("lead");
+            let accounts = enrolled_accounts(&store);
+            let ws = store.workspace_id;
+            // Form a second Project and Team. The first roster remains in the store as a control.
+            let mut prepared = prepare_team(&store, &accounts, 3);
+            prepared.configurations.truncate(2); // Keep the third Resident outside this Mission.
+            let roster = ResidentLifecycleService::new(accounts.clone(), ws)
+                .list()
+                .unwrap();
+            let roles = prepared
+                .configurations
+                .iter()
+                .map(|c| roster.iter().find(|r| r.id == c.resident_id).unwrap().role)
+                .collect::<Vec<_>>();
+            assert_eq!(roles, [StarterRole::Lead, StarterRole::Builder]);
+            let first = &prepared.configurations[0];
+            prepared.configurations[0] = ResidentConfigurationService::new(accounts.clone(), ws)
+                .configure(
+                    first.resident_id,
+                    Some(first.id),
+                    first.binding.as_ref().unwrap().activation_id,
+                    vec![BeaconCapability::WorkCreateMission, WorkCoordinateMission],
+                )
+                .unwrap();
+            prepared.project = ProjectService::new(accounts.clone(), ws)
+                .create(ProjectDraft {
+                    name: "Local tracker".into(),
+                    charter: charter("Coordinate one correction."),
+                })
+                .unwrap();
+            prepared.team = TeamService::new(accounts.clone(), ws)
+                .form(TeamDraft {
+                    project_id: prepared.project.id,
+                    name: "Correction".into(),
+                    members: prepared
+                        .configurations
+                        .iter()
+                        .map(|c| TeamMemberDraft {
+                            resident_id: c.resident_id,
+                            expected_configuration_id: c.id,
+                        })
+                        .collect(),
+                })
+                .unwrap();
+            let mut draft = mission_draft(&prepared);
+            draft.success_conditions = C4_CONDITIONS.map(str::to_owned).to_vec();
+            let mission = MissionService::new(accounts.clone(), ws)
+                .admit(draft)
+                .unwrap();
+            Self {
+                accounts,
+                prepared,
+                mission,
+                store,
+            }
+        }
+
+        fn publish(
+            &self,
+            before: Option<u32>,
+            (evidence_kind, minimum_count): (TrackRecordEvidenceKind, u32),
+            extra: bool,
+        ) {
+            let mut draft = c4_policy_draft();
+            draft.team_lead_selection.track_record_requirements[0] =
+                beacond::TrackRecordRequirement {
+                    evidence_kind,
+                    minimum_count,
+                };
+            if extra {
+                draft
+                    .team_lead_selection
+                    .required_capabilities
+                    .push(ArtifactProduce);
+            }
+            ProjectPolicyService::new(self.accounts.clone(), self.store.workspace_id)
+                .publish(
+                    self.mission.project_id,
+                    self.prepared.project.charter.revision,
+                    before,
+                    draft,
+                )
+                .unwrap();
+        }
+
+        fn read(&self) -> Result<MissionLeadRequirements, MissionLeadRequirementsError> {
+            observe(
+                &MissionService::new(self.accounts.clone(), self.store.workspace_id),
+                self.mission.id,
+            )
+        }
+    }
+
+    fn observe(
+        owner: &MissionService,
+        mission: Uuid,
+    ) -> Result<MissionLeadRequirements, MissionLeadRequirementsError> {
+        // For the isolated trace run, calibrate on a closed loopback port in the same
+        // process. The observer must see the refused connect *before* every read.
+        if std::env::var_os("BEACON_OBSERVE_LEAD_READ").is_some() {
+            let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            assert_eq!(
+                std::net::TcpStream::connect(closed).unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
+        }
+        eprintln!("LEAD_READ_BEGIN");
+        let answer = owner.lead_requirements(mission);
+        eprintln!("LEAD_READ_END");
+        answer
+    }
+
+    use beacond::{
+        LeadBinding, LeadComparisonGap, LocalModelActivationState,
+        MissionLeadRequirementsError::EvidenceUnavailable, ResidentLifecycle,
+    };
+
+    impl Fixture {
+        fn ready() -> Self {
+            let f = Self::new();
+            f.publish(None, (TrackRecordEvidenceKind::MissionOutcome, 1), false);
+            f
+        }
+
+        fn member(&self) -> beacond::LeadMember {
+            let MissionLeadState::Requirements { members, .. } = self.read().unwrap().state else {
+                panic!("expected an open Mission")
+            };
+            members.into_iter().next().unwrap()
+        }
+
+        fn configurations(&self) -> ResidentConfigurationService {
+            ResidentConfigurationService::new(self.accounts.clone(), self.store.workspace_id)
+        }
+
+        // Damage only one disposable copy, after proving its genuine latest state.
+        fn remove_decision(&self, table: &str, id: Uuid) {
+            let connection = Connection::open(&self.store.path).unwrap();
+            connection
+                .execute_batch(&format!("DROP TRIGGER {table}_no_delete"))
+                .unwrap();
+            assert_eq!(
+                connection
+                    .execute(
+                        &format!("DELETE FROM {table} WHERE id=?1"),
+                        [id.to_string()]
+                    )
+                    .unwrap(),
+                1
+            );
+            let count: i64 = connection.query_row(
+                "SELECT count(*) FROM events WHERE json_extract(payload_json,'$.decision.id') = ?1
+                 OR json_extract(payload_json,'$.activation.id') = ?1",
+                [id.to_string()], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1, "the original owner Event survived");
+            assert_eq!(self.read(), Err(EvidenceUnavailable));
+        }
+    }
+
+    #[test]
+    fn case_05_clear_must_not_resurrect_an_earlier_configuration() {
+        let f = Fixture::ready();
+        let first = f.member();
+        let clear = f
+            .configurations()
+            .clear(first.resident_id, first.current_configuration_id)
+            .unwrap();
+        let cleared = f.member();
+        assert_eq!(
+            cleared.admission_configuration_id,
+            first.admission_configuration_id
+        );
+        assert_eq!(cleared.current_configuration_id, clear.id);
+        assert!(cleared.configuration_changed);
+        assert_eq!(cleared.binding, LeadBinding::Cleared);
+        assert_eq!(
+            cleared.capabilities,
+            LeadCapabilityComparison::Unavailable(vec![
+                LeadComparisonGap::ConfigurationChanged,
+                LeadComparisonGap::ConfigurationCleared,
+            ])
+        );
+        f.remove_decision("resident_configuration_decisions", clear.id);
+        // The predecessor still belongs to the selected member even when
+        // the orphan's Resident field now names someone else.
+        let db = Connection::open(&f.store.path).unwrap();
+        assert_eq!(db.execute(
+            "UPDATE events SET payload_json=json_set(payload_json,'$.decision.residentId',?1)
+             WHERE kind='resident.configuration_cleared' AND json_extract(payload_json,'$.decision.id')=?2
+             AND json_extract(payload_json,'$.decision.predecessorId')=?3",
+            rusqlite::params![Uuid::new_v4().to_string(),clear.id.to_string(),first.current_configuration_id.to_string()]
+        ).unwrap(),1);
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    fn orphan_deactivation() -> (Fixture, Uuid, Uuid) {
+        let f = Fixture::ready();
+        let first = f.member();
+        let LeadBinding::Configured {
+            activation_id,
+            superseded: false,
+            latest_state: LocalModelActivationState::Active,
+            ..
+        } = first.binding
+        else {
+            panic!("active fixture")
+        };
+        let inactive = LocalModelActivationService::new(
+            f.accounts.clone(),
+            f.store.workspace_id,
+            LocalModelEndpoint::new("127.0.0.1:1".parse().unwrap()).unwrap(),
+        )
+        .deactivate(activation_id)
+        .unwrap();
+        let after = f.member();
+        assert_eq!(
+            after.binding,
+            LeadBinding::Configured {
+                activation_id,
+                latest_activation_id: inactive.id,
+                latest_state: LocalModelActivationState::Inactive,
+                superseded: true,
+            }
+        );
+        assert_eq!(
+            after.capabilities,
+            LeadCapabilityComparison::Missing(vec![])
+        );
+        f.remove_decision("local_model_activation_decisions", inactive.id);
+        (f, activation_id, inactive.id)
+    }
+
+    #[test]
+    fn case_05_deactivation_must_not_resurrect_an_earlier_activation() {
+        for (field, value) in [
+            ("$.activation.binding.endpoint", ""),
+            ("$.activation.binding.modelName", "other-resource"),
+        ] {
+            let (f, previous, missing) = orphan_deactivation();
+            let db = Connection::open(&f.store.path).unwrap();
+            assert_eq!(db.execute(
+                "UPDATE events SET payload_json=json_set(payload_json,?1,?2)
+                 WHERE kind='local_model.deactivated' AND json_extract(payload_json,'$.activation.id')=?3
+                 AND json_extract(payload_json,'$.activation.predecessorId')=?4",
+                rusqlite::params![field,value,missing.to_string(),previous.to_string()]
+            ).unwrap(),1);
+            assert_eq!(f.read(), Err(EvidenceUnavailable), "{field}");
+        }
+    }
+
+    #[test]
+    fn case_05_unrelated_resource_needs_a_readable_key() {
+        for (field, value) in [
+            ("$.activation.binding.endpoint", ""),
+            ("$.activation.binding.modelName", " "),
+        ] {
+            let f = Fixture::ready();
+            let expected = f.read().unwrap();
+            let (address, inspector) = serve_ollama_inspections(2);
+            let models = LocalModelActivationService::new(
+                f.accounts.clone(),
+                f.store.workspace_id,
+                LocalModelEndpoint::new(address).unwrap(),
+            );
+            let review = models.inspect(MODEL_NAME, MODEL_DIGEST).unwrap();
+            let other = models
+                .activate(review, vec![ProviderFeature::Completion])
+                .unwrap();
+            inspector.join().unwrap();
+            let inactive = models.deactivate(other.id).unwrap();
+            assert_eq!(f.read(), Ok(expected));
+            let db = Connection::open(&f.store.path).unwrap();
+            assert_eq!(db.execute(
+                "UPDATE events SET payload_json=json_set(payload_json,?1,?2)
+                 WHERE kind='local_model.deactivated' AND json_extract(payload_json,'$.activation.id')=?3",
+                rusqlite::params![field,value,inactive.id.to_string()]
+            ).unwrap(),1);
+            assert_eq!(f.read(), Err(EvidenceUnavailable), "{field}");
+        }
+    }
+
+    #[test]
+    fn case_05_suspension_is_independent_of_capabilities() {
+        let f = Fixture::ready();
+        let first = f.member();
+        assert_eq!(first.lifecycle, ResidentLifecycle::Active);
+        let lifecycle = ResidentLifecycleService::new(f.accounts.clone(), f.store.workspace_id);
+        let resident = lifecycle
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == first.resident_id)
+            .unwrap();
+        let suspended = lifecycle
+            .suspend(resident.id, resident.latest_decision_id)
+            .unwrap();
+        assert_eq!(
+            f.member(),
+            beacond::LeadMember {
+                lifecycle: ResidentLifecycle::Suspended,
+                ..first
+            }
+        );
+        f.remove_decision(
+            "resident_lifecycle_decisions",
+            suspended.latest_decision_id.unwrap(),
+        );
+    }
+
+    #[test]
+    fn case_05_equal_capabilities_under_a_new_id_are_not_compared() {
+        let f = Fixture::ready();
+        let config = &f.prepared.configurations[0];
+        let binding = config.binding.as_ref().unwrap();
+        let next = f
+            .configurations()
+            .configure(
+                config.resident_id,
+                Some(config.id),
+                binding.activation_id,
+                binding.capabilities.clone(),
+            )
+            .unwrap();
+        assert_ne!(config.id, next.id);
+        let member = f.member();
+        assert_eq!(member.admission_configuration_id, config.id);
+        assert_eq!(member.current_configuration_id, next.id);
+        assert!(member.configuration_changed);
+        assert_eq!(
+            member.capabilities,
+            LeadCapabilityComparison::Unavailable(vec![LeadComparisonGap::ConfigurationChanged,])
+        );
+    }
+
+    #[test]
+    fn case_06_scope_and_authentication_precede_any_domain_answer() {
+        use MissionLeadRequirementsError::{MissionNotFound, SessionRequired};
+        let f = Fixture::ready();
+        let foreign = Fixture::ready();
+        assert_ne!(f.store.workspace_id, foreign.store.workspace_id);
+        assert_eq!(
+            foreign.read().unwrap().identity.mission_id,
+            foreign.mission.id
+        );
+        let owner = MissionService::new(f.accounts.clone(), f.store.workspace_id);
+        // Keep the authenticated store and the known Mission fixed. Changing only
+        // the Workspace must make the row indistinguishable from an absent ID.
+        let other_scope = MissionService::new(f.accounts.clone(), foreign.store.workspace_id);
+        let unknown = Uuid::new_v4();
+        assert_eq!(f.read().unwrap().identity.mission_id, f.mission.id);
+        assert_eq!(observe(&other_scope, f.mission.id), Err(MissionNotFound));
+        for id in [unknown, foreign.mission.id] {
+            assert_eq!(observe(&owner, id), Err(MissionNotFound));
+        }
+        f.accounts.lock().unwrap();
+        assert_eq!(observe(&other_scope, f.mission.id), Err(SessionRequired));
+        for id in [unknown, foreign.mission.id, f.mission.id] {
+            assert_eq!(observe(&owner, id), Err(SessionRequired));
+        }
+    }
+
+    #[test]
+    fn case_06_real_timeout_locks_the_session_once() {
+        let f = Fixture::ready();
+        f.accounts.set_session_timeout_minutes(1).unwrap();
+        let db = Connection::open(&f.store.path).unwrap();
+        let locks = || {
+            db.query_row(
+                "SELECT count(*) FROM security_events WHERE kind='session.locked'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert!(f.read().is_ok());
+        let before = locks();
+        // Exercise the real inactivity boundary. No caller-controlled clock.
+        thread::sleep(std::time::Duration::from_secs(61));
+        assert_eq!(locks(), before);
+        for _ in 0..2 {
+            assert_eq!(f.read(), Err(MissionLeadRequirementsError::SessionRequired));
+            assert_eq!(locks(), before + 1);
+        }
+    }
+
+    impl Fixture {
+        fn close(&self, mission: &beacond::MissionView, disposition: &str) -> Uuid {
+            beacond::MissionImpactCommandService::new(
+                self.accounts.clone(),
+                self.store.workspace_id,
+            )
+            .classify(beacond::ClassificationIntentRequest {
+                mission_id: mission.id,
+                impact: "ordinary".into(),
+                reason: "Reversible fixture only.".into(),
+                expected_policy_revision: Some(1),
+                supersedes: beacond::SupersedesDto::None,
+            })
+            .unwrap();
+            let owner = c4_owner(&self.store, &self.accounts);
+            let request = || {
+                let mut draft = c4_request(mission, mission.members[0].resident_id);
+                draft.disposition = disposition.to_owned();
+                draft
+            };
+            let intent = owner.preview(request()).unwrap().intent_sha256;
+            assert_eq!(
+                owner.record(request(), &intent).unwrap().intent_sha256,
+                intent
+            );
+            let stored: String = Connection::open(&self.store.path)
+                .unwrap()
+                .query_row(
+                    "SELECT completion_id FROM mission_completions WHERE mission_id=?1",
+                    [mission.id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            Uuid::parse_str(&stored).unwrap()
+        }
+    }
+
+    fn lead_evidence_owner(f: &Fixture) -> MissionService {
+        MissionService::new(f.accounts.clone(), f.store.workspace_id)
+    }
+
+    #[test]
+    fn lead_evidence_keeps_three_configurations_and_exact_prior_record_across_restart() {
+        let f = Fixture::ready();
+        let completion_id = f.close(&f.mission, "concluded");
+        let recorded = c4_chain_head(&f.store);
+        let digest = c4_stored_bytes(&f.store).remove(0).0;
+        let original = &f.prepared.configurations[0];
+        let resident = original.resident_id;
+        let binding = original.binding.as_ref().unwrap();
+        let revised = f
+            .configurations()
+            .configure(
+                resident,
+                Some(original.id),
+                binding.activation_id,
+                binding.capabilities.clone(),
+            )
+            .unwrap();
+        // The target is in the same Project but belongs to a different Team.
+        let mut draft = mission_draft(&f.prepared);
+        draft.team_id = TeamService::new(f.accounts.clone(), f.store.workspace_id)
+            .form(TeamDraft {
+                project_id: f.mission.project_id,
+                name: "Follow-up".into(),
+                members: vec![TeamMemberDraft {
+                    resident_id: resident,
+                    expected_configuration_id: revised.id,
+                }],
+            })
+            .unwrap()
+            .id;
+        draft.members.truncate(1);
+        draft.members[0].expected_configuration_id = revised.id;
+        let target = lead_evidence_owner(&f).admit(draft).unwrap();
+        let latest = f.configurations().clear(resident, revised.id).unwrap();
+        assert_ne!(original.id, revised.id);
+        assert_ne!(revised.id, latest.id);
+        f.publish(Some(1), (TrackRecordEvidenceKind::MissionOutcome, 3), false);
+        let identity = |m: &beacond::MissionView| {
+            json!({
+                "missionId": m.id, "projectId": m.project_id, "workspaceId": m.workspace_id,
+                "teamId": m.team_id, "admittedCharterRevision": m.charter_revision,
+            })
+        };
+        let target_event = admitted_sequence(&f.store, target.id);
+        let source_event = admitted_sequence(&f.store, f.mission.id);
+        let recorded = u64::try_from(recorded).unwrap();
+        assert!(source_event < recorded && recorded < target_event);
+        let expected = json!({
+            "target": identity(&target), "source": identity(&f.mission),
+            "residentId": resident, "admissionConfigurationId": revised.id,
+            "currentConfigurationId": latest.id, "policyRevision": 2, "minimumCount": 3,
+            "targetAdmissionEvent": target_event, "sourceAdmissionEvent": source_event,
+            "completion": {
+                "completionId": completion_id, "digest": digest, "recordedEvent": recorded,
+                "disposition": "concluded", "accountableResidentId": resident,
+                "accountableConfigurationId": original.id,
+                "outcomes": ["met", "not_met", "not_assessed", "assessment_inconclusive"],
+            }
+        });
+        let Fixture {
+            accounts,
+            store,
+            mission,
+            ..
+        } = f;
+        let repeat = |accounts: Arc<OperatorAccountService>| {
+            let owner = MissionService::new(accounts, store.workspace_id);
+            let db = Connection::open(&store.path).unwrap();
+            let requirements = owner.lead_requirements(target.id).unwrap();
+            let MissionLeadState::Requirements { policy, .. } = &requirements.state else {
+                panic!("open target")
+            };
+            assert_eq!(
+                policy.history(TrackRecordEvidenceKind::MissionOutcome),
+                beacond::LeadHistory::HistoryUnavailable { minimum_count: 3 },
+            );
+            let before = snapshot(&db);
+            assert_eq!(
+                owner.inspect_lead_evidence(target.id, mission.members[1].resident_id, mission.id),
+                Err(MissionLeadRequirementsError::MissionNotFound),
+                "membership on the source alone cannot satisfy the target roster",
+            );
+            for _ in 0..2 {
+                let answer = owner
+                    .inspect_lead_evidence(target.id, resident, mission.id)
+                    .unwrap();
+                // The entire projection is compared, including the absence of any extra fields.
+                assert_eq!(serde_json::to_value(answer).unwrap(), expected);
+                assert!(snapshot(&db) == before, "inspection changed the store");
+            }
+            assert_eq!(owner.lead_requirements(target.id).unwrap(), requirements);
+        };
+        repeat(accounts);
+        let report = Supervisor::bootstrap(StartupConfig {
+            store_path: store.path.clone(),
+            initial_workspace_name: "Personal".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(report.workspace.id, store.workspace_id);
+        let reopened = Arc::new(OperatorAccountService::open(&store.path).unwrap());
+        assert_eq!(
+            reopened
+                .authenticate_password(
+                    SecretString::new("a long local passphrase".to_owned()),
+                    beacond::AccessOrigin::SameMachine,
+                )
+                .unwrap()
+                .phase,
+            OperatorSessionPhase::Unlocked
+        );
+        repeat(reopened);
+    }
+
+    #[test]
+    fn lead_evidence_open_then_abandoned_preserves_the_other_accountable_resident() {
+        let f = Fixture::ready();
+        let owner = lead_evidence_owner(&f);
+        let target = owner.admit(mission_draft(&f.prepared)).unwrap();
+        let resident = target.members[1].resident_id;
+        let accountable = &f.mission.members[0];
+        assert_ne!(resident, accountable.resident_id);
+        let inspect = || owner.inspect_lead_evidence(target.id, resident, f.mission.id);
+        let open = inspect().unwrap();
+        assert_eq!(open.resident_id, resident);
+        assert_eq!(
+            open.admission_configuration_id,
+            target.members[1].admission_configuration_id
+        );
+        assert_eq!(open.completion, None);
+        assert_eq!(
+            serde_json::to_value(&open).unwrap().get("completion"),
+            Some(&json!(null))
+        );
+
+        let completion_id = f.close(&f.mission, "abandoned");
+        let mut later = inspect().unwrap();
+        let record = later.completion.take().unwrap();
+        assert_eq!(later, open);
+        assert_eq!(record.completion_id, completion_id);
+        assert_eq!(record.accountable_resident_id, accountable.resident_id);
+        assert_eq!(
+            record.accountable_configuration_id,
+            accountable.admission_configuration_id
+        );
+        assert_eq!(
+            serde_json::to_value(&record).unwrap()["disposition"],
+            "abandoned"
+        );
+        assert_eq!(json!(record.recorded_event), json!(c4_chain_head(&f.store)));
+        assert!(record.recorded_event > open.target_admission_event);
+        assert_eq!(
+            owner.inspect_lead_evidence(f.mission.id, resident, target.id),
+            Err(EvidenceUnavailable),
+        );
+    }
+
+    #[test]
+    fn lead_evidence_uses_recording_event_even_when_the_reporting_boundary_predates_target() {
+        use beacond::ConditionOutcome::{Met, NotMet};
+        let f = Fixture::ready();
+        let owner = lead_evidence_owner(&f);
+        let boundary = admitted_sequence(&f.store, f.mission.id);
+        let target = owner.admit(mission_draft(&f.prepared)).unwrap();
+        assert!(boundary < admitted_sequence(&f.store, target.id));
+        // The public Command always takes the current head. Use the store fixture
+        // for a valid historical record whose reporting window ended earlier.
+        let record = completion_for(&f.store, &f.mission, boundary, vec![Met, NotMet, Met, Met]);
+        let mut db = Connection::open(&f.store.path).unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let digest = beacond::record_completion(&mut db, &record).unwrap();
+        let recorded = c4_chain_head(&f.store);
+        owner.admit(mission_draft(&f.prepared)).unwrap();
+        assert!(c4_chain_head(&f.store) > recorded);
+        let answer = owner
+            .inspect_lead_evidence(target.id, record.accountable_resident_id, f.mission.id)
+            .unwrap();
+        let completion = answer.completion.unwrap();
+        assert!(completion.recorded_event > answer.target_admission_event);
+        assert_eq!(json!(completion.recorded_event), json!(recorded));
+        assert_eq!(completion.digest, digest);
+        assert_eq!(
+            json!(completion.outcomes),
+            json!(["met", "not_met", "met", "met"])
+        );
+    }
+
+    #[test]
+    fn lead_evidence_hides_absent_foreign_self_and_nonmember_and_checks_session_first() {
+        use MissionLeadRequirementsError::{MissionNotFound, SessionRequired};
+        let f = Fixture::ready();
+        let owner = lead_evidence_owner(&f);
+        let source = owner.admit(mission_draft(&f.prepared)).unwrap();
+        let target = f.mission.id;
+        let resident = f.mission.members[0].resident_id;
+        let other = other_project(&f);
+        let team = TeamService::new(f.accounts.clone(), f.store.workspace_id)
+            .list(other)
+            .unwrap()
+            .remove(0);
+        let mut draft = mission_draft(&f.prepared);
+        draft.project_id = other;
+        draft.team_id = team.id;
+        draft.members = team
+            .members
+            .iter()
+            .map(|m| MissionMemberDraft {
+                resident_id: m.resident_id,
+                expected_configuration_id: m.current_configuration_id,
+            })
+            .collect();
+        let foreign = owner.admit(draft).unwrap();
+        assert_ne!(foreign.project_id, source.project_id);
+        let outsider = foreign.members[2].resident_id;
+        assert!(!f.mission.members.iter().any(|m| m.resident_id == outsider));
+        assert!(
+            owner
+                .inspect_lead_evidence(target, resident, source.id)
+                .is_ok()
+        );
+        let other_scope = MissionService::new(f.accounts.clone(), Uuid::new_v4());
+        assert_eq!(
+            other_scope.inspect_lead_evidence(target, resident, source.id),
+            Err(MissionNotFound)
+        );
+        let unknown = Uuid::new_v4();
+        let requests = [
+            (target, resident, unknown),
+            (unknown, resident, source.id),
+            (target, resident, foreign.id),
+            (target, resident, target),
+            (target, outsider, source.id),
+            (target, unknown, source.id),
+        ];
+        for (t, r, s) in requests {
+            assert_eq!(owner.inspect_lead_evidence(t, r, s), Err(MissionNotFound));
+        }
+        // A real out-of-scope Project can exceed the read ceiling. That must
+        // not change the response or prevent reading this Project's own source.
+        let projects = ProjectService::new(f.accounts.clone(), f.store.workspace_id);
+        for revision in 1..=256 {
+            projects
+                .revise_charter(
+                    other,
+                    revision,
+                    charter(&format!("Other change {revision}")),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            owner.inspect_lead_evidence(target, resident, foreign.id),
+            Err(MissionNotFound)
+        );
+        assert!(
+            owner
+                .inspect_lead_evidence(target, resident, source.id)
+                .is_ok()
+        );
+        f.accounts.lock().unwrap();
+        for (t, r, s) in requests.into_iter().chain([(target, resident, source.id)]) {
+            assert_eq!(owner.inspect_lead_evidence(t, r, s), Err(SessionRequired));
+        }
+    }
+
+    #[test]
+    fn lead_evidence_requires_a_current_admission_and_a_matching_outcome_rule() {
+        use TrackRecordEvidenceKind::{MissionOutcome, Receipt};
+        let mut f = Fixture::new();
+        let owner = lead_evidence_owner(&f);
+        let source = owner.admit(mission_draft(&f.prepared)).unwrap();
+        let resident = f.mission.members[0].resident_id;
+        let inspect = |target| owner.inspect_lead_evidence(target, resident, source.id);
+        assert_eq!(inspect(f.mission.id), Err(EvidenceUnavailable));
+        f.publish(None, (Receipt, 2), false);
+        assert_eq!(inspect(f.mission.id), Err(EvidenceUnavailable));
+        f.publish(Some(1), (MissionOutcome, 2), false);
+        assert_eq!(inspect(f.mission.id).unwrap().minimum_count, 2);
+        f.prepared.project = ProjectService::new(f.accounts.clone(), f.store.workspace_id)
+            .revise_charter(f.mission.project_id, 1, charter("A new correction."))
+            .unwrap();
+        assert_eq!(inspect(f.mission.id), Err(EvidenceUnavailable));
+        let current = owner.admit(mission_draft(&f.prepared)).unwrap();
+        assert_eq!(inspect(current.id), Err(EvidenceUnavailable));
+        f.publish(Some(2), (MissionOutcome, 3), false);
+        assert_eq!(inspect(f.mission.id), Err(EvidenceUnavailable));
+        let answer = inspect(current.id).unwrap();
+        assert_eq!(answer.target.admitted_charter_revision, 2);
+        assert_eq!(answer.source.admitted_charter_revision, 1);
+        assert_eq!(answer.policy_revision, 3);
+    }
+
+    #[test]
+    fn lead_evidence_refuses_damaged_admissions_and_completion_proofs() {
+        for damage in [
+            "source admission",
+            "target admission",
+            "recording",
+            "clock",
+            "bytes",
+            "outcome",
+        ] {
+            let f = Fixture::ready();
+            let owner = lead_evidence_owner(&f);
+            let (source, completion_id) = completed_sibling(&f);
+            let inspect = || {
+                owner.inspect_lead_evidence(f.mission.id, f.mission.members[0].resident_id, source)
+            };
+            assert_eq!(
+                inspect().unwrap().completion.unwrap().completion_id,
+                completion_id
+            );
+            let db = Connection::open(&f.store.path).unwrap();
+            match damage {
+                "source admission" => corrupt_admission_event(&f.store.path, source),
+                "target admission" => corrupt_admission_event(&f.store.path, f.mission.id),
+                "recording" => assert_eq!(db.execute(
+                    "DELETE FROM events WHERE kind='mission.completed'", [],
+                ).unwrap(), 1),
+                "clock" => assert_eq!(db.execute(
+                    "UPDATE events SET occurred_at_ms=occurred_at_ms+1 WHERE kind='mission.completed'", [],
+                ).unwrap(), 1),
+                "bytes" => assert_eq!(db.execute(
+                    "UPDATE events SET payload_json=json_set(payload_json,'$.canonicalBytesBase64','AA==')
+                     WHERE kind='mission.completed'", [],
+                ).unwrap(), 1),
+                "outcome" => {
+                    db.execute_batch("DROP TRIGGER mission_completion_conditions_no_update").unwrap();
+                    assert_eq!(db.execute(
+                        "UPDATE mission_completion_conditions SET outcome='not_met'
+                         WHERE condition_ordinal=0 AND outcome='met'", [],
+                    ).unwrap(), 1);
+                }
+                _ => unreachable!(),
+            }
+            let before = snapshot(&db);
+            assert_eq!(inspect(), Err(EvidenceUnavailable), "{damage}");
+            assert!(before == snapshot(&db), "failed read changed the store");
+        }
+    }
+
+    #[test]
+    fn case_02_unrelated_completion_cannot_supply_a_history_count() {
+        use TrackRecordEvidenceKind::{
+            Evaluation, MissionOutcome, PolicyCompliance, Receipt, Spend,
+        };
+        use beacond::LeadHistory::{HistoryUnavailable, NoThreshold};
+        let f = Fixture::ready();
+        let before = f.read().unwrap();
+        completed_sibling(&f);
+        assert_eq!(f.read().unwrap(), before);
+        for (required, minimum_count) in [(MissionOutcome, 1), (PolicyCompliance, 3)] {
+            if required == PolicyCompliance {
+                f.publish(Some(1), (required, minimum_count), false);
+            }
+            let MissionLeadState::Requirements { policy, .. } = f.read().unwrap().state else {
+                panic!("open Mission")
+            };
+            for kind in [MissionOutcome, PolicyCompliance, Spend, Evaluation, Receipt] {
+                assert_eq!(
+                    policy.history(kind),
+                    if kind == required {
+                        HistoryUnavailable { minimum_count }
+                    } else {
+                        NoThreshold
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn case_03_republishing_does_not_rebind_the_admission() {
+        use LeadComparisonGap::{AdmissionCharterChanged, PolicyCharterChanged, PolicyUnpublished};
+        let mut f = Fixture::new();
+        let owner = MissionService::new(f.accounts.clone(), f.store.workspace_id);
+        let check = |mission: &beacond::MissionView,
+                     current: u32,
+                     expected: LeadPolicy,
+                     gaps: Vec<LeadComparisonGap>| {
+            let answer = observe(&owner, mission.id).unwrap();
+            assert_eq!(
+                answer.identity.admitted_charter_revision,
+                mission.charter_revision
+            );
+            let MissionLeadState::Requirements {
+                policy,
+                admitted_charter_current,
+                current_charter_revision,
+                members,
+                ..
+            } = answer.state
+            else {
+                panic!("open Mission")
+            };
+            assert_eq!(current_charter_revision, current);
+            assert_eq!(
+                admitted_charter_current,
+                current == mission.charter_revision
+            );
+            assert_eq!(policy, expected);
+            assert_eq!(members.len(), 2);
+            if gaps.is_empty() {
+                assert_eq!(
+                    members[0].capabilities,
+                    LeadCapabilityComparison::Missing(vec![])
+                );
+                assert_eq!(
+                    members[1].capabilities,
+                    LeadCapabilityComparison::Missing(vec![WorkCoordinateMission])
+                );
+            } else {
+                assert_eq!(
+                    policy.history(TrackRecordEvidenceKind::MissionOutcome),
+                    beacond::LeadHistory::RuleUnavailable
+                );
+                for m in members {
+                    assert_eq!(
+                        m.capabilities,
+                        LeadCapabilityComparison::Unavailable(gaps.clone())
+                    );
+                }
+            }
+        };
+        let aligned = |revision| LeadPolicy::Aligned {
+            revision,
+            charter_revision: revision,
+            rule: c4_policy_draft().team_lead_selection,
+        };
+        check(
+            &f.mission,
+            1,
+            LeadPolicy::Unpublished,
+            vec![PolicyUnpublished],
+        );
+        f.publish(None, (TrackRecordEvidenceKind::MissionOutcome, 1), false);
+        check(&f.mission, 1, aligned(1), vec![]);
+        f.prepared.project = ProjectService::new(f.accounts.clone(), f.store.workspace_id)
+            .revise_charter(
+                f.mission.project_id,
+                1,
+                charter("Check another correction."),
+            )
+            .unwrap();
+        check(
+            &f.mission,
+            2,
+            LeadPolicy::Misaligned {
+                revision: 1,
+                charter_revision: 1,
+                applies_to_current_charter: false,
+            },
+            vec![AdmissionCharterChanged, PolicyCharterChanged],
+        );
+        f.publish(Some(1), (TrackRecordEvidenceKind::MissionOutcome, 1), false);
+        check(
+            &f.mission,
+            2,
+            LeadPolicy::Misaligned {
+                revision: 2,
+                charter_revision: 2,
+                applies_to_current_charter: true,
+            },
+            vec![AdmissionCharterChanged],
+        );
+        let fresh = owner.admit(mission_draft(&f.prepared)).unwrap();
+        assert_eq!(fresh.charter_revision, 2);
+        check(&fresh, 2, aligned(2), vec![]);
+    }
+
+    #[test]
+    fn case_07_completion_wins_over_admitted_and_must_be_proved() {
+        use beacond::CompletionDisposition::{Abandoned, Concluded};
+        for (kind, disposition) in [("concluded", Concluded), ("abandoned", Abandoned)] {
+            let f = Fixture::ready();
+            let before = f.read().unwrap();
+            assert!(matches!(
+                before.state,
+                MissionLeadState::Requirements { .. }
+            ));
+            let completion_id = f.close(&f.mission, kind);
+            let admission = MissionService::new(f.accounts.clone(), f.store.workspace_id)
+                .get(f.mission.id)
+                .unwrap();
+            assert_eq!(admission.lifecycle, MissionLifecycle::Admitted);
+            assert_eq!(
+                f.read().unwrap(),
+                MissionLeadRequirements {
+                    identity: before.identity,
+                    state: MissionLeadState::Closed {
+                        completion_id,
+                        disposition
+                    },
+                }
+            );
+            let db = Connection::open(&f.store.path).unwrap();
+            assert_eq!(
+                db.execute("DELETE FROM events WHERE kind='mission.completed'", [])
+                    .unwrap(),
+                1
+            );
+            assert_eq!(f.read(), Err(EvidenceUnavailable));
+        }
+    }
+
+    fn conflicting_recording_event(change: &str) {
+        let f = Fixture::ready();
+        let id = f.close(&f.mission, "concluded");
+        assert!(matches!(
+            f.read().unwrap().state,
+            MissionLeadState::Closed { completion_id, .. } if completion_id == id
+        ));
+        let db = Connection::open(&f.store.path).unwrap();
+        assert_eq!(db.execute(change, []).unwrap(), 1);
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_07_recording_event_clock_must_match_the_completion() {
+        conflicting_recording_event(
+            "UPDATE events SET occurred_at_ms=occurred_at_ms+1 WHERE kind='mission.completed'",
+        );
+    }
+
+    #[test]
+    fn case_07_recording_event_digest_must_have_one_owner() {
+        conflicting_recording_event(
+            "INSERT INTO events(workspace_id,kind,payload_json,occurred_at_ms,predecessor_kind)
+             SELECT workspace_id,kind,
+                 json_set(payload_json,'$.missionId','0b65c737-53c5-492e-a299-9c8bcd0c56c4'),
+                 occurred_at_ms,'unchained' FROM events WHERE kind='mission.completed'",
+        );
+    }
+
+    #[test]
+    fn case_07_recording_event_completion_id_must_have_one_owner() {
+        conflicting_recording_event(
+            "INSERT INTO events(workspace_id,kind,payload_json,occurred_at_ms,predecessor_kind)
+             SELECT workspace_id,kind,json_set(payload_json,
+                 '$.missionId','0b65c737-53c5-492e-a299-9c8bcd0c56c4',
+                 '$.digestValue',lower(hex(zeroblob(32)))),
+                 occurred_at_ms,'unchained' FROM events WHERE kind='mission.completed'",
+        );
+    }
+
+    fn mismatched_condition(closed: bool) {
+        let f = Fixture::ready();
+        if closed {
+            f.close(&f.mission, "abandoned");
+        }
+        let expected = f.read().unwrap();
+        let (sibling, _) = completed_sibling(&f);
+        assert_eq!(f.read().unwrap(), expected);
+        // The two foreign keys independently match even when they refer to
+        // different Missions. Keep both parents and the other ordinals intact.
+        let db = Connection::open(&f.store.path).unwrap();
+        db.execute_batch("DROP TRIGGER mission_completion_conditions_no_update")
+            .unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE mission_completion_conditions SET mission_id=?1
+                 WHERE mission_id=?2 AND condition_ordinal=0",
+                [f.mission.id.to_string(), sibling.to_string()],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_07_an_open_mission_cannot_own_a_siblings_result() {
+        mismatched_condition(false);
+    }
+
+    #[test]
+    fn case_07_a_closed_mission_cannot_own_a_siblings_result() {
+        mismatched_condition(true);
+    }
+
+    #[test]
+    fn case_04_the_latest_publication_must_have_one_matching_owner() {
+        for (name, sql) in [
+            ("missing", "DELETE FROM events WHERE kind='project.policy_published' AND json_extract(payload_json,'$.policy.revision')=2"),
+            ("duplicate", "INSERT INTO events(workspace_id,kind,payload_json,occurred_at_ms,predecessor_kind)
+                SELECT workspace_id,kind,payload_json,occurred_at_ms,'unchained' FROM events
+                WHERE kind='project.policy_published' AND json_extract(payload_json,'$.policy.revision')=2"),
+            ("mismatched clock", "UPDATE events SET occurred_at_ms=occurred_at_ms+1 WHERE kind='project.policy_published' AND json_extract(payload_json,'$.policy.revision')=2"),
+            ("mismatched minimum", "UPDATE events SET payload_json=json_set(payload_json,
+                '$.policy.teamLeadSelection.trackRecordRequirements[0].minimumCount', 3)
+                WHERE kind='project.policy_published' AND json_extract(payload_json,'$.policy.revision')=2"),
+            ("Event without its latest revision", "DELETE FROM project_policy_revisions WHERE revision=2"),
+            ("earlier publication missing", "DELETE FROM events WHERE kind='project.policy_published' AND json_extract(payload_json,'$.policy.revision')=1"),
+        ] {
+            let f = Fixture::ready();
+            f.publish(Some(1), (TrackRecordEvidenceKind::MissionOutcome, 1), true);
+            assert_eq!(f.member().capabilities, LeadCapabilityComparison::Missing(vec![ArtifactProduce]));
+            let db = Connection::open(&f.store.path).unwrap();
+            if sql.starts_with("DELETE FROM project_policy_revisions") {
+                db.execute_batch("DROP TRIGGER project_policy_revisions_no_delete").unwrap();
+            }
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{name}");
+            assert_eq!(f.read(), Err(EvidenceUnavailable), "{name}");
+        }
+    }
+
+    #[test]
+    fn case_04_a_historical_publication_must_name_one_typed_owner() {
+        let mut missed = Vec::new();
+        for (case, replacement_revision) in [
+            ("extra revision last", Some(r#""revision":1,"revision":3"#)),
+            ("extra revision first", Some(r#""revision":3,"revision":1"#)),
+            ("equal duplicates", Some(r#""revision":1,"revision":1"#)),
+            ("boolean", Some(r#""revision":true"#)),
+            ("different Workspace", None),
+        ] {
+            let f = Fixture::ready();
+            f.publish(Some(1), (TrackRecordEvidenceKind::MissionOutcome, 1), true);
+            let selected = f.read().unwrap();
+            assert_eq!(selected.identity.project_id, f.mission.project_id);
+            assert!(matches!(
+                selected.state,
+                MissionLeadState::Requirements {
+                    policy: LeadPolicy::Aligned { revision: 2, .. },
+                    ..
+                }
+            ));
+            let db = Connection::open(&f.store.path).unwrap();
+            let publication = |revision: i64| -> String {
+                db.query_row(
+                    "SELECT payload_json FROM events WHERE kind='project.policy_published'
+                     AND json_extract(payload_json,'$.policy.projectId')=?1
+                     AND json_extract(payload_json,'$.policy.revision')=?2",
+                    rusqlite::params![f.mission.project_id.to_string(), revision],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            let latest = publication(2);
+            let first = publication(1);
+            let changed = match replacement_revision {
+                Some(fields) => first.replace(r#""revision":1"#, fields),
+                None => first.replace(
+                    &f.store.workspace_id.to_string(),
+                    &Uuid::new_v4().to_string(),
+                ),
+            };
+            assert_ne!(first, changed, "{case}");
+            assert_eq!(
+                db.execute(
+                    "UPDATE events SET payload_json=?1
+                     WHERE kind='project.policy_published' AND payload_json=?2",
+                    rusqlite::params![changed, first],
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(publication(2), latest);
+            if f.read() != Err(EvidenceUnavailable) {
+                missed.push(case);
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "historical references accepted or misclassified: {missed:?}"
+        );
+    }
+
+    #[test]
+    fn case_04_a_broken_charter_or_admission_is_not_a_missing_mission() {
+        for kind in ["project.created", "mission.admitted"] {
+            let f = Fixture::ready();
+            let identity = f.read().unwrap().identity;
+            let db = Connection::open(&f.store.path).unwrap();
+            assert_eq!(db.execute("DELETE FROM events WHERE kind=?1 AND
+                (json_extract(payload_json,'$.project.id')=?2 OR json_extract(payload_json,'$.mission.id')=?3)",
+                rusqlite::params![kind, identity.project_id.to_string(), identity.mission_id.to_string()]).unwrap(), 1);
+            assert_eq!(f.read(), Err(EvidenceUnavailable), "{kind}");
+        }
+        let f = Fixture::ready();
+        let owner = MissionService::new(f.accounts.clone(), f.store.workspace_id);
+        let other = Uuid::new_v4();
+        assert_eq!(
+            observe(&owner, other),
+            Err(MissionLeadRequirementsError::MissionNotFound)
+        );
+        let original = f.read().unwrap();
+        let db = Connection::open(&f.store.path).unwrap();
+        assert_eq!(db.execute("INSERT INTO events(workspace_id,kind,payload_json,occurred_at_ms,predecessor_kind)
+            SELECT workspace_id,kind,json_set(payload_json,'$.mission.id',?1),occurred_at_ms,'unchained'
+            FROM events WHERE kind='mission.admitted'", [other.to_string()]).unwrap(), 1);
+        assert_eq!(observe(&owner, other), Err(EvidenceUnavailable));
+        assert_eq!(f.read().unwrap(), original);
+    }
+
+    // Use the same Event each time. Only its subject spelling changes between
+    // probes. An unrelated UUID must stay unrelated even in its short form.
+    fn check_event_subject(
+        f: &Fixture,
+        mission: Uuid,
+        (kind, field, other): (&str, &str, Uuid),
+        selected: Uuid,
+        alternate: String,
+    ) {
+        assert_ne!(other, selected);
+        assert_eq!(Uuid::parse_str(&alternate).unwrap(), selected);
+        assert_ne!(alternate, selected.to_string());
+        let owner = MissionService::new(f.accounts.clone(), f.store.workspace_id);
+        let before = observe(&owner, mission);
+        if mission == f.mission.id {
+            assert!(before.is_ok());
+        } else {
+            assert_eq!(before, Err(MissionLeadRequirementsError::MissionNotFound));
+        }
+        let db = Connection::open(&f.store.path).unwrap();
+        let sequence: i64 = db
+            .query_row(
+                "SELECT sequence FROM events WHERE kind=?1 AND json_extract(payload_json, ?2)=?3",
+                rusqlite::params![kind, field, other.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let changed = |name: String| {
+            assert_eq!(db.execute(
+                "UPDATE events SET payload_json=json_set(payload_json, ?1, ?2) WHERE sequence=?3",
+                rusqlite::params![field, name, sequence],
+            ).unwrap(), 1);
+            observe(&owner, mission)
+        };
+        assert_eq!(changed(other.simple().to_string()), before);
+        assert_eq!(changed(selected.to_string()), Err(EvidenceUnavailable));
+        assert_eq!(changed(alternate), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_04_uuid_spelling_cannot_hide_an_orphan_admission() {
+        let absent = Uuid::from_u128(0xb135eb5a_4bdf_4e3b_ad89_f4ace33263dd);
+        for alternate in [
+            absent.simple().to_string(),
+            absent.to_string().to_ascii_uppercase(),
+        ] {
+            let f = Fixture::ready();
+            check_event_subject(
+                &f,
+                absent,
+                ("mission.admitted", "$.mission.id", f.mission.id),
+                absent,
+                alternate,
+            );
+        }
+    }
+
+    fn other_project(f: &Fixture) -> Uuid {
+        ProjectService::new(f.accounts.clone(), f.store.workspace_id)
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id != f.mission.project_id)
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn case_04_uuid_spelling_cannot_hide_an_orphan_publication() {
+        let f = Fixture::new();
+        let other = other_project(&f);
+        ProjectPolicyService::new(f.accounts.clone(), f.store.workspace_id)
+            .publish(other, 1, None, c4_policy_draft())
+            .unwrap();
+        assert!(matches!(
+            f.read().unwrap().state,
+            MissionLeadState::Requirements {
+                policy: LeadPolicy::Unpublished,
+                ..
+            }
+        ));
+        let project = f.mission.project_id;
+        check_event_subject(
+            &f,
+            f.mission.id,
+            ("project.policy_published", "$.policy.projectId", other),
+            project,
+            project.urn().to_string(),
+        );
+    }
+
+    #[test]
+    fn case_04_uuid_spelling_cannot_hide_a_second_project_creation() {
+        let f = Fixture::ready();
+        let project = f.mission.project_id;
+        check_event_subject(
+            &f,
+            f.mission.id,
+            ("project.created", "$.project.id", other_project(&f)),
+            project,
+            project.braced().to_string(),
+        );
+    }
+
+    #[test]
+    fn case_04_uuid_spelling_cannot_hide_a_charter_revision() {
+        let f = Fixture::ready();
+        let other = other_project(&f);
+        ProjectService::new(f.accounts.clone(), f.store.workspace_id)
+            .revise_charter(other, 1, charter("Separate change."))
+            .unwrap();
+        let project = f.mission.project_id;
+        check_event_subject(
+            &f,
+            f.mission.id,
+            ("project.charter_revised", "$.project_id", other),
+            project,
+            project.simple().to_string(),
+        );
+    }
+
+    fn completed_sibling(f: &Fixture) -> (Uuid, Uuid) {
+        let mut draft = mission_draft(&f.prepared);
+        draft.success_conditions = C4_CONDITIONS.map(str::to_owned).to_vec();
+        let sibling = MissionService::new(f.accounts.clone(), f.store.workspace_id)
+            .admit(draft)
+            .unwrap();
+        assert_ne!(sibling.id, f.mission.id);
+        (sibling.id, f.close(&sibling, "concluded"))
+    }
+
+    // Keep the genuine sibling's subject and add the selected subject on
+    // either side of it. A scalar lookup alone can see only one occurrence.
+    fn duplicate_mission_selector(kind: &str, key: &str, selected_first: bool) {
+        let f = Fixture::ready();
+        let owner = MissionService::new(f.accounts.clone(), f.store.workspace_id);
+        let (other, mission) = if kind == "mission.completed" {
+            let (other, _) = completed_sibling(&f);
+            assert!(f.read().is_ok());
+            (other, f.mission.id)
+        } else {
+            let absent = Uuid::new_v4();
+            assert_eq!(
+                observe(&owner, absent),
+                Err(MissionLeadRequirementsError::MissionNotFound)
+            );
+            (f.mission.id, absent)
+        };
+        let db = Connection::open(&f.store.path).unwrap();
+        let (sequence,original):(i64,String) = db.query_row(
+            "SELECT sequence, payload_json FROM events WHERE kind=?1 AND
+             (json_extract(payload_json,'$.missionId')=?2 OR json_extract(payload_json,'$.mission.id')=?2)",
+            rusqlite::params![kind,other.to_string()],|row| Ok((row.get(0)?,row.get(1)?))
+        ).unwrap();
+        let sibling = format!(r#""{key}":"{other}""#);
+        let selected = format!(r#""{key}":"{mission}""#);
+        assert_eq!(original.matches(&sibling).count(), 1);
+        let both = if selected_first {
+            format!("{selected},{sibling}")
+        } else {
+            format!("{sibling},{selected}")
+        };
+        let mixed = original.replace(&sibling, &both);
+        assert_eq!(
+            db.execute(
+                "UPDATE events SET payload_json=?1 WHERE sequence=?2",
+                rusqlite::params![mixed, sequence]
+            )
+            .unwrap(),
+            1
+        );
+        let stored: String = db
+            .query_row(
+                "SELECT payload_json FROM events WHERE sequence=?1",
+                [sequence],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.contains(&both));
+        assert_eq!(
+            observe(&owner, mission),
+            Err(EvidenceUnavailable),
+            "{kind}, selected first {selected_first}"
+        );
+    }
+
+    #[test]
+    fn case_04_duplicate_admission_selectors_cannot_hide_local_evidence() {
+        for first in [true, false] {
+            duplicate_mission_selector("mission.admitted", "id", first);
+        }
+        let f = Fixture::ready();
+        let owner = MissionService::new(f.accounts.clone(), f.store.workspace_id);
+        let absent = Uuid::new_v4();
+        assert_eq!(
+            observe(&owner, absent),
+            Err(MissionLeadRequirementsError::MissionNotFound)
+        );
+        let db = Connection::open(&f.store.path).unwrap();
+        assert_eq!(
+            db.execute(
+                r#"UPDATE events SET payload_json=substr(payload_json,1,length(payload_json)-1)
+               || ',"mission":{"id":"' || ?1 || '"}}' WHERE kind='mission.admitted'"#,
+                [absent.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(observe(&owner, absent), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_07_duplicate_completion_selectors_cannot_hide_local_evidence() {
+        for first in [true, false] {
+            duplicate_mission_selector("mission.completed", "missionId", first);
+        }
+    }
+
+    #[test]
+    fn case_07_duplicate_digest_cannot_hide_a_second_recording_event() {
+        let f = Fixture::ready();
+        let (other, _) = completed_sibling(&f);
+        let id = f.close(&f.mission, "concluded");
+        assert!(
+            matches!(f.read().unwrap().state, MissionLeadState::Closed { completion_id, .. } if completion_id == id)
+        );
+        let db = Connection::open(&f.store.path).unwrap();
+        assert_eq!(db.execute(
+            r#"UPDATE events SET payload_json=substr(payload_json,1,length(payload_json)-1)
+               || ',"digestValue":"' || (SELECT json_extract(payload_json,'$.digestValue') FROM events
+               WHERE kind='mission.completed' AND json_extract(payload_json,'$.completionId')=?1) || '"}'
+               WHERE kind='mission.completed' AND json_extract(payload_json,'$.missionId')=?2"#,
+            rusqlite::params![id.to_string(),other.to_string()]
+        ).unwrap(),1);
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_07_uuid_spelling_cannot_hide_a_completion_of_an_open_mission() {
+        let f = Fixture::ready();
+        let (other, _) = completed_sibling(&f);
+        let mission = f.mission.id;
+        check_event_subject(
+            &f,
+            mission,
+            ("mission.completed", "$.missionId", other),
+            mission,
+            mission.simple().to_string(),
+        );
+    }
+
+    #[test]
+    fn case_07_uuid_spelling_cannot_hide_a_duplicate_completion_id() {
+        let f = Fixture::ready();
+        let (_, other) = completed_sibling(&f);
+        let id = f.close(&f.mission, "concluded");
+        check_event_subject(
+            &f,
+            f.mission.id,
+            ("mission.completed", "$.completionId", other),
+            id,
+            id.braced().to_string().to_ascii_uppercase(),
+        );
+    }
+
+    #[test]
+    fn case_05_a_superseded_activation_can_have_an_active_successor() {
+        let f = Fixture::ready();
+        let first = f.member();
+        let (address, inspector) = serve_ollama_inspections(3);
+        let models = LocalModelActivationService::new(
+            f.accounts.clone(),
+            f.store.workspace_id,
+            LocalModelEndpoint::new(address).unwrap(),
+        );
+        let review = models.inspect(MODEL_NAME, MODEL_DIGEST).unwrap();
+        let configured = models
+            .activate(review.clone(), vec![ProviderFeature::Completion])
+            .unwrap();
+        let changed = f
+            .configurations()
+            .configure(
+                first.resident_id,
+                Some(first.current_configuration_id),
+                configured.id,
+                vec![BeaconCapability::WorkCreateMission, WorkCoordinateMission],
+            )
+            .unwrap();
+        models.deactivate(configured.id).unwrap();
+        let successor = models
+            .activate(review, vec![ProviderFeature::Completion])
+            .unwrap();
+        inspector.join().unwrap();
+        let current = f.member();
+        assert_ne!(successor.id, configured.id);
+        assert_eq!(current.current_configuration_id, changed.id);
+        assert_eq!(
+            current.admission_configuration_id,
+            first.admission_configuration_id
+        );
+        assert_eq!(
+            current.binding,
+            LeadBinding::Configured {
+                activation_id: configured.id,
+                latest_activation_id: successor.id,
+                latest_state: LocalModelActivationState::Active,
+                superseded: true,
+            }
+        );
+        assert_eq!(
+            current.capabilities,
+            LeadCapabilityComparison::Unavailable(vec![LeadComparisonGap::ConfigurationChanged])
+        );
+    }
+
+    #[test]
+    fn case_05_the_event_and_stored_subject_must_agree() {
+        // Plant one additional Event. The original owning Event and row still agree.
+        for (kind, attribute, value) in [
+            (
+                "resident.configuration_set",
+                "$.decision.residentId",
+                Uuid::new_v4().to_string(),
+            ),
+            (
+                "resident.activated",
+                "$.decision.id",
+                Uuid::new_v4().to_string(),
+            ),
+            (
+                "local_model.activated",
+                "$.activation.binding.modelName",
+                "unrelated".into(),
+            ),
+            (
+                "local_model.activated",
+                "$.activation.id",
+                Uuid::new_v4().to_string(),
+            ),
+        ] {
+            let f = Fixture::ready();
+            let member = f.member();
+            let db = Connection::open(&f.store.path).unwrap();
+            assert_eq!(db.execute("INSERT INTO events(workspace_id,kind,payload_json,occurred_at_ms,predecessor_kind)
+                SELECT workspace_id,kind,json_set(payload_json,?1,?2),occurred_at_ms,'unchained'
+                FROM events WHERE kind=?3 AND (kind='local_model.activated' OR json_extract(payload_json,'$.decision.residentId')=?4)
+                ORDER BY sequence DESC LIMIT 1",rusqlite::params![attribute, value, kind, member.resident_id.to_string()]).unwrap(), 1);
+            assert_eq!(f.read(), Err(EvidenceUnavailable), "{kind} {attribute}");
+        }
+    }
+
+    #[test]
+    fn case_07_a_completion_cannot_redirect_the_project_read() {
+        let f = Fixture::ready();
+        f.close(&f.mission, "abandoned");
+        assert!(matches!(
+            f.read().unwrap().state,
+            MissionLeadState::Closed { .. }
+        ));
+        let db = Connection::open(&f.store.path).unwrap();
+        db.execute_batch("DROP TRIGGER mission_completions_no_update")
+            .unwrap();
+        let other: String = db
+            .query_row(
+                "SELECT id FROM projects WHERE workspace_id=?1 AND id<>?2",
+                rusqlite::params![
+                    f.store.workspace_id.to_string(),
+                    f.mission.project_id.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE mission_completions SET project_id=?1 WHERE mission_id=?2",
+                [other, f.mission.id.to_string()],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    fn closed_project_limit(table: &str, column: &str, selector: &str) {
+        let f = Fixture::ready();
+        let completion_id = f.close(&f.mission, "concluded");
+        let original = f.read().unwrap();
+        assert_eq!(
+            original.state,
+            MissionLeadState::Closed {
+                completion_id,
+                disposition: beacond::CompletionDisposition::Concluded,
+            }
+        );
+        let db = Connection::open(&f.store.path).unwrap();
+        let project = f.mission.project_id.to_string();
+        let length = format!("length(CAST({column} AS BLOB))");
+        // Insignificant JSON whitespace keeps the creation evidence equivalent.
+        // Only the byte bound should distinguish these two closed reads.
+        for size in [65_536_i64, 65_537] {
+            assert_eq!(
+                db.execute(
+                    &format!("UPDATE {table} SET {column}={column}||printf('%*s',?2-{length},'') WHERE {selector}"),
+                    rusqlite::params![project, size],
+                ).unwrap(),
+                1,
+            );
+            let (measured, characters): (i64, i64) = db
+                .query_row(
+                    &format!("SELECT {length}, length({column}) FROM {table} WHERE {selector}"),
+                    [&project],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(measured, size);
+            // The Charter contains a multibyte apostrophe. Even the one-byte
+            // excess would be missed if the reader counted characters.
+            assert!(characters < 65_536);
+            let expected = if size == 65_536 {
+                Ok(original.clone())
+            } else {
+                Err(EvidenceUnavailable)
+            };
+            assert_eq!(f.read(), expected, "{table}.{column} at {size}");
+        }
+    }
+
+    #[test]
+    fn case_08_closed_mission_bounds_the_project_creation_event() {
+        closed_project_limit(
+            "events",
+            "payload_json",
+            "kind='project.created' AND json_extract(payload_json,'$.project.id')=?1",
+        );
+    }
+
+    #[test]
+    fn case_08_closed_mission_bounds_the_creation_charter() {
+        closed_project_limit(
+            "project_charter_revisions",
+            "desired_outcomes_json",
+            "project_id=?1 AND revision=1",
+        );
+    }
+
+    #[test]
+    fn case_08_mission_and_policy_payload_limits_use_bytes() {
+        // Only pad JSON with insignificant whitespace. The typed value, owner
+        // and Event agree at the exact limit and still agree one byte over it.
+        for (table, field, filter, limit) in [
+            (
+                "events",
+                "payload_json",
+                "kind='mission.admitted'",
+                1_048_576,
+            ),
+            (
+                "events",
+                "payload_json",
+                "kind='project.policy_published'",
+                65_536,
+            ),
+            (
+                "project_policy_revisions",
+                "required_capabilities_json",
+                "revision=1",
+                65_536,
+            ),
+            (
+                "project_policy_revisions",
+                "track_record_requirements_json",
+                "revision=1",
+                65_536,
+            ),
+        ] {
+            let f = Fixture::ready();
+            let original = f.read().unwrap();
+            let db = Connection::open(&f.store.path).unwrap();
+            if table == "project_policy_revisions" {
+                db.execute_batch("DROP TRIGGER project_policy_revisions_no_update")
+                    .unwrap();
+            }
+            let bytes = || {
+                db.query_row(
+                    &format!("SELECT length(CAST({field} AS BLOB)) FROM {table} WHERE {filter}"),
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+            };
+            for size in [limit, limit + 1] {
+                assert_eq!(db.execute(&format!("UPDATE {table} SET {field} = {field} || printf('%*s',?1,'') WHERE {filter}"),
+                    [size - bytes()]).unwrap(), 1);
+                assert_eq!(bytes(), size);
+                let expected = if size == limit {
+                    Ok(original.clone())
+                } else {
+                    Err(EvidenceUnavailable)
+                };
+                assert_eq!(f.read(), expected, "{field} {filter} at {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn case_08_resident_history_at_256_and_257() {
+        let f = Fixture::ready();
+        let first = f.member();
+        let lifecycle = ResidentLifecycleService::new(f.accounts.clone(), f.store.workspace_id);
+        let mut member = lifecycle
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == first.resident_id)
+            .unwrap();
+        for revision in 2..=256 {
+            member = if revision % 2 == 0 {
+                lifecycle.suspend(member.id, member.latest_decision_id)
+            } else {
+                lifecycle.reactivate(member.id, member.latest_decision_id)
+            }
+            .unwrap();
+        }
+        let db = Connection::open(&f.store.path).unwrap();
+        let history = || {
+            db.query_row(
+                "SELECT count(*) FROM resident_lifecycle_decisions WHERE resident_id=?1",
+                [first.resident_id.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(history(), 256);
+        assert_eq!(
+            f.member(),
+            beacond::LeadMember {
+                lifecycle: ResidentLifecycle::Suspended,
+                ..first.clone()
+            }
+        );
+        lifecycle
+            .reactivate(member.id, member.latest_decision_id)
+            .unwrap();
+        assert_eq!(history(), 257);
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_08_policy_history_at_256_and_257() {
+        let f = Fixture::ready();
+        for revision in 2..=256 {
+            f.publish(
+                Some(revision - 1),
+                (TrackRecordEvidenceKind::MissionOutcome, 1),
+                revision % 2 == 0,
+            );
+        }
+        assert!(matches!(
+            f.read().unwrap().state,
+            MissionLeadState::Requirements {
+                policy: LeadPolicy::Aligned { revision: 256, .. },
+                ..
+            }
+        ));
+        f.publish(
+            Some(256),
+            (TrackRecordEvidenceKind::MissionOutcome, 1),
+            false,
+        );
+        let db = Connection::open(&f.store.path).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM project_policy_revisions", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            257
+        );
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    // Artificial volume for an unrelated subject, strictly in one disposable store.
+    // These rows exercise the preflight only. They are not a replayable Event chain.
+    fn pad_events(db: &Connection, kind: &str, count: i64, size: Option<i64>) {
+        let bytes: i64 = db
+            .query_row(
+                "SELECT length(CAST(payload_json AS BLOB)) FROM events WHERE kind=?1 LIMIT 1",
+                [kind],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let total = size.unwrap_or(bytes * count);
+        assert!(count >= 1 && total / count >= bytes);
+        let added = db.execute(
+            "WITH RECURSIVE copies(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM copies WHERE n<?2)
+             INSERT INTO events(workspace_id,kind,payload_json,occurred_at_ms,predecessor_kind)
+             SELECT workspace_id,kind,payload_json || printf('%*s',?3 + (n<=?4),''),occurred_at_ms,'unchained'
+             FROM (SELECT * FROM events WHERE kind=?1 ORDER BY sequence DESC LIMIT 1), copies",
+            rusqlite::params![kind, count, total/count-bytes, total%count]).unwrap();
+        assert_eq!(added as i64, count);
+    }
+
+    #[test]
+    fn case_08_even_unrelated_publications_count_toward_the_workspace_bound() {
+        let f = Fixture::ready();
+        let original = f.read().unwrap();
+        let db = Connection::open(&f.store.path).unwrap();
+        let other: String = db
+            .query_row(
+                "SELECT id FROM projects WHERE id!=?1",
+                [f.mission.project_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        ProjectPolicyService::new(f.accounts.clone(), f.store.workspace_id)
+            .publish(Uuid::parse_str(&other).unwrap(), 1, None, c4_policy_draft())
+            .unwrap();
+        assert_eq!(f.read().unwrap(), original);
+        let count = || {
+            db.query_row(
+                "SELECT count(*) FROM events WHERE kind='project.policy_published'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(), 2);
+        pad_events(&db, "project.policy_published", 9_998, None);
+        assert_eq!(count(), 10_000);
+        assert_eq!(f.read().unwrap(), original);
+        pad_events(&db, "project.policy_published", 1, None);
+        assert_eq!(count(), 10_001);
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_08_combined_member_events_count_total_and_largest_have_separate_limits() {
+        for (index, limit) in [10_000, 16 * 1024 * 1024, 65_536].into_iter().enumerate() {
+            let f = Fixture::ready();
+            let expected = f.read().unwrap();
+            let lifecycle = ResidentLifecycleService::new(f.accounts.clone(), f.store.workspace_id);
+            let other = lifecycle
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|resident| {
+                    f.mission
+                        .members
+                        .iter()
+                        .all(|m| m.resident_id != resident.id)
+                })
+                .unwrap();
+            lifecycle
+                .suspend(other.id, other.latest_decision_id)
+                .unwrap();
+            assert_eq!(f.read().unwrap(), expected, "genuine unrelated suspension");
+            let db = Connection::open(&f.store.path).unwrap();
+            let sizes = || {
+                db.query_row(
+                    "SELECT count(*),sum(bytes),max(bytes) FROM
+                (SELECT length(CAST(payload_json AS BLOB)) bytes FROM events
+                 WHERE kind LIKE 'resident.%' OR kind LIKE 'local_model.%')",
+                    [],
+                    |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?]),
+                )
+                .unwrap()
+            };
+            let kind = "resident.suspended";
+            match index {
+                0 => pad_events(&db, kind, limit - sizes()[0], None),
+                1 => pad_events(&db, kind, 300, Some(limit - sizes()[1])),
+                _ => pad_events(&db, kind, 1, Some(limit)),
+            }
+            assert_eq!(sizes()[index], limit);
+            assert_eq!(f.read().unwrap(), expected, "boundary {limit}");
+            if index == 0 {
+                pad_events(&db, kind, 1, None);
+            } else {
+                assert_eq!(db.execute("UPDATE events SET payload_json=payload_json||' ' WHERE sequence=(SELECT max(sequence) FROM events WHERE kind=?1)", [kind]).unwrap(),1);
+            }
+            let over = sizes();
+            assert_eq!(over[index], limit + 1);
+            assert_eq!(over[0] > 10_000, index == 0);
+            assert_eq!(over[1] > 16 * 1024 * 1024, index == 1);
+            assert_eq!(over[2] > 65_536, index == 2);
+            assert_eq!(f.read(), Err(EvidenceUnavailable), "excess over {limit}");
+        }
+    }
+
+    // Compare complete typed rows, including BLOBs, counts and the saved chain head.
+    // data_version also catches a commit that would leave the same final rows.
+    type StoreRows = std::collections::BTreeMap<String, Vec<Vec<rusqlite::types::Value>>>;
+
+    fn snapshot(db: &Connection) -> (i64, i64, StoreRows) {
+        let version = db
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        let position = db
+            .query_row("SELECT max(sequence) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let mut rows = StoreRows::new();
+        let mut tables = db
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+            .unwrap();
+        for table in tables.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            let table = table.unwrap();
+            let mut statement = db
+                .prepare(&format!("SELECT * FROM \"{}\"", table.replace('"', "\"\"")))
+                .unwrap();
+            let width = statement.column_count();
+            let values = statement
+                .query_map([], |r| {
+                    (0..width)
+                        .map(|i| r.get(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows.insert(table, values);
+        }
+        for table in [
+            "missions",
+            "events",
+            "runs",
+            "receipts",
+            "project_policy_revisions",
+            "security_events",
+        ] {
+            assert!(rows.contains_key(table), "{table}");
+        }
+        (version, position, rows)
+    }
+
+    #[test]
+    fn case_10_queries_do_not_commit_or_change_rows_across_service_restart() {
+        let Fixture {
+            accounts,
+            mission,
+            store,
+            ..
+        } = Fixture::ready();
+        let repeat = |accounts: Arc<OperatorAccountService>| {
+            let db = Connection::open(&store.path).unwrap();
+            let owner = MissionService::new(accounts, store.workspace_id);
+            let before = snapshot(&db);
+            let first = observe(&owner, mission.id).unwrap();
+            // Avoid printing any database contents on failure.
+            assert!(before == snapshot(&db), "first read changed the store");
+            assert_eq!(observe(&owner, mission.id).unwrap(), first);
+            assert!(before == snapshot(&db), "repeat read changed the store");
+            eprintln!(
+                "LEAD_READ_STABLE tables={} events={} last_sequence={} runs={} receipts={}",
+                before.2.len(),
+                before.2["events"].len(),
+                before.1,
+                before.2["runs"].len(),
+                before.2["receipts"].len()
+            );
+            first
+        };
+        let prior = repeat(accounts); // drops both the service and every connection
+        let reopened = Supervisor::bootstrap(StartupConfig {
+            store_path: store.path.clone(),
+            initial_workspace_name: "Personal".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(reopened.workspace.id, store.workspace_id);
+        let accounts = Arc::new(OperatorAccountService::open(&store.path).unwrap());
+        assert_eq!(
+            accounts
+                .authenticate_password(
+                    SecretString::new("a long local passphrase".to_owned()),
+                    beacond::AccessOrigin::SameMachine,
+                )
+                .unwrap()
+                .phase,
+            OperatorSessionPhase::Unlocked
+        );
+        assert_eq!(repeat(accounts), prior);
+    }
+
+    #[test]
+    fn case_04_a_missing_condition_is_contradictory_admission_evidence() {
+        let f = Fixture::ready();
+        assert!(f.read().is_ok());
+        let db = Connection::open(&f.store.path).unwrap();
+        db.execute_batch("DROP TRIGGER mission_success_conditions_no_delete")
+            .unwrap();
+        assert_eq!(
+            db.execute(
+                "DELETE FROM mission_success_conditions WHERE mission_id=?1 AND ordinal=1",
+                [f.mission.id.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_05_unreadable_event_scope_is_not_proved_unrelated() {
+        let f = Fixture::ready();
+        assert!(f.read().is_ok());
+        let db = Connection::open(&f.store.path).unwrap();
+        assert_eq!(
+            db.execute(
+                "INSERT INTO events(workspace_id,kind,payload_json,occurred_at_ms,predecessor_kind)
+            SELECT workspace_id,kind,json_remove(payload_json,'$.decision.residentId'),
+            occurred_at_ms,'unchained' FROM events WHERE kind='resident.activated' LIMIT 1",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(f.read(), Err(EvidenceUnavailable));
+    }
+
+    #[test]
+    fn case_01_only_the_admitted_roster_and_current_requirements() {
+        let f = Fixture::new();
+        f.publish(None, (TrackRecordEvidenceKind::MissionOutcome, 1), false);
+        for (revision, expected) in [(1, vec![]), (2, vec![ArtifactProduce])] {
+            if revision == 2 {
+                f.publish(Some(1), (TrackRecordEvidenceKind::MissionOutcome, 1), true);
+            }
+            let result = f.read().unwrap();
+            let id = &result.identity;
+            assert_eq!(id.workspace_id, f.store.workspace_id);
+            assert_eq!(id.mission_id, f.mission.id);
+            assert_eq!(id.project_id, f.prepared.project.id);
+            assert_eq!(id.team_id, f.prepared.team.id);
+            assert_eq!(id.admitted_charter_revision, 1);
+            let MissionLeadState::Requirements {
+                current_charter_revision,
+                budget_boundary,
+                policy,
+                members,
+                ..
+            } = result.state
+            else {
+                panic!("open Mission")
+            };
+            assert_eq!(current_charter_revision, 1);
+            assert_eq!(budget_boundary, beacond::BudgetBoundary::NoSpend);
+            assert!(matches!(policy, LeadPolicy::Aligned { revision: r, .. } if r == revision));
+            assert_eq!(members.len(), 2);
+            for (member, config) in members.iter().zip(&f.prepared.configurations) {
+                assert_eq!(member.resident_id, config.resident_id);
+                assert_eq!(member.admission_configuration_id, config.id);
+                assert_eq!(member.current_configuration_id, config.id);
+            }
+            assert_eq!(
+                members[0].capabilities,
+                LeadCapabilityComparison::Missing(expected.clone())
+            );
+            let mut second = vec![WorkCoordinateMission];
+            second.extend(expected);
+            assert_eq!(
+                members[1].capabilities,
+                LeadCapabilityComparison::Missing(second)
+            );
+        }
+    }
 }

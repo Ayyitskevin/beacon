@@ -123,18 +123,24 @@ function policyToCite(observation: ClassificationObservation): string {
   return `This classification will cite Policy revision ${policy.policyRevision} (Charter revision ${policy.charterRevision}).`;
 }
 
+type ClassificationProps = {
+  mission: MissionView;
+  /** Navigation, not a classification: the Policy surface already exists and owns publication. */
+  onOpenProjectPolicy?: () => void;
+};
+
 /// The Mission's impact classification: one snapshot, and the Operator's own judgment.
 ///
 /// A classification is not a completion, not a preparation and not a publication, and recording one
 /// says nothing about whether an Outcome could be prepared or published.
-export function MissionClassification({
-  mission,
-  onOpenProjectPolicy,
-}: {
-  mission: MissionView;
-  /** Navigation, not a classification: the Policy surface already exists and owns publication. */
-  onOpenProjectPolicy?: () => void;
-}) {
+export function MissionClassification(props: ClassificationProps) {
+  // Keep the form mounted across reads. A different Mission, Project or Workspace must never
+  // inherit even one render of the previous draft, observation or unresolved attempt.
+  const { workspaceId, projectId, id } = props.mission;
+  return <ClassificationPanel key={`${workspaceId}/${projectId}/${id}`} {...props} />;
+}
+
+function ClassificationPanel({ mission, onOpenProjectPolicy }: ClassificationProps) {
   const classes = useStyles();
   // `undefined` is "not answered yet"; an answered observation always carries its own cursor.
   const [observation, setObservation] = useState<ClassificationObservation | undefined>(undefined);
@@ -159,7 +165,7 @@ export function MissionClassification({
    *  same render, so they move together and it can never disagree -- the defect C4 measured. A
    *  generation is bumped by a Mission change, a newer leg and unmount, and a leg whose generation is
    *  no longer current writes nothing and starts nothing. */
-  const live = useRef({ generation: 0, missionId: mission.id });
+  const live = useRef({ generation: 0 });
 
   function fresh(): number {
     live.current.generation += 1;
@@ -170,27 +176,6 @@ export function MissionClassification({
     return live.current.generation !== mine;
   }
 
-  function resetJudgment() {
-    setImpact("");
-    setReason("");
-    setWriteFailure("");
-    setRecorded(null);
-    setPending(false);
-    setSubmitted(null);
-    setOutcome("");
-    setRecovery(null);
-    setRecoveryFailure("");
-    setRecoveryPending(false);
-  }
-
-  // A different Mission inherits NOTHING: not an impact, not a reason, not a pending outcome.
-  useEffect(() => {
-    if (live.current.missionId === mission.id) return;
-    live.current.missionId = mission.id;
-    live.current.generation += 1;
-    resetJudgment();
-  }, [mission.id]);
-
   // Unmount retires the current generation. `setState` after unmount is a silent no-op, but a
   // read-back is a NEW request and a parent callback is the parent's: neither is silent.
   useEffect(() => {
@@ -199,14 +184,14 @@ export function MissionClassification({
       lifetime.current.generation += 1;
     };
   }, []);
-  // Bumped by the Operator's explicit Retry and nothing else: no timer, no poll, no automatic loop.
+  // Retry and successful recording start a new initial read. Manual refresh keeps the draft visible.
   const [readAttempt, setReadAttempt] = useState(0);
 
   useEffect(() => {
     const mine = fresh();
     setObservation(undefined);
     setReadFailure("");
-    loadMissionClassification(mission.id).then(
+    loadMissionClassification(mission.id, mission.projectId).then(
       (loaded) => {
         if (stale(mine)) return;
         setObservation(loaded);
@@ -217,7 +202,7 @@ export function MissionClassification({
       },
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `fresh`/`stale` read the ref, not state
-  }, [mission.id, readAttempt]);
+  }, [mission.id, mission.projectId, readAttempt]);
 
   /** The Operator's judgment is complete, and within the owner's own bound. */
   function ready(current: ClassificationObservation): boolean {
@@ -298,7 +283,7 @@ export function MissionClassification({
    *  older than the store. It is not attribution and it is not a rollback claim -- it is a newer
    *  snapshot. */
   function readBack() {
-    if (recoveryPending) return;
+    if (pending || recoveryPending || observation === undefined) return;
     const mine = fresh();
     setRecoveryPending(true);
     // Only this read's own previous failure is cleared. `outcome` is untouched: an attempt whose
@@ -306,14 +291,25 @@ export function MissionClassification({
     // rendered as "no record".
     setRecoveryFailure("");
     setRecovery(null);
-    loadMissionClassification(mission.id).then(
+    loadMissionClassification(mission.id, mission.projectId).then(
       (loaded) => {
         if (stale(mine)) return;
         setRecoveryPending(false);
+        // The cursor is a validated decimal u64. An older read cannot replace the visible record
+        // or supply a Policy and predecessor for the next judgment.
+        if (BigInt(loaded.observedAtEventSeq) < BigInt(observation.observedAtEventSeq)) {
+          setRecoveryFailure("This read returned an earlier event. Read the classification again.");
+          return;
+        }
         setRecovery(loaded);
         setObservation(loaded);
-        // A definite refusal that told the Operator to read has now been read.
-        setWriteFailure("");
+        // A confirmed submission belongs to the previous view. Never clear a lost reply here.
+        if (outcome === "recorded") {
+          setRecorded(null);
+          setOutcome("");
+        }
+        // A manual read does not resolve a refusal unrelated to the observation.
+        if (READABLE_REFUSALS.includes(writeFailure)) setWriteFailure("");
       },
       (error: unknown) => {
         if (stale(mine)) return;
@@ -390,6 +386,54 @@ export function MissionClassification({
               </p>
             </>
           )}
+          {/* A read and any unresolved submission outlive the form, even without a published Policy. */}
+          <Button size="small" onClick={readBack} disabled={pending || recoveryPending}>
+            {outcome === "unknown" || READABLE_REFUSALS.includes(writeFailure)
+              ? "Read the classification"
+              : "Refresh impact"}
+          </Button>
+          {writeFailure !== "" && (
+            <p role="alert" className={classes.body}>
+              {writeFailure}
+            </p>
+          )}
+          {recovery !== null && outcome !== "unknown" && (
+            <p role="status" className={classes.body}>
+              Impact refreshed through event {recovery.observedAtEventSeq}.
+            </p>
+          )}
+          {recoveryPending && (
+            <p role="status" className={classes.body}>
+              Reading the classification
+            </p>
+          )}
+          {recoveryFailure !== "" && (
+            <p role="alert" className={classes.body}>
+              {recoveryFailure}
+            </p>
+          )}
+          {outcome === "unknown" && (
+            <>
+              <p role="alert" className={classes.body}>
+                Whether your submission was recorded is still unknown.
+              </p>
+              {recovery !== null && recovery.latest !== null &&
+                (holdsSubmittedContent(recovery.latest) ? (
+                  <p className={classes.body}>
+                    A recorded classification matches what you submitted. This is not proof that
+                    this attempt recorded it.
+                  </p>
+                ) : (
+                  // States the observation and nothing about our write: the attempt may have
+                  // committed and a further classification may have followed it.
+                  <p className={classes.body}>
+                    The latest recorded classification for this Mission is version{" "}
+                    {recovery.latest.version}, {IMPACT_LABEL[recovery.latest.impact]}, as of event{" "}
+                    {recovery.observedAtEventSeq}.
+                  </p>
+                ))}
+            </>
+          )}
           {observation.publishedPolicy === null ? (
             // A prerequisite, not a refusal: the Operator is sent to the surface that can satisfy it.
             <>
@@ -415,6 +459,7 @@ export function MissionClassification({
                   <Dropdown
                     aria-label="Impact"
                     placeholder="Choose the impact this Mission had"
+                    value={impact === "" ? "" : IMPACT_LABEL[impact]}
                     selectedOptions={impact === "" ? [] : [impact]}
                     onOptionSelect={(_event, data) =>
                       setImpact((data.optionValue ?? "") as "" | "high" | "ordinary")
@@ -434,20 +479,6 @@ export function MissionClassification({
                     onChange={(_event, data) => setReason(data.value)}
                   />
                 </Field>
-                {writeFailure !== "" && (
-                  <>
-                    <p role="alert" className={classes.body}>
-                      {writeFailure}
-                    </p>
-                    {READABLE_REFUSALS.includes(writeFailure) && (
-                      // Still offered after a failed read: the control that failed is the control
-                      // that retries, and the Operator decides when to press it again.
-                      <Button size="small" onClick={readBack} disabled={recoveryPending}>
-                        Read the classification
-                      </Button>
-                    )}
-                  </>
-                )}
                 {pending && (
                   <p role="status" className={classes.body}>
                     Recording the classification
@@ -461,51 +492,10 @@ export function MissionClassification({
               </form>
               {outcome === "recorded" && recorded !== null && (
                 <p role="status" className={classes.body}>
-                  A classification is recorded at version {recorded.version}.
+                  {observation.latest !== null && observation.latest.digest.value !== recorded.digest.value
+                    ? `Your earlier submission was recorded at version ${recorded.version}.`
+                    : `A classification is recorded at version ${recorded.version}.`}
                 </p>
-              )}
-              {/* The refresh reports itself wherever it was started from. It used to render only
-                  inside the unknown branch, so a failed refresh after a DEFINITE refusal was
-                  invisible and the form stayed quietly backed by the old observation. */}
-              {recoveryPending && (
-                <p role="status" className={classes.body}>
-                  Reading the classification
-                </p>
-              )}
-              {recoveryFailure !== "" && (
-                <p role="alert" className={classes.body}>
-                  {recoveryFailure}
-                </p>
-              )}
-              {outcome === "unknown" && (
-                <>
-                  <p role="alert" className={classes.body}>
-                    Whether your submission was recorded is still unknown.
-                  </p>
-                  {recovery !== null &&
-                    (recovery.latest === null ? (
-                      <p className={classes.body}>
-                        No classification is recorded for this Mission as of event{" "}
-                        {recovery.observedAtEventSeq}.
-                      </p>
-                    ) : holdsSubmittedContent(recovery.latest) ? (
-                      <p className={classes.body}>
-                        A recorded classification matches what you submitted. This is not proof that
-                        this attempt recorded it.
-                      </p>
-                    ) : (
-                      // States the observation and nothing about our write: the attempt may have
-                      // committed and a further classification may have followed it.
-                      <p className={classes.body}>
-                        The latest recorded classification for this Mission is version{" "}
-                        {recovery.latest.version}, {IMPACT_LABEL[recovery.latest.impact]}, as of event{" "}
-                        {recovery.observedAtEventSeq}.
-                      </p>
-                    ))}
-                  <Button size="small" onClick={readBack} disabled={recoveryPending}>
-                    Read the classification
-                  </Button>
-                </>
               )}
             </>
           )}

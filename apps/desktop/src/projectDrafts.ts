@@ -20,7 +20,22 @@ export type CharterFormState = {
 };
 
 export type EvidenceCounts = Record<TrackRecordEvidenceKind, number | "" | null>;
-export type CheckRow = { name: string; argumentsText: string; workingDirectory: string };
+// A saved value that would change in the ordinary line editor stays on its
+// own draft row. Only explicit replacement switches it to editable text.
+export type RepositoryInput<T> = string | { saved: T };
+export type CheckRow = {
+  name: string;
+  argumentsText: RepositoryInput<string[]>;
+  workingDirectory: RepositoryInput<string>;
+};
+
+function fitsLine(value: string): boolean {
+  return value.trim() === value && !/[\r\n]/.test(value);
+}
+
+function pathInput(value: string): RepositoryInput<string> {
+  return fitsLine(value) ? value : { saved: value };
+}
 
 export function charterEditor(charter: ProjectCharter) {
   const fields: CharterFormState = {
@@ -43,8 +58,8 @@ export function repositoryEditor(
     ? [{ name: "", argumentsText: "", workingDirectory: "." }]
     : repository.declaredChecks.map((check) => ({
         name: check.name,
-        argumentsText: check.argv.join("\n"),
-        workingDirectory: check.workingDirectory,
+        argumentsText: check.argv.every(fitsLine) ? check.argv.join("\n") : { saved: check.argv },
+        workingDirectory: pathInput(check.workingDirectory),
       }));
   return {
     kind: "repository" as const,
@@ -52,7 +67,7 @@ export function repositoryEditor(
     baseRevision,
     fields: {
       sourceKind,
-      source: repository?.source ?? "",
+      source: pathInput(repository?.source ?? ""),
       baseRevision: repository?.baseRevision ?? "",
       checkRows,
     },

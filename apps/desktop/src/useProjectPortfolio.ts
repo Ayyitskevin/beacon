@@ -31,8 +31,17 @@ function reconcile(rows: ProjectSummary[], updates: SummaryUpdate[]): ProjectSum
     byId.delete(row.id);
     return advance(row, change.summary);
   });
-  const created = [...byId.values()].filter((entry) => entry.insertIfMissing);
-  return [...created.map((entry) => entry.summary), ...updated];
+  // Match list_projects (created_at_ms DESC, id ASC) without reordering listed rows.
+  for (const { summary, insertIfMissing } of byId.values()) {
+    if (!insertIfMissing) continue;
+    const index = updated.findIndex((row) =>
+      summary.createdAtMs > row.createdAtMs ||
+      (summary.createdAtMs === row.createdAtMs && summary.id < row.id),
+    );
+    if (index < 0) updated.push(summary);
+    else updated.splice(index, 0, summary);
+  }
+  return updated;
 }
 
 function advance(row: ProjectSummary, changed: ProjectSummary): ProjectSummary {

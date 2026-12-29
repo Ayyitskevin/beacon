@@ -3,8 +3,9 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import { MissionCandidateRecall } from "./MissionCandidateRecall";
 import { MissionOutcomePreparation } from "./MissionOutcomePreparation";
+import type { CompletionObservation } from "./ProjectMissions";
 import {
-  type ExportedOutcome,
+  type PublishedDocument,
   type PublicationSummary,
   describeLocalAccountError,
   loadMissionPublications,
@@ -59,13 +60,14 @@ const useStyles = makeStyles({
   },
 });
 
-/// The exact stored bytes, decoded for display and NOTHING else.
-///
-/// No Markdown to HTML: the surface has never done that for any other record, and doing it here
-/// would put a renderer between an operator and bytes whose whole point is that they are the exact
-/// ones that were published and evaluated.
-function decode(bytes: number[]): string {
-  return new TextDecoder().decode(Uint8Array.from(bytes));
+// Publication is append-only. The current marker moves when a new row arrives.
+function extendsHistory(rows: PublicationSummary[], previous: PublicationSummary[]) {
+  return previous.every((row) => {
+    const saved = rows[rows.length - row.publicationVersion];
+    return saved?.publicationId === row.publicationId &&
+      saved.candidateArtifactDigest === row.candidateArtifactDigest &&
+      saved.evaluationDigest === row.evaluationDigest;
+  });
 }
 
 /// What the operator is told when the copy does not happen.
@@ -78,13 +80,24 @@ function decode(bytes: number[]): string {
 const CLIPBOARD_COPY_FAILED =
   "Beacon could not copy the Markdown. You can select and copy the displayed document.";
 
-export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX.Element {
+type MissionOutcomeProps = { missionId: string; completion?: CompletionObservation };
+
+export function MissionOutcomes(props: MissionOutcomeProps): React.JSX.Element {
+  // Do not request the previous Mission’s selected version on a different Mission.
+  return <MissionOutcomeView key={props.missionId} {...props} />;
+}
+
+function MissionOutcomeView({ missionId, completion }: MissionOutcomeProps) {
   const styles = useStyles();
   const headingId = useId();
   const [recallVersion, setRecallVersion] = useState(0);
   const [publications, setPublications] = useState<PublicationSummary[] | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
-  const [document, setDocument] = useState<ExportedOutcome | null>(null);
+  const [document, setDocument] = useState<PublishedDocument | null>(null);
+  const [newerCount, setNewerCount] = useState<number | null>(null);
+  // Preserve both the previously seen rows and the highest verified version
+  // count while reloading. A failed history read must not erase either.
+  const history = useRef<{ rows: PublicationSummary[]; count: number }>({ rows: [], count: 0 });
   // WHICH read failed, not just that one did. A history failure and a document failure are
   // different states: the first means the version list never arrived, the second means one selected
   // version's bytes did not. Retry below is offered for the document one ONLY, so it can never
@@ -96,9 +109,7 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
   // effect, so a retry re-runs exactly that read -- same Mission, same selected version -- through
   // the same `loadOutcomeDocument` the first attempt used. No generic retry and no poll.
   const [documentAttempt, setDocumentAttempt] = useState(0);
-  // The same idiom as `documentAttempt`, for the OTHER read. Bumped by the operator's explicit
-  // Retry and nothing else, and a dependency of the history effect, so a retry re-runs exactly that
-  // read -- same Mission, same `loadMissionPublications` -- with no timer, poll or generic retry.
+  // An explicit retry or a request to see the newly reported publications.
   const [historyAttempt, setHistoryAttempt] = useState(0);
   const [copyStatus, setCopyStatus] = useState<string | null>(null);
   const [copying, setCopying] = useState(false);
@@ -118,14 +129,12 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
     setCopying(false);
   }, [missionId, selected]);
 
-  async function copyMarkdown(shown: ExportedOutcome): Promise<void> {
+  async function copyMarkdown(shown: PublishedDocument): Promise<void> {
     if (copying) return;
     nextAttempt.current += 1;
     const attempt = nextAttempt.current;
     activeAttempt.current = attempt;
-    // Decoded from the bytes ALREADY on screen: the same array the document renders, so the copy
-    // cannot be a different version, a re-render, or a fresh fetch of the newest.
-    const text = decode(shown.bytes);
+    const text = shown.text;
     setCopying(true);
     setCopyStatus(null);
     try {
@@ -150,6 +159,12 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
     loadMissionPublications(missionId)
       .then((loaded) => {
         if (cancelled) return;
+        if (loaded.length < history.current.count || !extendsHistory(loaded, history.current.rows)) {
+          setFailure({ text: "Beacon could not verify the updated publication history.", source: "history" });
+          return;
+        }
+        history.current = { rows: loaded, count: loaded.length };
+        setNewerCount(null);
         setPublications(loaded);
         setSelected(loaded.length > 0 ? loaded[0].publicationVersion : null);
       })
@@ -168,19 +183,30 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
   // is readable at its own number (R12.11), and a view that quietly showed the current document for
   // every row would be showing bytes no Evaluation of that version was ever about.
   useEffect(() => {
-    if (selected === null) return undefined;
+    const publication = publications?.find((row) => row.publicationVersion === selected);
+    if (!publication) return undefined;
     let cancelled = false;
     setDocument(null);
     // Only the stale DOCUMENT failure is cleared. A history failure is not this read's to answer,
     // and wiping it here would leave the operator with no record that the list never arrived.
     setFailure((current) => (current?.source === "document" ? null : current));
-    loadOutcomeDocument(missionId, selected)
+    loadOutcomeDocument(missionId, publication, history.current.count)
       .then((loaded) => {
-        if (!cancelled) setDocument(loaded);
+        if (cancelled) return;
+        if (loaded.publicationVersionCount > history.current.count) {
+          history.current.count = loaded.publicationVersionCount;
+          setNewerCount(loaded.publicationVersionCount);
+        }
+        setDocument(loaded);
       })
       .catch((cause: unknown) => {
         if (!cancelled) {
-          setFailure({ text: describeLocalAccountError(cause), source: "document" });
+          setFailure({
+            text: cause instanceof Error
+              ? `Beacon could not verify the document for version ${publication.publicationVersion}.`
+              : describeLocalAccountError(cause),
+            source: "document",
+          });
         }
       });
     // The existing lifetime guard does the work a retry needs: the cleanup runs before the next
@@ -189,7 +215,7 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
     return () => {
       cancelled = true;
     };
-  }, [missionId, selected, documentAttempt]);
+  }, [missionId, publications, selected, documentAttempt]);
 
   return (
     <section className={styles.section} aria-labelledby={headingId}>
@@ -238,6 +264,16 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
       {publications !== null && publications.length === 0 && (
         <p className={styles.body}>This Mission has no published Outcome.</p>
       )}
+      {publications !== null && newerCount !== null && (
+        <div className={styles.actions}>
+          <p className={styles.body} role="status">
+            Publication history is out of date. Beacon found {newerCount} versions.
+          </p>
+          <button type="button" onClick={() => setHistoryAttempt((attempt) => attempt + 1)}>
+            Load latest publication
+          </button>
+        </div>
+      )}
       {publications !== null && publications.length > 0 && (
         <table className={styles.table}>
           <caption className={styles.body}>Publication history, newest first</caption>
@@ -262,7 +298,7 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
               <tr key={publication.publicationId}>
                 <th className={styles.cell} scope="row">
                   {publication.publicationVersion}
-                  {publication.isCurrent ? " (current)" : ""}
+                  {publication.isCurrent && newerCount === null ? " (current)" : ""}
                 </th>
                 <td className={`${styles.cell} ${styles.digest}`}>
                   {publication.candidateArtifactDigest}
@@ -284,7 +320,7 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
           </tbody>
         </table>
       )}
-      {document !== null && (
+      {document !== null && document.publicationVersion === selected && (
         <>
           <p className={styles.body}>
             Version {document.publicationVersion} of {document.publicationVersionCount} ·{" "}
@@ -297,7 +333,7 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
             {copyStatus !== null && <span role="status">{copyStatus}</span>}
           </div>
           <pre className={styles.document} aria-label="Outcome Document">
-            {decode(document.bytes)}
+            {document.text}
           </pre>
         </>
       )}
@@ -308,7 +344,7 @@ export function MissionOutcomes({ missionId }: { missionId: string }): React.JSX
         missionId={missionId}
         onPrepared={() => setRecallVersion((version) => version + 1)}
       />
-      <MissionCandidateRecall key={`${missionId}/${recallVersion}`} missionId={missionId} />
+      <MissionCandidateRecall key={`${missionId}/${recallVersion}`} missionId={missionId} completion={completion} />
     </section>
   );
 }

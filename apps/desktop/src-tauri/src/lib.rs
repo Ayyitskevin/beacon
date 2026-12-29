@@ -1352,6 +1352,45 @@ fn mission_value(
     state.supervisor.mission(mission_id).map_err(Into::into)
 }
 
+fn get_mission_lead_requirements_value(
+    state: &DesktopState,
+    mission_id: uuid::Uuid,
+) -> Result<beacond::MissionLeadRequirementsDto, CommandError> {
+    state
+        .supervisor
+        .mission_lead_requirements(mission_id)
+        .map_err(Into::into)
+}
+
+// Tauri normally extracts arguments one by one, ignoring extra keys. Parse the
+// complete object so the renderer cannot supply a Project, Policy or attribution.
+fn inspect_mission_lead_evidence_value(
+    state: &DesktopState,
+    body: &tauri::ipc::InvokeBody,
+) -> Result<beacond::MissionLeadEvidence, CommandError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Selection {
+        mission_id: uuid::Uuid,
+        resident_id: uuid::Uuid,
+        source_mission_id: uuid::Uuid,
+    }
+    let selection: Selection = match body {
+        tauri::ipc::InvokeBody::Json(value) if value.is_object() => {
+            serde::Deserialize::deserialize(value).map_err(|_| LocalTransportError::Protocol)?
+        }
+        _ => return Err(LocalTransportError::Protocol.into()),
+    };
+    state
+        .supervisor
+        .inspect_mission_lead_evidence(
+            selection.mission_id,
+            selection.resident_id,
+            selection.source_mission_id,
+        )
+        .map_err(Into::into)
+}
+
 fn admit_mission_value(
     state: &DesktopState,
     draft: MissionDraft,
@@ -1898,6 +1937,22 @@ fn mission(
 }
 
 #[tauri::command]
+fn get_mission_lead_requirements(
+    state: State<'_, DesktopState>,
+    mission_id: uuid::Uuid,
+) -> Result<beacond::MissionLeadRequirementsDto, CommandError> {
+    get_mission_lead_requirements_value(&state, mission_id)
+}
+
+#[tauri::command]
+fn inspect_mission_lead_evidence(
+    state: State<'_, DesktopState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<beacond::MissionLeadEvidence, CommandError> {
+    inspect_mission_lead_evidence_value(&state, request.body())
+}
+
+#[tauri::command]
 fn admit_mission(
     state: State<'_, DesktopState>,
     draft: MissionDraft,
@@ -2212,6 +2267,8 @@ pub fn run() {
             review_preview,
             list_mission_outcome_candidates,
             mission,
+            get_mission_lead_requirements,
+            inspect_mission_lead_evidence,
             admit_mission,
             mission_publications,
             outcome_document,
@@ -2505,6 +2562,8 @@ mod tests {
     fn main_window_capability_grants_every_registered_account_command() {
         let capability: Value =
             serde_json::from_str(include_str!("../capabilities/main-window.json")).unwrap();
+        assert_eq!(capability["windows"], serde_json::json!(["main"]));
+        assert!(capability.get("remote").is_none());
         let permissions = capability["permissions"].as_array().unwrap();
         let permissions = permissions
             .iter()
@@ -2567,6 +2626,8 @@ mod tests {
                 "allow-list-mission-outcome-candidates",
                 "allow-missions",
                 "allow-mission",
+                "allow-get-mission-lead-requirements",
+                "allow-inspect-mission-lead-evidence",
                 "allow-admit-mission",
                 "allow-mission-publications",
                 "allow-outcome-document",
@@ -2578,6 +2639,62 @@ mod tests {
                 "allow-deactivate-local-model",
             ]
         );
+    }
+
+    #[test]
+    fn mission_lead_requirements_distinguish_missing_from_locked_in_the_adapter() {
+        let state = TestState::new();
+        begin_password_setup_value(
+            &state.state,
+            SecretString::new("a long local passphrase".to_owned()),
+            SecretString::new("a long local passphrase".to_owned()),
+        )
+        .unwrap();
+        complete_operator_setup_value(&state.state, true).unwrap();
+
+        let mission_id = Uuid::new_v4();
+        let read = || super::get_mission_lead_requirements_value(&state.state, mission_id);
+        assert_eq!(read().unwrap_err().code, "mission_not_found");
+        state.state.supervisor.lock().unwrap();
+        assert_eq!(read().unwrap_err().code, "not_authenticated");
+    }
+
+    #[test]
+    fn mission_lead_evidence_adapter_accepts_only_the_three_named_ids() {
+        let state = TestState::new();
+        begin_password_setup_value(
+            &state.state,
+            SecretString::new("a long local passphrase".to_owned()),
+            SecretString::new("a long local passphrase".to_owned()),
+        )
+        .unwrap();
+        complete_operator_setup_value(&state.state, true).unwrap();
+
+        let request = serde_json::json!({
+            "missionId": Uuid::new_v4(),
+            "residentId": Uuid::new_v4(),
+            "sourceMissionId": Uuid::new_v4(),
+        });
+        let refusal = |body: Value| {
+            super::inspect_mission_lead_evidence_value(&state.state, &body.into())
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(refusal(request.clone()), "mission_not_found");
+        let mut widened = request.clone();
+        widened["projectId"] = serde_json::json!(Uuid::new_v4());
+        assert_eq!(refusal(widened), "local_request_failed");
+        let mut missing = request.clone();
+        missing.as_object_mut().unwrap().remove("residentId");
+        assert_eq!(refusal(missing), "local_request_failed");
+        let positional = serde_json::json!([
+            request["missionId"],
+            request["residentId"],
+            request["sourceMissionId"]
+        ]);
+        assert_eq!(refusal(positional), "local_request_failed");
+        state.state.supervisor.lock().unwrap();
+        assert_eq!(refusal(request), "not_authenticated");
     }
 
     #[test]

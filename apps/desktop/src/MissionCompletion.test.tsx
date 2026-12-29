@@ -46,8 +46,8 @@ function completionFor(missionId: string) {
     missionId,
     completionId: "66666666-7777-4888-8999-aaaaaaaaaaaa",
     actor: "operator",
-    accountableResidentId: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
-    accountableResidentConfigurationId: "cccccccc-dddd-4eee-8fff-000000000000",
+    accountableResidentId: "44444444-4444-4444-8444-444444444444",
+    accountableResidentConfigurationId: "55555555-5555-4555-8555-555555555555",
     disposition: "concluded",
     conditionResults: [{ ordinal: 0, outcome: "met", supportCount: 0, note: null }],
     deliveredArtifactCount: 0,
@@ -67,6 +67,32 @@ it("renders the held stale payload when it IS the current Mission", async () => 
   expect(await screen.findByText("Concluded"), "C3.UNIT.STALE_PAYLOAD_IS_VALID").toBeVisible();
   await expectNoWcagViolations(container);
 });
+
+it.each(["member", "configuration", "different roster rows"])(
+  "withholds an initial Completion with a mismatched %s and never records that closure",
+  async (reason) => {
+    const current = mission(FIRST, "First");
+    const other = {
+      residentId: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      admissionConfigurationId: "cccccccc-dddd-4eee-8fff-000000000000",
+    };
+    if (reason === "different roster rows") current.members = [...current.members, other];
+    const invalid = {
+      ...completionFor(FIRST),
+      ...(reason === "member"
+        ? { accountableResidentId: other.residentId }
+        : { accountableResidentConfigurationId: other.admissionConfigurationId }),
+    };
+    const observed = vi.fn();
+    invokeMock.mockResolvedValueOnce(invalid);
+    render(<MissionCompletion mission={current} onClosed={observed} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("The Mission completion could not be verified.");
+    expect(screen.queryByText("Concluded")).toBeNull();
+    expect(screen.queryByRole("list")).toBeNull();
+    expect(screen.queryByText("No completion recorded for this Mission.")).toBeNull();
+    expect(observed).not.toHaveBeenCalled();
+  },
+);
 
 it("a stale success for the previous Mission cannot replace or release the current read", async () => {
   let releaseFirst!: (value: unknown) => void;

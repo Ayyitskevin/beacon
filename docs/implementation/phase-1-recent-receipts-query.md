@@ -40,9 +40,15 @@ Briefing then clears the reading. Refreshing or reopening the window alone canno
 version mismatch. Once active work has finished, restart the supervisor and desktop from the
 same build and refresh Briefing. The stored Receipts need no conversion.
 
-Briefing asks for 50 Runs and draws the first five check rows. A sixth check row contributes to
-the receipt total. It never contributes to the verified exclusion count. An exclusion-only window
-has no check rows to display. Only an empty history earns “No Receipts yet.”
+Briefing asks for 50 Runs and shows up to five check rows at a time. Older Receipts and Newer
+Receipts move through that same reading in the order returned. Neither button reads the Workspace
+again. The range counts check Receipts only. A sixth check row contributes to the Receipt total
+and never to the verified exclusion count. An exclusion-only window has no check rows to display.
+Only an empty history earns “No Receipts yet.”
+
+A new reading starts at the newest rows. Run labels use the full ID if a prefix is shared anywhere
+in the reading, including on another page. Reaching the last Receipt says nothing about outcomes
+of older Runs outside the window.
 
 Recorded open describes a stored state. This read neither observes process liveness nor reconciles
 leases. Resume Work needs every unresolved Run, including any outside the window.

@@ -37,6 +37,13 @@ use crate::{
     StarterResidentDraft, StartupConfig, Supervisor, TeamDraft, TeamError, TeamService, TeamView,
 };
 
+mod mission_lead;
+pub use mission_lead::MissionLeadRequirementsDto;
+
+// The Mission owner admits up to 256 members to this read. Only this response
+// needs room for the full roster. Requests keep the ordinary message ceiling.
+const MAX_MISSION_LEAD_RESPONSE_BYTES: u64 = 192 * 1024;
+
 const PROTOCOL_VERSION: u16 = 1;
 const AUTH_TOKEN_BYTES: usize = 32;
 const MAX_MESSAGE_BYTES: u64 = 64 * 1024;
@@ -897,6 +904,20 @@ impl From<crate::CompletionCommandError> for LocalTransportError {
 impl From<crate::ClassificationCommandError> for LocalTransportError {
     fn from(error: crate::ClassificationCommandError) -> Self {
         Self::MissionImpactClassification(error)
+    }
+}
+
+impl From<crate::MissionLeadRequirementsError> for LocalTransportError {
+    fn from(error: crate::MissionLeadRequirementsError) -> Self {
+        use crate::MissionLeadRequirementsError::*;
+        Self::Remote {
+            code: match error {
+                SessionRequired => LocalErrorCode::NotAuthenticated,
+                MissionNotFound => LocalErrorCode::MissionNotFound,
+                EvidenceUnavailable => LocalErrorCode::MissionUnavailable,
+            },
+            retry_after_ms: None,
+        }
     }
 }
 
@@ -1880,6 +1901,14 @@ enum LocalCommand {
     Mission {
         mission_id: uuid::Uuid,
     },
+    MissionLeadRequirements {
+        mission_id: uuid::Uuid,
+    },
+    InspectMissionLeadEvidence {
+        mission_id: uuid::Uuid,
+        resident_id: uuid::Uuid,
+        source_mission_id: uuid::Uuid,
+    },
     MissionCompletion {
         mission_id: uuid::Uuid,
     },
@@ -2011,6 +2040,8 @@ impl ResponseEnvelope {
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
         let bytes = Zeroizing::new(serde_json::to_vec(self)?);
         let max = match self.result {
+            Some(LocalResult::MissionLeadRequirements { .. }) => MAX_MISSION_LEAD_RESPONSE_BYTES,
+            Some(LocalResult::InspectMissionLeadEvidence { .. }) => MAX_MESSAGE_BYTES,
             Some(LocalResult::RequestCandidateEvaluation { .. })
             | Some(LocalResult::ReadCandidateEvaluation { .. }) => {
                 MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES
@@ -2028,9 +2059,17 @@ impl ResponseEnvelope {
         };
         if bytes.len() as u64 > max {
             // Refuse the complete projection; a partial attempt or list is not recoverable.
-            let refusal = response_from_transport_error(review_refusal(
-                LocalErrorCode::ReviewEvidenceUnavailable,
-            ));
+            let code = match self.result {
+                Some(LocalResult::MissionLeadRequirements { .. })
+                | Some(LocalResult::InspectMissionLeadEvidence { .. }) => {
+                    LocalErrorCode::MissionUnavailable
+                }
+                _ => LocalErrorCode::ReviewEvidenceUnavailable,
+            };
+            let refusal = response_from_transport_error(LocalTransportError::Remote {
+                code,
+                retry_after_ms: None,
+            });
             return serde_json::to_vec(&refusal).map(Zeroizing::new);
         }
         Ok(bytes)
@@ -2117,6 +2156,12 @@ enum LocalResult {
     },
     Missions {
         missions: Vec<MissionView>,
+    },
+    MissionLeadRequirements {
+        requirements: MissionLeadRequirementsDto,
+    },
+    InspectMissionLeadEvidence {
+        evidence: crate::MissionLeadEvidence,
     },
     MissionCompletion {
         completion: Option<crate::CompletionView>,
@@ -2907,6 +2952,22 @@ impl LocalSupervisorServer {
             LocalCommand::Mission { mission_id } => LocalResult::Mission {
                 mission: self.missions.get(mission_id)?,
             },
+            LocalCommand::MissionLeadRequirements { mission_id } => {
+                LocalResult::MissionLeadRequirements {
+                    requirements: self.missions.lead_requirements(mission_id)?.into(),
+                }
+            }
+            LocalCommand::InspectMissionLeadEvidence {
+                mission_id,
+                resident_id,
+                source_mission_id,
+            } => LocalResult::InspectMissionLeadEvidence {
+                evidence: self.missions.inspect_lead_evidence(
+                    mission_id,
+                    resident_id,
+                    source_mission_id,
+                )?,
+            },
             LocalCommand::MissionCompletion { mission_id } => LocalResult::MissionCompletion {
                 completion: self.mission_completions.get(mission_id)?,
             },
@@ -3549,6 +3610,47 @@ impl LocalSupervisorClient {
         expect_missions(self.send(LocalCommand::Missions { project_id })?)
     }
 
+    /// Read a fresh, complete snapshot for one admitted Mission without selecting a Lead.
+    pub fn mission_lead_requirements(
+        &self,
+        mission_id: uuid::Uuid,
+    ) -> Result<MissionLeadRequirementsDto, LocalTransportError> {
+        match self.send(LocalCommand::MissionLeadRequirements { mission_id })? {
+            LocalResult::MissionLeadRequirements { requirements }
+                if requirements.mission_id() == mission_id =>
+            {
+                Ok(requirements)
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
+    /// Compare one admitted Resident with one named source in the same Project.
+    pub fn inspect_mission_lead_evidence(
+        &self,
+        mission_id: uuid::Uuid,
+        resident_id: uuid::Uuid,
+        source_mission_id: uuid::Uuid,
+    ) -> Result<crate::MissionLeadEvidence, LocalTransportError> {
+        match self.send(LocalCommand::InspectMissionLeadEvidence {
+            mission_id,
+            resident_id,
+            source_mission_id,
+        })? {
+            LocalResult::InspectMissionLeadEvidence { evidence }
+                if evidence.target.mission_id == mission_id
+                    && evidence.source.mission_id == source_mission_id
+                    && mission_id != source_mission_id
+                    && evidence.resident_id == resident_id
+                    && evidence.target.workspace_id == evidence.source.workspace_id
+                    && evidence.target.project_id == evidence.source.project_id =>
+            {
+                Ok(evidence)
+            }
+            _ => Err(LocalTransportError::Protocol),
+        }
+    }
+
     /// The verified completion of one Mission, or an honest absence. Absence is `None`; a read that
     /// could not be verified is an error and is never converted into `None`.
     pub fn mission_completion(
@@ -3928,6 +4030,7 @@ impl LocalSupervisorClient {
 fn response_max(command: &LocalCommand) -> u64 {
     match command {
         LocalCommand::PreviewMissionCompletion { .. } => MAX_COMPLETION_PREVIEW_RESPONSE_BYTES,
+        LocalCommand::MissionLeadRequirements { .. } => MAX_MISSION_LEAD_RESPONSE_BYTES,
         LocalCommand::RequestCandidateEvaluation { .. }
         | LocalCommand::ReadCandidateEvaluation { .. } => MAX_EVALUATION_ATTEMPT_RESPONSE_BYTES,
         #[cfg(feature = "synthetic-evaluation-trial")]
@@ -3997,6 +4100,7 @@ fn response_max(command: &LocalCommand) -> u64 {
         | LocalCommand::FormTeam { .. }
         | LocalCommand::Missions { .. }
         | LocalCommand::Mission { .. }
+        | LocalCommand::InspectMissionLeadEvidence { .. }
         | LocalCommand::MissionCompletion { .. }
         | LocalCommand::RecordMissionCompletion { .. }
         | LocalCommand::GetMissionCompletionIntent { .. }
@@ -10166,7 +10270,7 @@ mod tests {
                 "C4.RESPONSE.TABLE.STATES_EVERY_COMMAND: {arm}"
             );
         }
-        // Exactly one command may leave the old domain, and it is named here independently.
+        // Only the completion preview may use its dedicated response ceiling.
         let larger = table
             .split(concat!("MAX_COMPLETION_PREVIEW", "_RESPONSE_BYTES"))
             .next()

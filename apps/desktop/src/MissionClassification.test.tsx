@@ -186,6 +186,39 @@ async function choose(user: ReturnType<typeof userEvent.setup>, label: string, o
   await user.click(await screen.findByRole("option", { name: option }));
 }
 
+it("keeps the visible Impact choice through blur, recording and a Mission switch", async () => {
+  const user = userEvent.setup();
+  const reason = "A local trial.";
+  const saved = record({ reason, impact: "ordinary", policyRevision: 3 });
+  invokeMock.mockResolvedValueOnce(observation({ cursor: "13" }))
+    .mockResolvedValueOnce(saved)
+    .mockResolvedValueOnce(observation({ cursor: "14", latest: saved }))
+    .mockResolvedValueOnce(observation({ missionId: OTHER_MISSION, cursor: "15" }));
+  const view = render(<MissionClassification mission={mission()} />);
+  const prompt = "Choose the impact this Mission had";
+  expect(await screen.findByLabelText("Impact")).toHaveTextContent(prompt);
+  await choose(user, "Impact", "High");
+  await user.type(screen.getByLabelText("Reason"), reason);
+  expect(screen.getByLabelText("Impact")).toHaveTextContent(/^High$/);
+  await choose(user, "Impact", "Ordinary");
+  await user.click(screen.getByLabelText("Reason"));
+  expect(screen.getByLabelText("Impact")).toHaveTextContent(/^Ordinary$/);
+  expect(invokeMock).toHaveBeenCalledTimes(1);
+  await user.click(recordImpact());
+  await screen.findByText("A classification is recorded at version 1.");
+  expect(screen.getByLabelText("Impact")).toHaveTextContent(/^Ordinary$/);
+  expect(invokeMock.mock.calls[1]).toEqual(["classify_mission_impact", {
+    request: {
+      missionId: MISSION, impact: "ordinary", reason, expectedPolicyRevision: 3,
+      supersedes: { kind: "none" },
+    },
+  }]);
+  view.rerender(<MissionClassification mission={mission(OTHER_MISSION)} />);
+  expect(await screen.findByLabelText("Impact")).toHaveTextContent(prompt);
+  expect(recordImpact()).toBeDisabled();
+  expect(invokeMock).toHaveBeenCalledTimes(4);
+});
+
 it("sends exactly the five keys, citing the published Policy the Operator reviewed", async () => {
   const user = userEvent.setup();
   const writes: unknown[] = [];
@@ -1049,4 +1082,221 @@ it("keeps an unknown attempt unknown when its read fails", async () => {
     screen.getByRole("button", { name: "Record classification" }),
     "C5S.REFRESH.A_FAILED_REFRESH_AUTHORIZES_NOTHING",
   ).toBeDisabled();
+});
+
+const refreshImpact = () => screen.getByRole("button", { name: "Refresh impact" });
+const recordImpact = () => screen.getByRole("button", { name: "Record classification" });
+
+it("refreshes a stale Impact snapshot without sending the draft and uses the new binding only on explicit submit", async () => {
+  const user = userEvent.setup();
+  let finish!: (result: unknown) => void;
+  invokeMock.mockResolvedValueOnce(observation({ cursor: "13" }))
+    .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+    .mockImplementationOnce(() => new Promise(() => {}));
+  render(<MissionClassification mission={mission()} />);
+  await screen.findByText(/as of event 13\./);
+  await choose(user, "Impact", "High");
+  await user.type(screen.getByLabelText("Reason"), "Draft impact note");
+  expect(recordImpact()).toBeEnabled();
+  refreshImpact().focus();
+  await user.keyboard("{Enter}");
+  expect(refreshImpact()).toBeDisabled();
+  expect(recordImpact()).toBeDisabled();
+  expect(screen.getByText("Reading the classification")).toBeVisible();
+  expect(screen.getByText(/as of event 13\./)).toBeVisible();
+  await user.click(refreshImpact());
+  await user.click(recordImpact());
+
+  await act(async () => finish(observation({
+    cursor: "15", latest: record({}), publishedPolicy: policy(9, 2),
+  })));
+  expect(screen.getByText(`Content identity ${DIGEST_V1}, as of event 15.`)).toBeVisible();
+  expect(screen.queryByText(/as of event 13\./)).toBeNull();
+  expect(screen.getByText(/will cite Policy revision 9/)).toBeVisible();
+  expect(screen.getByLabelText("Reason")).toHaveValue("Draft impact note");
+  expect(screen.getByLabelText("Impact")).toHaveTextContent(/^High$/);
+  expect(invokeMock.mock.calls).toEqual([
+    ["get_mission_classification", { missionId: MISSION }],
+    ["get_mission_classification", { missionId: MISSION }],
+  ]);
+  await user.click(recordImpact());
+  expect(invokeMock.mock.calls[2]).toEqual(["classify_mission_impact", {
+    request: {
+      missionId: MISSION, impact: "high", reason: "Draft impact note", expectedPolicyRevision: 9,
+      supersedes: { kind: "record", predecessorDigest: DIGEST_V1 },
+    },
+  }]);
+  expect(refreshImpact()).toBeDisabled();
+  await user.click(refreshImpact());
+  expect(invokeMock).toHaveBeenCalledTimes(3);
+});
+
+it("retries an unavailable refresh even when the snapshot has no Policy", async () => {
+  const user = userEvent.setup();
+  invokeMock.mockResolvedValueOnce(observation({ publishedPolicy: null, cursor: "9" }))
+    .mockRejectedValueOnce({ code: "mission_classification_unavailable" })
+    .mockResolvedValueOnce(observation({ cursor: "10" }));
+  render(<MissionClassification mission={mission()} />);
+  await screen.findByText(/No Team Lead Policy/);
+  await user.click(refreshImpact());
+  await screen.findByText("The Mission classification could not be verified.");
+  expect(screen.queryByLabelText("Impact")).toBeNull();
+  expect(screen.getByText(/as of event 9\./)).toBeVisible();
+  await user.click(refreshImpact());
+  expect(await screen.findByLabelText("Impact")).toBeVisible();
+  expect(screen.getByText(/as of event 10\./)).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(Array(3).fill("get_mission_classification"));
+});
+
+it("does not replace the draft or enable Record on a failed or older reread above MAX_SAFE_INTEGER", async () => {
+  const user = userEvent.setup();
+  invokeMock.mockResolvedValueOnce(observation({ latest: record({}) }))
+    .mockResolvedValueOnce(observation({ cursor: "9007199254740992" }))
+    .mockResolvedValueOnce(observation({ latest: { ...record({}), missionId: OTHER_MISSION } }))
+    .mockResolvedValueOnce(observation({ latest: record({}) }));
+  render(<MissionClassification mission={mission()} />);
+  await screen.findByText(/Recorded Ordinary/);
+  await choose(user, "Impact", "High");
+  await user.type(screen.getByLabelText("Reason"), "Review me");
+  for (let i = 0; i < 2; i++) {
+    await user.click(refreshImpact());
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(screen.getByText(`Content identity ${DIGEST_V1}, as of event ${BIG_CURSOR}.`)).toBeVisible();
+    expect(screen.queryByText(/No classification is recorded/)).toBeNull();
+    expect(screen.getByLabelText("Reason")).toHaveValue("Review me");
+    expect(recordImpact()).toBeDisabled();
+  }
+  await user.click(refreshImpact());
+  expect(recordImpact()).toBeEnabled();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(Array(4).fill("get_mission_classification"));
+});
+
+it("keeps a lost submission unknown when its readback has no published Policy", async () => {
+  const { user, invoked } = await submitWith(() => Promise.reject(new Error("lost")), [
+    observation({ cursor: "3" }),
+    observation({ cursor: "4", publishedPolicy: null, latest: record({}) }),
+    observation({ cursor: "5", latest: record({}) }),
+  ]);
+  const unknown = "Whether your submission was recorded is still unknown.";
+  await screen.findByText(unknown);
+  const read = () => screen.getByRole("button", { name: "Read the classification" });
+  expect(screen.queryByRole("button", { name: "Refresh impact" })).toBeNull();
+  await user.click(read());
+  await screen.findByText(/No Team Lead Policy/);
+  expect(screen.getByText(unknown)).toBeVisible();
+  expect(screen.queryByLabelText("Impact")).toBeNull();
+  await user.click(read());
+  expect(await screen.findByLabelText("Reason")).toHaveValue("Touches the operator credential path.");
+  expect(screen.getByText(unknown)).toBeVisible();
+  expect(invoked.filter((name) => name === "classify_mission_impact")).toHaveLength(1);
+});
+
+it("dismisses the outgoing Mission's draft and pending manual refresh on a switch", async () => {
+  const user = userEvent.setup();
+  let finish!: (result: unknown) => void;
+  invokeMock.mockResolvedValueOnce(observation({ cursor: "13" }))
+    .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+    .mockResolvedValueOnce(observation({ cursor: "16", missionId: OTHER_MISSION }));
+  const { rerender } = render(<MissionClassification mission={mission()} />);
+  await screen.findByText(/as of event 13\./);
+  await user.type(screen.getByLabelText("Reason"), "Old mission draft");
+  await user.click(refreshImpact());
+  rerender(<MissionClassification mission={mission(OTHER_MISSION)} />);
+  await screen.findByText(/as of event 16\./);
+  await act(async () => finish(observation({ cursor: "17", latest: record({}) })));
+  expect(screen.getByLabelText("Reason")).toHaveValue("");
+  expect(screen.queryByText(/Recorded Ordinary/)).toBeNull();
+  expect(screen.getByText(/as of event 16\./)).toBeVisible();
+  expect(refreshImpact()).toBeEnabled();
+  expect(invokeMock).toHaveBeenCalledTimes(3);
+});
+
+it("preserves a definite unrelated refusal across a manual read", async () => {
+  const refusal = "This Mission cannot record another classification.";
+  const { user } = await submitWith(() => Promise.reject({ code: "classification_version_ceiling_reached" }));
+  await screen.findByText(refusal);
+  await user.click(refreshImpact());
+  expect(screen.getByText(refusal)).toBeVisible();
+  expect(invokeMock).toHaveBeenLastCalledWith("get_mission_classification", { missionId: MISSION });
+});
+
+it.each(["published", "recorded"])("rejects another Project's %s Policy at initial read and refresh", async (location) => {
+  const user = userEvent.setup();
+  const other = { ...policy(9, 2), projectId: "33333333-3333-4333-8333-333333333333" };
+  const alien = observation({
+    cursor: "16",
+    publishedPolicy: location === "published" ? other : policy(3, 2),
+    latest: location === "recorded" ? { ...record({}), policy: other } : null,
+  });
+  invokeMock.mockResolvedValueOnce(alien)
+    .mockResolvedValueOnce(observation({ cursor: "15" }))
+    .mockResolvedValueOnce(alien);
+  render(<MissionClassification mission={mission()} />);
+  await screen.findByRole("alert");
+  expect(screen.queryByLabelText("Impact")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Retry the read" }));
+  await screen.findByText(/as of event 15\./);
+  await choose(user, "Impact", "High");
+  await user.type(screen.getByLabelText("Reason"), "Same mission");
+  await user.click(refreshImpact());
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.getByText(/as of event 15\./)).toBeVisible();
+  expect(screen.queryByText(/as of event 16\./)).toBeNull();
+  expect(recordImpact()).toBeDisabled();
+  expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(Array(3).fill("get_mission_classification"));
+});
+
+it("reports a single empty snapshot after a lost reply without claiming the write failed", async () => {
+  const { user } = await submitWith(() => Promise.reject(new Error("lost")));
+  await user.click(await screen.findByRole("button", { name: "Read the classification" }));
+  expect(screen.getAllByText(/No classification is recorded/)).toHaveLength(1);
+  expect(screen.getByText("Whether your submission was recorded is still unknown.")).toBeVisible();
+});
+
+it.each(["projectId", "workspaceId"] as const)("retires a draft if %s changes with the same local Mission ID", async (field) => {
+  const user = userEvent.setup();
+  const other = { ...mission(), [field]: "66666666-6666-4666-8666-666666666666" };
+  invokeMock.mockResolvedValueOnce(observation({ cursor: "13" }))
+    .mockResolvedValueOnce(observation({
+      cursor: "15", publishedPolicy: { ...policy(5, 2), projectId: other.projectId },
+    }));
+  const { rerender } = render(<MissionClassification mission={mission()} />);
+  await screen.findByText(/as of event 13\./);
+  await choose(user, "Impact", "High");
+  await user.type(screen.getByLabelText("Reason"), "Private draft");
+  rerender(<MissionClassification mission={other} />);
+  await screen.findByText(/as of event 15\./);
+  expect(screen.getByLabelText("Reason")).toHaveValue("");
+  expect(recordImpact()).toBeDisabled();
+  expect(invokeMock.mock.calls.map(([name]) => name)).toEqual(Array(2).fill("get_mission_classification"));
+});
+
+it("retires the earlier confirmation when refresh finds a later classification", async () => {
+  const first = record({ version: 1, impact: "high", reason: "Touches the operator credential path." });
+  const second = record({ version: 2, digestValue: "f".repeat(64) });
+  const { user, invoked } = await submitWith(() => Promise.resolve(first), [
+    observation({ cursor: "13" }),
+    observation({ cursor: "14", latest: first }),
+    observation({ cursor: "15", latest: second }),
+  ]);
+  const earlier = "A classification is recorded at version 1.";
+  await screen.findByText(earlier);
+  await user.click(refreshImpact());
+  expect(await screen.findByText(/Recorded Ordinary impact, version 2/)).toBeVisible();
+  expect(screen.queryByText(earlier)).toBeNull();
+  expect(screen.getByLabelText("Reason")).toHaveValue(first.reason);
+  expect(invoked.filter((name) => name === "classify_mission_impact")).toHaveLength(1);
+});
+
+it("distinguishes a confirmed submission from a later version returned by the automatic read", async () => {
+  const first = record({ version: 1, impact: "high", reason: "Touches the operator credential path." });
+  const second = record({ version: 2, digestValue: "f".repeat(64) });
+  await submitWith(() => Promise.resolve(first), [
+    observation({ cursor: "13" }), observation({ cursor: "15", latest: second }),
+  ]);
+  expect(await screen.findByText(/Recorded Ordinary impact, version 2/)).toBeVisible();
+  expect(screen.getByText("Your earlier submission was recorded at version 1.")).toBeVisible();
+  expect(screen.queryByText("A classification is recorded at version 1.")).toBeNull();
 });

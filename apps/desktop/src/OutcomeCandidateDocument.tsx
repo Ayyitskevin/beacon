@@ -1,6 +1,7 @@
 import { Button, makeStyles, tokens } from "@fluentui/react-components";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import type { CompletionObservation } from "./ProjectMissions";
 import { normalizeForFind } from "./normalizeForFind";
 import {
   type PreparedOutcomeCandidate,
@@ -27,7 +28,12 @@ const useStyles = makeStyles({
     scrollPaddingBlock: "25%",
     margin: 0,
   },
+  sections: {
+    marginBottom: tokens.spacingVerticalS,
+    "& summary": { cursor: "pointer", width: "fit-content", maxWidth: "100%", minHeight: "24px" },
+  },
   findBar: {
+    scrollMarginBlock: tokens.spacingVerticalS,
     display: "flex",
     flexWrap: "wrap",
     alignItems: "center",
@@ -35,6 +41,7 @@ const useStyles = makeStyles({
     marginTop: tokens.spacingVerticalS,
     marginBottom: tokens.spacingVerticalS,
   },
+  record: { fontSize: tokens.fontSizeBase200, overflowWrap: "anywhere" },
   findLabel: {
     fontSize: tokens.fontSizeBase200,
     fontWeight: tokens.fontWeightSemibold,
@@ -84,6 +91,34 @@ const MAX_HIGHLIGHTED_MARKS = 200;
 interface MatchSpan {
   readonly start: number;
   readonly end: number;
+}
+
+// The ten fixed main headings emitted by Outcome v1 (ADR 0040). Match whole lines
+// only. Stored Markdown does not supply button labels, links or markup.
+const SECTION_NAMES = [
+  "1. Mission and completion identity",
+  "2. Success conditions",
+  "3. Delivered Artifacts",
+  "4. Evaluations and cited support",
+  "5. Actual spend and coverage",
+  "6. Unfinished work",
+  "7. Uncertainty",
+  "8. Rulings and Proposal lineage",
+  "9. Linked Receipts",
+  "10. Verification appendix",
+];
+
+function documentSections(text: string) {
+  // With the extra LF on each side, the preceding LF has the same offset as
+  // the heading in the original string, including a heading at offset zero.
+  const lines = `\n${text}\n`;
+  return SECTION_NAMES.flatMap((name) => {
+    const query = `## ${name}`;
+    const line = `\n${query}\n`;
+    const start = lines.indexOf(line);
+    if (start < 0 || lines.indexOf(line, start + 1) >= 0) return [];
+    return [{ name, query, start }];
+  });
 }
 
 interface MatchScan {
@@ -199,19 +234,26 @@ function describeReadError(error: unknown): string {
 
 export function OutcomeCandidateDocument({
   receipt,
+  completion,
+  comparison = false,
   children,
 }: {
   receipt: PreparedOutcomeCandidate;
-  children?: React.ReactNode;
-}): React.JSX.Element {
+  completion?: CompletionObservation;
+} & ({ comparison?: false; children?: React.ReactNode } | { comparison: true; children?: never })): React.JSX.Element {
   const styles = useStyles();
+  const Heading = comparison ? "h6" : "h5";
+  const title = comparison ? "Comparison document" : "Candidate document";
+  const name = comparison ? "comparison document" : "candidate document";
   const headingId = useId();
   const documentId = useId();
   const findInputId = useId();
   const [pending, setPending] = useState(false);
   const [text, setText] = useState<string | null>(null);
   const [failure, setFailure] = useState("");
-  const [findQuery, setFindQuery] = useState("");
+  const sections = useMemo(() => text ? documentSections(text) : [], [text]);
+  const [find, setFind] = useState<{ query: string; heading?: MatchSpan; completionId?: string }>({ query: "" });
+  const findQuery = find.query;
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const activeMarkRef = useRef<HTMLElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -242,7 +284,7 @@ export function OutcomeCandidateDocument({
     setPending(false);
     setText(null);
     setFailure("");
-    setFindQuery("");
+    setFind({ query: "" });
     setActiveMatchIndex(0);
   }, [receipt.missionId, receipt.manifestDigest.value]);
 
@@ -261,7 +303,7 @@ export function OutcomeCandidateDocument({
     setPending(true);
     setText(null);
     setFailure("");
-    setFindQuery("");
+    setFind({ query: "" });
     setActiveMatchIndex(0);
     readOutcomeCandidateDocument(receipt).then(
       (loaded) => {
@@ -277,9 +319,23 @@ export function OutcomeCandidateDocument({
     );
   }
 
+  const record = typeof completion === "object" ? completion : undefined;
+  // Manual queries stay independent even if they happen to contain the same ID.
+  useLayoutEffect(() => {
+    if (find.completionId && find.completionId !== record?.completionId) {
+      setFind({ query: "" });
+      setActiveMatchIndex(0);
+    }
+  }, [find.completionId, record?.completionId]);
+
   const scan = useMemo(
-    () => (text === null ? { spans: [], hasMore: false } : findLiteralMatches(text, findQuery)),
-    [text, findQuery],
+    () => {
+      if (text === null) return { spans: [], hasMore: false };
+      // A heading can occur after the manual Find limit of 1,000 body matches.
+      if (find.heading) return { spans: [find.heading], hasMore: false };
+      return findLiteralMatches(text, find.query);
+    },
+    [text, find],
   );
   const matchCount = scan.spans.length;
   const currentMatchIndex = matchCount === 0 ? 0 : activeMatchIndex % matchCount;
@@ -287,7 +343,10 @@ export function OutcomeCandidateDocument({
   useEffect(() => {
     if (text === null || matchCount === 0) return;
     activeMarkRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [text, findQuery, currentMatchIndex, matchCount]);
+    // Focus after the disclosure and new status have settled, so a wrapped
+    // Find bar is measured at its new height.
+    if (find.heading) findInputRef.current?.focus();
+  }, [text, findQuery, find.heading, currentMatchIndex, matchCount]);
 
   function stepMatch(delta: 1 | -1): void {
     if (matchCount === 0) return;
@@ -295,7 +354,7 @@ export function OutcomeCandidateDocument({
   }
 
   function clearFind(): void {
-    setFindQuery("");
+    setFind({ query: "" });
     setActiveMatchIndex(0);
     findInputRef.current?.focus();
   }
@@ -346,24 +405,51 @@ export function OutcomeCandidateDocument({
 
   return (
     <section className={styles.block} aria-labelledby={headingId}>
-      <h5 className={styles.heading} id={headingId}>
-        Candidate document
-      </h5>
+      <Heading className={styles.heading} id={headingId}>
+        {title}
+      </Heading>
       <p className={styles.body}>
         This is the stored candidate text. Viewing it does not evaluate or publish it.
       </p>
       <Button disabledFocusable={pending} onClick={read}>
-        {failure === "" ? "View candidate document" : "Read again"}
+        {failure === "" ? `View ${name}` : comparison ? "Read comparison again" : "Read again"}
       </Button>
-      {pending && <p className={styles.body}>Reading candidate document…</p>}
+      {pending && <p className={styles.body}>Reading {name}…</p>}
       {!pending && text === null && failure === "" && (
-        <p className={styles.body}>Candidate document is not loaded.</p>
+        <p className={styles.body}>{title} is not loaded.</p>
       )}
-      {failure !== "" && <p className={styles.body} role="alert">{failure}</p>}
+      {failure !== "" && (
+        <p className={styles.body} role="alert">
+          {comparison && "Comparison document. "}{failure}
+        </p>
+      )}
       {text !== null && (
         <>
+          {sections.length > 0 && (
+            <details className={styles.sections}>
+              <summary>{comparison ? "Find a comparison section" : "Find a section"}</summary>
+              <p className={styles.body}>Choose a heading to replace the search in this document.</p>
+              <div className={styles.findBar}>
+                {sections.map(({ name, query, start }) => (
+                  <Button
+                    key={name}
+                    size="small"
+                    aria-label={comparison ? `${name} in comparison document` : undefined}
+                    onClick={(event) => {
+                      const disclosure = event.currentTarget.closest("details");
+                      if (disclosure) disclosure.open = false;
+                      setFind({ query, heading: { start, end: start + query.length } });
+                      setActiveMatchIndex(0);
+                    }}
+                  >
+                    {name}
+                  </Button>
+                ))}
+              </div>
+            </details>
+          )}
           <p className={styles.body} id={documentId}>
-            Stored candidate text
+            {comparison ? "Stored comparison text" : "Stored candidate text"}
           </p>
           {/* TEXT, never markup: slices are rendered as React text children, so a document that
               contains `<em>` shows those characters. Highlight marks preserve exact textContent
@@ -371,9 +457,21 @@ export function OutcomeCandidateDocument({
           <pre className={styles.document} aria-labelledby={documentId} tabIndex={0}>
             {renderDocumentContent(text)}
           </pre>
-          <div className={styles.findBar} role="search" aria-label="Candidate document find controls">
+          <div
+            className={styles.findBar}
+            role="search"
+            aria-label={`${title} find controls`}
+            // Tab from the scrollable text can leave the input clipped in WebKit.
+            onFocus={(event) => {
+              const bar = event.currentTarget;
+              const bounds = bar.getBoundingClientRect();
+              if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
+                bar.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              }
+            }}
+          >
             <label className={styles.findLabel} htmlFor={findInputId}>
-              Find in candidate document
+              Find in {name}
             </label>
             <input
               ref={findInputRef}
@@ -382,7 +480,7 @@ export function OutcomeCandidateDocument({
               type="text"
               value={findQuery}
               onChange={(event) => {
-                setFindQuery(event.target.value);
+                setFind({ query: event.target.value });
                 setActiveMatchIndex(0);
               }}
               onKeyDown={(event) => {
@@ -400,22 +498,49 @@ export function OutcomeCandidateDocument({
               disabled={matchCount === 0}
               onClick={() => stepMatch(-1)}
             >
-              Previous match
+              {comparison ? "Previous comparison match" : "Previous match"}
             </Button>
             <Button
               size="small"
               disabled={matchCount === 0}
               onClick={() => stepMatch(1)}
             >
-              Next match
+              {comparison ? "Next comparison match" : "Next match"}
             </Button>
             <Button size="small" disabled={findQuery === ""} onClick={clearFind}>
-              Clear find
+              {comparison ? "Clear comparison find" : "Clear find"}
             </Button>
             <span className={styles.findStatus} role="status" aria-live="polite">
-              {findStatusText}
+              {find.heading ? "Section heading 1 of 1" : findStatusText}
             </span>
           </div>
+          {completion === "conflict" && (
+            <p className={styles.body}>The Mission has conflicting Completion records.</p>
+          )}
+          {record && (
+            <div
+              className={styles.findBar}
+              role="group"
+              aria-label={comparison ? "Mission record for comparison" : "Mission record for candidate"}
+            >
+              <span className={styles.record}>
+                Mission record · <strong>{record.disposition === "abandoned" ? "Abandoned" : "Concluded"}</strong>
+                {" · "}Completion <code>{record.completionId}</code>
+              </span>
+              <Button
+                size="small"
+                onClick={() => {
+                  const { completionId } = record;
+                  setFind({ query: `completion_id: ${completionId}`, completionId });
+                  setActiveMatchIndex(0);
+                  findInputRef.current?.focus();
+                }}
+              >
+                {comparison ? "Find comparison Completion ID" : "Find Completion ID"}
+              </Button>
+              <span className={styles.findStatus}>Searches the stored text only.</span>
+            </div>
+          )}
           {children}
         </>
       )}

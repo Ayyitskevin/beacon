@@ -8,7 +8,7 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { LiveDataEncryptionStatus } from "./LiveDataEncryption";
 
@@ -286,18 +286,26 @@ const useStyles = makeStyles({
   },
   monitorWarning: { color: tokens.colorPaletteDarkOrangeForeground1 },
   starterSection: { width: "min(100%, 760px)" },
+  staffing: {
+    display: "grid",
+    rowGap: tokens.spacingVerticalXS,
+    ...shorthands.borderLeft("3px", "solid", tokens.colorBrandStroke1),
+    ...shorthands.padding(tokens.spacingVerticalS, tokens.spacingHorizontalM),
+    backgroundColor: tokens.colorNeutralBackground1,
+  },
+  staffingHeading: { margin: 0, fontSize: tokens.fontSizeBase400 },
   roster: {
     display: "grid",
-    marginTop: tokens.spacingVerticalXL,
+    marginTop: tokens.spacingVerticalM,
     ...shorthands.borderTop(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
   },
   rosterRow: {
     display: "grid",
-    gridTemplateColumns: "minmax(220px, 1fr) minmax(220px, 0.8fr)",
+    gridTemplateColumns: "minmax(0, 1fr) minmax(200px, 0.8fr)",
     columnGap: tokens.spacingHorizontalXXL,
     rowGap: tokens.spacingVerticalS,
     alignItems: "center",
-    ...shorthands.padding(tokens.spacingVerticalL, 0),
+    ...shorthands.padding(tokens.spacingVerticalS, 0),
     ...shorthands.borderBottom(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
   },
   roleSummary: { display: "grid", rowGap: tokens.spacingVerticalXS },
@@ -332,6 +340,22 @@ const useStyles = makeStyles({
  *  it applied; this is a request, not a bound. */
 const RECENT_RECEIPT_RUN_WINDOW = 50;
 
+// An acknowledgement pins the one-time decision even when the roster read fails.
+type StarterRecovery = "unknown" | "decided" | StarterOrganizationView;
+
+function matchesStarterRoster(
+  organization: StarterOrganizationView,
+  roster: StarterOrganizationView["residents"] | ResidentAgentView[],
+) {
+  return (
+    roster.length === organization.residents.length &&
+    new Set(roster.map((row) => row.id)).size === roster.length &&
+    organization.residents.every((saved) => roster.some((row) =>
+      saved.id === row.id && saved.role === row.role && saved.displayName === row.displayName
+    ))
+  );
+}
+
 export function App() {
   const classes = useStyles();
   const mainContentRef = useRef<HTMLElement>(null);
@@ -358,12 +382,21 @@ export function App() {
     useState<PlatformSessionMonitorStatus | null>(null);
   const [starterOrganization, setStarterOrganization] =
     useState<StarterOrganizationView | null>(null);
+  const [starterRecovery, setStarterRecovery] = useState<StarterRecovery | null>(null);
   const [residents, setResidents] = useState<ResidentAgentView[] | null>(null);
   const [activeApplication, setActiveApplication] = useState<Application>("Briefing");
   const linkField = useObjectLinkField();
   const [pendingObjectLink, setPendingObjectLink] = useState<ObjectLink | null>(null);
   const pendingObjectLinkRef = useRef<ObjectLink | null>(null);
   const objectLinkEpoch = useRef(0);
+  // A route can finish after the Operator moves to another field. Keep this single-use
+  // focus request separate from the persistent current-Mission marker.
+  const missionJump = useRef<{
+    epoch: number;
+    origin: Element | null;
+    input: string;
+    resolved: string | null;
+  } | null>(null);
   const openingLinkedProject = useRef("");
   const activeWorkspaceIdRef = useRef<string | null>(null);
   // Synchronous owner of the latest operator Project/navigation choice. Kept strictly separate
@@ -536,6 +569,7 @@ export function App() {
   }
 
   function cancelPendingObjectLink() {
+    missionJump.current = null;
     const currentEpoch = objectLinkEpoch.current;
     objectLinkEpoch.current += 1;
     openingLinkedProject.current = "";
@@ -602,10 +636,33 @@ export function App() {
     };
   }
 
+  // Run after the named article has mounted, including a repeat of the same link.
+  // A stale marker alone (for instance, after a refusal) never requests a jump.
+  useLayoutEffect(() => {
+    if (pendingObjectLink !== null) return;
+    const jump = missionJump.current;
+    missionJump.current = null;
+    if (
+      !jump?.resolved ||
+      jump.epoch !== objectLinkEpoch.current ||
+      jump.resolved !== linkedMissionId ||
+      jump.input !== linkField.input ||
+      jump.origin !== document.activeElement ||
+      !unlocked
+    ) return;
+    const card = document.getElementById(`mission-${jump.resolved}`);
+    if (card?.getAttribute("aria-current") !== "true" || !mainContentRef.current?.contains(card)) return;
+    card.focus({ preventScroll: true });
+    card.scrollIntoView?.({ block: "start" });
+  }, [pendingObjectLink, linkedMissionId, linkField.input, unlocked]);
+
   function submitObjectLink(event: FormEvent) {
     event.preventDefault();
     const link = parseObjectLink(linkField.input.trim());
     const nextEpoch = ++objectLinkEpoch.current;
+    missionJump.current = link.kind === "mission" && unlocked
+      ? { epoch: nextEpoch, origin: document.activeElement, input: linkField.input, resolved: null }
+      : null;
     openingLinkedProject.current = "";
     retirePendingNavigation({ cancelPendingLink: false });
     const outcome = routeObjectLink(link, linkContext());
@@ -715,6 +772,9 @@ export function App() {
 
     projectNavigation.current.linkPhase = "idle";
     if (outcome.link.kind === "mission") {
+      if (missionJump.current?.epoch === linkEpoch) {
+        missionJump.current.resolved = outcome.link.missionId;
+      }
       setLinkedMissionId(outcome.link.missionId);
       linkField.show(
         "Opened the named Mission from the Beacon link.",
@@ -998,6 +1058,7 @@ export function App() {
     const signal = receiptSignal.current;
     if (!unlocked) {
       signal.unlocked = false;
+      setStarterRecovery(null);
       signal.workspaceId = null;
       activeWorkspaceIdRef.current = null;
       setWorkspaceVerifiedForReceipts(false);
@@ -1119,6 +1180,9 @@ export function App() {
     let active = true;
     const selectionEpoch = projectSelectionEpoch.current;
     const loadedProjectId = selectedProject.id;
+    // Teams are append-only. Snapshot the selection at request start so a
+    // formation confirmed during this read may still arrive before its reply.
+    const teamsAtStart = teams;
     // Adopting a Project already retired the last selection. Retrying a failed
     // read on this selection must not close a draft or drop a confirmed write.
     setMissionsProjectId(null);
@@ -1127,9 +1191,21 @@ export function App() {
     // background read into it left both panels claiming to be loading while an unrelated banner
     // carried the only trace of what happened.
     setProjectReadFailure("");
-    void Promise.all([loadTeams(loadedProjectId), loadMissions(loadedProjectId)]).then(
-      ([loadedTeams, loadedMissions]) => {
+    // Keep both retry controls unavailable until the pair settles, even when
+    // one request fails early. Apply the same selection guard to either result.
+    void Promise.allSettled([loadTeams(loadedProjectId), loadMissions(loadedProjectId)]).then(
+      ([teamRead, missionRead]) => {
         if (!active || projectSelectionEpoch.current !== selectionEpoch) return;
+        if (teamRead.status === "rejected") {
+          setProjectReadFailure(describeLocalAccountError(teamRead.reason));
+          return;
+        }
+        if (missionRead.status === "rejected") {
+          setProjectReadFailure(describeLocalAccountError(missionRead.reason));
+          return;
+        }
+        const loadedTeams = teamRead.value;
+        const loadedMissions = missionRead.value;
         const outsideSelection = (row: TeamView | MissionView) =>
           row.projectId !== loadedProjectId || row.workspaceId !== selectedProject.workspaceId;
         if (loadedTeams.some(outsideSelection) || loadedMissions.some(outsideSelection)) {
@@ -1137,18 +1213,17 @@ export function App() {
           setProjectReadFailure(describeLocalAccountError(error));
           return;
         }
+        // A cached Team missing from a later list has no fresh eligibility.
+        // Keep the confirmed roster visible, but withhold admission for this read.
+        const returnedIds = new Set(loadedTeams.map((team) => team.id));
+        if (teamsAtStart?.some((team) => !returnedIds.has(team.id))) {
+          setProjectReadFailure("The Team list is incomplete. Recheck Teams and Missions before admitting a Mission.");
+          return;
+        }
         setTeams((current) => mergeProjectRows(current, loadedTeams, (row) => row.formedAtMs));
         setMissions((current) => mergeProjectRows(current, loadedMissions, (row) => row.admittedAtMs));
         setMissionsProjectId(loadedProjectId);
         setProjectReadFailure("");
-      },
-      (error) => {
-        // The same lifetime guard the success leg uses. A rejection from an earlier Project or an
-        // earlier attempt finds `active` false and writes nothing -- it cannot overwrite the
-        // current result, cannot plant a failure over a healthy read, and cannot release the
-        // loading state of a read that is still running.
-        if (!active || projectSelectionEpoch.current !== selectionEpoch) return;
-        setProjectReadFailure(describeLocalAccountError(error));
       },
     );
     return () => {
@@ -1530,26 +1605,64 @@ export function App() {
     });
   }
 
-  async function acceptStarterRoster(residents: StarterResidentDraft[]) {
-    if (!starterOrganization) return;
-    await runAction(async () => {
-      const organization = await acceptStarterOrganization(
-        starterOrganization.proposalVersion,
-        residents,
-      );
-      const admitted = await loadResidents();
-      setStarterOrganization(organization);
-      setResidents(admitted);
-    });
-  }
+  async function starterAction(request: StarterResidentDraft[] | "discard" | "check") {
+    if (busy || !starterOrganization || starterOrganization.decision !== "proposed") return;
+    if ((request === "check") !== (starterRecovery !== null)) return;
+    const { workspaceId, proposalVersion } = starterOrganization;
+    const foreground = foregroundEpoch.current;
+    const lock = receiptSignal.current.lockEpoch;
+    const current = () =>
+      foreground === foregroundEpoch.current && lock === receiptSignal.current.lockEpoch &&
+      isVerifiedCurrentWorkspace(workspaceId);
+    if (!current()) return;
 
-  async function discardStarterRoster() {
-    if (!starterOrganization) return;
+    let recovery = starterRecovery;
     await runAction(async () => {
-      setStarterOrganization(
-        await discardStarterOrganization(starterOrganization.proposalVersion),
-      );
-      setResidents([]);
+      const organization = request === "check"
+        ? await loadStarterOrganization()
+        : request === "discard"
+          ? await discardStarterOrganization(proposalVersion)
+          : await acceptStarterOrganization(proposalVersion, request);
+      if (!current()) return;
+      const { decision } = organization;
+      if (
+        organization.workspaceId !== workspaceId || organization.proposalVersion !== proposalVersion ||
+        (request === "discard" && decision !== "discarded") ||
+        (Array.isArray(request) && (
+          decision !== "accepted" ||
+          organization.residents.length !== request.length ||
+          !organization.residents.every((row) => request.some((draft) =>
+            draft.role === row.role && draft.displayName === row.displayName
+          ))
+        )) ||
+        (recovery === "decided" && decision === "proposed") ||
+        (recovery && typeof recovery === "object" &&
+          (decision !== recovery.decision || !matchesStarterRoster(organization, recovery.residents)))
+      ) {
+        throw { code: "starter_organization_unavailable" };
+      }
+
+      // A later lifecycle decision may change availability. Only identity, role
+      // and name must still agree with the admitted roster.
+      if (decision !== "proposed") recovery = organization;
+      const roster = request === "discard" ? [] : await loadResidents();
+      if (!current()) return;
+      if (roster.some((row) => row.workspaceId !== workspaceId) ||
+          !matchesStarterRoster(organization, roster)) {
+        throw { code: "starter_organization_unavailable" };
+      }
+      setStarterRecovery(null);
+      setStarterOrganization(organization);
+      setResidents(roster);
+    }, {
+      canPublishError: (_unconfirmed, code) => {
+        if (!current()) return false;
+        if (recovery) setStarterRecovery(recovery);
+        else if (code !== "invalid_starter_roster") {
+          setStarterRecovery(code === "starter_decision_recorded" ? "decided" : "unknown");
+        }
+        return true;
+      },
     });
   }
 
@@ -1845,11 +1958,10 @@ export function App() {
     }
   }
 
-  // Re-runs BOTH existing reads for the SAME selected Project: the bundle stays all-or-nothing and
-  // no panel gets an independent fetch. Clearing the failure is what removes the Retry control while
-  // the attempt is in flight, so a second click cannot start a second live request -- the pattern
-  // `MissionOutcomes` already uses. It runs no Command and writes nothing.
+  // Retry and the draft recheck both retire the old eligibility immediately.
+  // Only a successful paired read restores admission for this Project.
   function retryProjectRead() {
+    setMissionsProjectId(null);
     setProjectReadFailure("");
     setProjectReadAttempt((attempt) => attempt + 1);
   }
@@ -2604,8 +2716,10 @@ export function App() {
               organization={starterOrganization}
               busy={busy}
               error={actionError}
-              onAccept={acceptStarterRoster}
-              onDiscard={discardStarterRoster}
+              recovery={starterRecovery}
+              onAccept={starterAction}
+              onDiscard={() => void starterAction("discard")}
+              onCheck={() => starterAction("check")}
             />
           ) : activeApplication === "Projects" ? (
             <>
@@ -2707,6 +2821,9 @@ export function App() {
                 }}
                 onSubmitMission={(draft) => void admitProjectMission(draft)}
                 sampleInstallation={sampleInstallation}
+                onRefreshProjects={() => {
+                  if (verifiedWorkspace) portfolio.refresh(verifiedWorkspace);
+                }}
               />
             </>
           ) : (
@@ -2816,7 +2933,14 @@ export function App() {
             ))}
           </div>
           <h3 className={classes.themeHeading}>Beacon links</h3>
-          <form className={classes.settingsForm} onSubmit={submitObjectLink}>
+          <form
+            className={classes.settingsForm}
+            onSubmit={submitObjectLink}
+            onBlur={() => {
+              // Moving away, even briefly, retires only the pending focus transfer.
+              missionJump.current = null;
+            }}
+          >
             <Field
               label="Beacon link"
               hint="Paste a link copied from a Project or Mission in this Installation."
@@ -2824,7 +2948,10 @@ export function App() {
               <Input
                 aria-label="Beacon link"
                 value={linkField.input}
-                onChange={(_, data) => linkField.edit(data.value)}
+                onChange={(_, data) => {
+                  missionJump.current = null;
+                  linkField.edit(data.value);
+                }}
               />
             </Field>
             <Button type="submit" size="small" disabled={!session || linkField.input.trim() === ""}>
@@ -2876,13 +3003,17 @@ function StarterOrganizationStep({
   organization,
   busy,
   error,
+  recovery,
   onAccept,
   onDiscard,
+  onCheck,
 }: {
   classes: StyleClasses;
   organization: StarterOrganizationView;
   busy: boolean;
   error: string;
+  recovery: StarterRecovery | null;
+  onCheck: () => Promise<void>;
   onAccept: (residents: StarterResidentDraft[]) => void;
   onDiscard: () => void;
 }) {
@@ -2899,10 +3030,19 @@ function StarterOrganizationStep({
   });
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const selectedCount = Object.values(included).filter(Boolean).length;
+  const [checking, setChecking] = useState(false);
+  const held = recovery !== null;
+  const checkButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (held) {
+      setConfirmingDiscard(false);
+      checkButton.current?.focus();
+    }
+  }, [held]);
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (confirmingDiscard) return;
+    if (busy || held || confirmingDiscard || selectedCount === 0) return;
     onAccept(
       organization.templates
         .filter((template) => included[template.role])
@@ -2919,9 +3059,33 @@ function StarterOrganizationStep({
         Build your starter organization
       </h1>
       <p className={classes.body}>
-        Review the proposed Residents. Admission creates inactive identities only. No model,
-        capability, budget, or execution authority is assigned here.
+        Admission creates inactive identities only. It assigns no model, capability, budget or
+        execution authority.
       </p>
+      <section className={classes.staffing} aria-labelledby="sample-staffing-heading">
+        <h2 id="sample-staffing-heading" className={classes.staffingHeading}>
+          Sample Project staffing
+        </h2>
+        <p className={classes.roleDescription} role="status" aria-atomic="true">
+          <strong>{selectedCount} selected.</strong>{" "}
+          {selectedCount < 3 && `This example needs ${4 - selectedCount} more Residents to reach four.`}
+          {selectedCount === 3 && (
+            <>
+              One independent duty is uncovered.{" "}
+              {included.researcher ? "Add a fourth Resident." : "“Include Researcher” adds a fourth Resident."}
+            </>
+          )}
+          {selectedCount === 4 && "Four can cover five duties only if the Lead can also build."}
+        </p>
+        <p className={classes.roleDescription}>
+          The Lead needs separate qualifications and permission to build. Otherwise you need five
+          qualified Residents. This one-time proposal offers four.
+        </p>
+        <p className={classes.roleDescription}>
+          Three other Residents must test, review and judge, one duty each. None may author the work.
+          Selecting a template assigns no duty and proves no qualification.
+        </p>
+      </section>
       <form aria-label="Starter Organization proposal" onSubmit={submit}>
         <div className={classes.roster}>
           {organization.templates.map((template) => {
@@ -2931,7 +3095,7 @@ function StarterOrganizationStep({
                 <div className={classes.roleSummary}>
                   <Checkbox
                     checked={included[template.role]}
-                    disabled={busy || confirmingDiscard}
+                    disabled={busy || held || confirmingDiscard}
                     label={`Include ${label}`}
                     onChange={(_, data) =>
                       setIncluded((current) => ({
@@ -2945,13 +3109,13 @@ function StarterOrganizationStep({
                 <Field
                   className={classes.rosterField}
                   label={`${label} Display Name`}
-                  hint="Optional. Identity and authority never depend on this name."
+                  hint="Optional. Identity and authority stay the same."
                 >
                   <Input
                     aria-label={`${label} Display Name`}
                     value={displayNames[template.role]}
                     maxLength={80}
-                    disabled={!included[template.role] || busy || confirmingDiscard}
+                    disabled={!included[template.role] || busy || held || confirmingDiscard}
                     onChange={(_, data) =>
                       setDisplayNames((current) => ({
                         ...current,
@@ -2970,7 +3134,32 @@ function StarterOrganizationStep({
           </p>
         )}
         <div className={classes.actions}>
-          {confirmingDiscard ? (
+          {held ? (
+            <>
+              <p className={classes.body} role="status">
+                {checking
+                  ? "Checking the Starter decision and Resident roster…"
+                  : recovery === "unknown"
+                    ? "The decision is uncertain. Check the saved record before trying again."
+                    : recovery === "decided"
+                      ? "Check the saved decision to continue."
+                      : recovery.decision === "accepted"
+                        ? "Residents were admitted. Check the saved roster to continue."
+                        : "The proposal was discarded. Check the saved roster to continue."}
+              </p>
+              <Button
+                ref={checkButton}
+                type="button"
+                disabledFocusable={busy}
+                onClick={() => {
+                  setChecking(true);
+                  void onCheck().finally(() => setChecking(false));
+                }}
+              >
+                Check Starter decision
+              </Button>
+            </>
+          ) : confirmingDiscard ? (
             <>
               <Button type="button" appearance="primary" disabled={busy} onClick={onDiscard}>
                 Confirm start without Residents

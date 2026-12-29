@@ -1,4 +1,4 @@
-import { Button, makeStyles, tokens } from "@fluentui/react-components";
+import { Button, makeStyles, shorthands, tokens } from "@fluentui/react-components";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
 import {
@@ -11,7 +11,16 @@ import {
 
 const useStyles = makeStyles({
   digest: { fontFamily: tokens.fontFamilyMonospace, overflowWrap: "anywhere" },
-  reviewerOptions: { minWidth: 0 },
+  blocker: {
+    ...shorthands.margin(tokens.spacingVerticalM, 0),
+    ...shorthands.padding(tokens.spacingVerticalM, tokens.spacingHorizontalM),
+    ...shorthands.borderLeft(tokens.strokeWidthThicker, "solid", tokens.colorPaletteDarkOrangeBorderActive),
+    backgroundColor: tokens.colorNeutralBackground2,
+  },
+  headline: { fontSize: tokens.fontSizeBase400, fontWeight: tokens.fontWeightSemibold },
+  line: { margin: 0, marginTop: tokens.spacingVerticalXS, maxWidth: "72ch" },
+  detail: { marginTop: tokens.spacingVerticalM, overflowWrap: "anywhere" },
+  reviewerOptions: { minWidth: 0, marginTop: tokens.spacingVerticalM },
   reviewerChoice: {
     display: "flex",
     alignItems: "baseline",
@@ -45,6 +54,15 @@ const GAPS: Record<ReviewPreviewReviewer["gaps"][number], string> = {
   missing_artifact_evaluate: "The current configuration lacks the Evaluation capability.",
   activation_superseded: "A newer model activation superseded the recorded one.",
   activation_inactive: "The recorded model activation is inactive.",
+};
+
+const RECORD_LABELS: Record<CandidateReviewPreview["evidence"][number]["kind"], string> = {
+  candidate_artifact: "Candidate Artifact",
+  candidate_content: "Exact document content",
+  completion: "Mission completion",
+  manifest: "Candidate manifest",
+  mission: "Mission record",
+  policy: "Mission impact classification",
 };
 
 function codeOf(error: unknown): string | undefined {
@@ -100,7 +118,7 @@ function usePreview(
 
   function retry() {
     if (read.status === "loading") return;
-    onRetry();
+    if (read.status === "unavailable") onRetry();
     setRead({ status: "loading" });
     setAttempt((current) => current + 1);
   }
@@ -112,11 +130,11 @@ function ReadStatus({
   retry,
   context,
   targetScope,
-  includeHistoryNote = false,
-}: ReturnType<typeof usePreview> & {
+}: {
+  read: PreviewRead;
+  retry?: () => void;
   context: ReactNode;
   targetScope: string;
-  includeHistoryNote?: boolean;
 }) {
   if (read.status === "loading") return <p role="status">Checking local review evidence…</p>;
   if (read.status === "verified") return null;
@@ -131,8 +149,95 @@ function ReadStatus({
       <p>{context}</p>
       <p role="alert">{read.message}</p>
       <p>{guidance}</p>
-      {includeHistoryNote && <p>{historyNote}</p>}
-      <Button onClick={retry}>Retry review preview</Button>
+      <p>{historyNote}</p>
+      <p>This read failure gives no Evaluation verdict.</p>
+      {retry && <Button onClick={retry}>Retry review preview</Button>}
+    </>
+  );
+}
+
+function RequestHistory({ history }: { history: CandidateReviewPreview["requestHistory"] }) {
+  return (
+    <div role="group" aria-label="Prior review sends">
+      <p><strong>Prior review sends</strong></p>
+      {history !== "history_unavailable" && (
+        <p>
+          This ordinary Beacon installation cannot send review requests and has no request or
+          disclosure authority for this Workspace.
+        </p>
+      )}
+      {history === "none_recorded_sending_unavailable" ? (
+        <>
+          <p>
+            At the time of this verified candidate read, no review requests are recorded for
+            this candidate in this Workspace.
+          </p>
+          <p>
+            This snapshot covers this Workspace only. Beacon cannot tell whether anyone later
+            sent a request or shared or reviewed the candidate outside Beacon.
+          </p>
+        </>
+      ) : (
+        <>
+          {history === "history_unavailable_sending_unavailable" ? (
+            <p>
+              Prior review request history for this candidate is unavailable in this preview
+              because local Mission or Project records cannot establish what happened to this candidate.
+            </p>
+          ) : (
+            <p>Prior review request history for this candidate is unavailable in this preview.</p>
+          )}
+          <p>
+            Beacon cannot confirm from this preview whether a review request was previously
+            recorded or sent, and cannot rule out external delivery.
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+function PreviewSources({ preview }: { preview: CandidateReviewPreview }) {
+  const styles = useStyles();
+  return (
+    <>
+      <details className={styles.detail}>
+        <summary>
+          {preview.prospectiveReviewerId === null ? "Candidate evidence" : "Selected local evidence"}{" "}
+          ({preview.evidence.length} records)
+        </summary>
+        <p>Each entry shows its size, record identity and SHA-256 digest. These identify the inputs to the preview.</p>
+        <ul>
+          {preview.evidence.map((record) => (
+            <li key={record.kind}>
+              <strong>{RECORD_LABELS[record.kind]}</strong> · {record.byteCount} bytes
+              <div className={styles.digest}>{record.recordIdentity} · {record.sha256}</div>
+            </li>
+          ))}
+        </ul>
+      </details>
+      <details className={styles.detail}>
+        <summary>What would show that a reviewer acted?</summary>
+        <p>
+          The local preview identifies the candidate and excludes its author from the reviewer list.
+          Selecting a name only inspects records.
+        </p>
+        <ul>
+          <li>Verify that the reviewer was independent of the work and authorized for this exact candidate.</li>
+          <li>Match the reviewer’s Run, Invocation and Receipt to the same document and approved rubric.</li>
+          <li>Check the original findings and any dissent against the Evaluation and its sources.</li>
+        </ul>
+        <p>These records of a reviewer’s work are outside this preview.</p>
+      </details>
+      <dl>
+        <dt>{preview.prospectiveReviewerId === null ? "Candidate preview" : "Reviewer preview"} evidence SHA-256</dt>
+        <dd className={styles.digest}>{preview.evidenceDigest.value}</dd>
+        <dt>Draft rubric</dt>
+        <dd>{preview.rubric.id} · version {preview.rubric.version}</dd>
+        <dt>Draft rubric SHA-256</dt>
+        <dd className={styles.digest}>{preview.rubric.digest.value}</dd>
+      </dl>
+      <p className={styles.line}>The preview digest excludes request history.</p>
     </>
   );
 }
@@ -147,29 +252,41 @@ function SelectedPreview({
   onRetry: () => void;
 }) {
   const styles = useStyles();
-  const result = usePreview(candidate, selectedReviewer.residentId, onRetry);
-  if (result.read.status !== "verified") {
+  const { read, retry } = usePreview(candidate, selectedReviewer.residentId, onRetry);
+  // Keep one control mounted so a keyboard refresh retains focus through loading and failure.
+  const action = (
+    <Button disabledFocusable={read.status === "loading"} onClick={retry}>
+      {read.status === "unavailable" ? "Retry review preview" : "Refresh reviewer evidence"}
+    </Button>
+  );
+  if (read.status !== "verified") {
     return (
-      <ReadStatus
-        {...result}
-        context={
-          <>
-            Preview failed for prospective reviewer {selectedReviewer.name} ·{" "}
-            <span className={styles.digest}>{selectedReviewer.residentId}</span>.
-          </>
-        }
-        targetScope="this same candidate and reviewer"
-      />
+      <>
+        {action}
+        <ReadStatus
+          read={read}
+          context={
+            <>
+              Preview failed for prospective reviewer {selectedReviewer.name} ·{" "}
+              <span className={styles.digest}>{selectedReviewer.residentId}</span>.
+            </>
+          }
+          targetScope="this same candidate and reviewer"
+        />
+      </>
     );
   }
-  const { preview } = result.read;
+  const { preview } = read;
   const reviewer = preview.reviewers.find((entry) => entry.residentId === selectedReviewer.residentId);
   if (reviewer === undefined) return null;
 
   return (
     <>
-      <p>Prospective reviewer {reviewer.name}</p>
-      <p>Current eligibility has not been measured.</p>
+      {action}
+      <p role="status">
+        <strong>Prospective reviewer {reviewer.name}</strong>
+        {" · "}{reviewer.gaps.length === 1 ? "1 recorded gap" : `${reviewer.gaps.length} recorded gaps`}
+      </p>
       {reviewer.gaps.length === 0 ? (
         <p>No gaps were found in the records checked.</p>
       ) : (
@@ -177,30 +294,16 @@ function SelectedPreview({
           {reviewer.gaps.map((gap) => <li key={gap}>{GAPS[gap]}</li>)}
         </ul>
       )}
+      <p>Current eligibility has not been measured.</p>
+      <p>These checks compare the Mission’s reviewer admission with local Resident and model records.</p>
       <dl>
         <dt>Admitted reviewer configuration</dt>
         <dd className={styles.digest}>{reviewer.admittedConfigurationId}</dd>
         <dt>Current reviewer configuration</dt>
         <dd className={styles.digest}>{reviewer.currentConfigurationId}</dd>
-        <dt>Preview evidence SHA-256</dt>
-        <dd className={styles.digest}>{preview.evidenceDigest.value}</dd>
-        <dt>Draft rubric</dt>
-        <dd>{preview.rubric.id} · version {preview.rubric.version}</dd>
-        <dt>Draft rubric SHA-256</dt>
-        <dd className={styles.digest}>{preview.rubric.digest.value}</dd>
       </dl>
-      <p>This summary covers the local records listed below. Other sources are outside this preview.</p>
-      <details>
-        <summary>Selected local evidence ({preview.evidence.length} records)</summary>
-        <ul>
-          {preview.evidence.map((record) => (
-            <li key={`${record.kind}/${record.recordIdentity}`}>
-              {record.kind.replaceAll("_", " ")} · {record.byteCount} bytes ·{" "}
-              <span className={styles.digest}>{record.recordIdentity} · {record.sha256}</span>
-            </li>
-          ))}
-        </ul>
-      </details>
+      <PreviewSources preview={preview} />
+      <RequestHistory history={preview.requestHistory} />
     </>
   );
 }
@@ -215,7 +318,8 @@ function ReviewPreviewPicker({
   const styles = useStyles();
   const reviewerGroup = useId();
   const result = usePreview(candidate, null, onRetry);
-  const [reviewerId, setReviewerId] = useState("");
+  // A cleared selection must not restore an older claim about request history.
+  const [reviewerId, setReviewerId] = useState<string | null>(null);
   if (result.read.status !== "verified") {
     return (
       <ReadStatus
@@ -227,7 +331,6 @@ function ReviewPreviewPicker({
           </>
         }
         targetScope="this same candidate"
-        includeHistoryNote
       />
     );
   }
@@ -235,66 +338,20 @@ function ReviewPreviewPicker({
   const selectedReviewer = preview.reviewers.find((entry) => entry.residentId === reviewerId) ?? null;
   return (
     <>
-      <dl>
-        <dt>Previewed candidate manifest</dt>
-        <dd className={styles.digest}>{preview.manifestDigest.value}</dd>
-        <dt>Candidate Artifact SHA-256</dt>
-        <dd className={styles.digest}>{preview.candidateArtifactDigest.value}</dd>
-        <dt>Candidate content SHA-256</dt>
-        <dd className={styles.digest}>{preview.candidateContentDigest.value}</dd>
-        <dt>Prior review sends</dt>
-        <dd>
-          {preview.requestHistory === "none_recorded_sending_unavailable" ? (
-            <>
-              <p>
-                This ordinary Beacon installation cannot send review requests and has no request or
-                disclosure authority for this Workspace.
-              </p>
-              <p>
-                At the time of this verified candidate read, no review requests are recorded for
-                this candidate in this Workspace.
-              </p>
-              <p>
-                This reflects this Workspace’s local store at that read only, not continuous
-                monitoring or another store; Beacon cannot prove whether this candidate was shared,
-                sent, or reviewed outside Beacon.
-              </p>
-            </>
-          ) : preview.requestHistory === "history_unavailable_sending_unavailable" ? (
-            <>
-              <p>
-                This ordinary Beacon installation cannot send review requests and has no request or
-                disclosure authority for this Workspace.
-              </p>
-              <p>
-                Prior review request history for this candidate is unavailable in this preview
-                because this Workspace store contains unverified request or model-invocation
-                records for this Mission.
-              </p>
-              <p>
-                Beacon cannot confirm from this preview whether a review request was previously
-                recorded or sent, and cannot rule out external delivery.
-              </p>
-            </>
-          ) : (
-            <>
-              <p>Prior review request history for this candidate is unavailable in this preview.</p>
-              <p>
-                Beacon cannot confirm from this preview whether a review request was previously
-                recorded or sent, and cannot rule out external delivery.
-              </p>
-            </>
-          )}
-        </dd>
-      </dl>
-      <p>Evidence stays in this Workspace. This preview creates no review request.</p>
-      <p>Still to establish before a review</p>
-      <ul>
-        <li>Request and disclosure authority</li>
-        <li>Approved rubric and review profile</li>
-        <li>Provider identity and reachability</li>
-      </ul>
-      <p>The review packet is withheld.</p>
+      <div className={styles.blocker} role="group" aria-label="Why review is unavailable">
+        <div className={styles.headline}>Why review is unavailable</div>
+        <p className={styles.line}>
+          <strong>Request and disclosure authority</strong> is missing. The local preview shows no
+          permission to ask a reviewer or share this candidate.
+        </p>
+        <p className={styles.line}>The review packet is withheld.</p>
+        <p className={styles.line}>This preview reports no Evaluation verdict.</p>
+      </div>
+      <p className={styles.line}>
+        The local preview shows a draft rubric. This preview cannot establish approval of the rubric
+        or review profile. Provider identity and reachability remain unchecked.
+      </p>
+      <p className={styles.line}>Evidence stays in this Workspace. This preview creates no review request.</p>
       {preview.reviewers.length === 0 ? (
         <p>This Mission has no recorded non-author reviewers.</p>
       ) : (
@@ -302,7 +359,7 @@ function ReviewPreviewPicker({
           <fieldset className={styles.reviewerOptions}>
             <legend>Prospective reviewer</legend>
             <label className={styles.reviewerChoice}>
-              <input type="radio" name={reviewerGroup} checked={reviewerId === ""} onChange={() => setReviewerId("")} />
+              <input type="radio" name={reviewerGroup} checked={!reviewerId} onChange={() => setReviewerId("")} />
               <span>No reviewer selected</span>
             </label>
             {preview.reviewers.map((reviewer) => (
@@ -327,6 +384,19 @@ function ReviewPreviewPicker({
           )}
         </>
       )}
+      {selectedReviewer === null && <PreviewSources preview={preview} />}
+      {reviewerId === null && <RequestHistory history={preview.requestHistory} />}
+      {reviewerId === "" && <p>Close and reopen this preview to check request history again.</p>}
+      <dl>
+        <dt>Previewed candidate manifest</dt>
+        <dd className={styles.digest}>{preview.manifestDigest.value}</dd>
+        <dt>Candidate Artifact SHA-256</dt>
+        <dd className={styles.digest}>{preview.candidateArtifactDigest.value}</dd>
+        <dt>Candidate content SHA-256</dt>
+        <dd className={styles.digest}>{preview.candidateContentDigest.value}</dd>
+        <dt>Candidate author · Resident ID</dt>
+        <dd className={styles.digest}>{preview.authorResidentId}</dd>
+      </dl>
     </>
   );
 }

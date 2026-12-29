@@ -7,14 +7,16 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import { type FormEvent, useId, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { MissionCharterComparison, verifiedCharters } from "./MissionCharterComparison";
 import { MissionClassification } from "./MissionClassification";
 import { MissionCompletion } from "./MissionCompletion";
+import { MissionLeadRequirements } from "./MissionLeadRequirements";
 import { MissionOutcomes } from "./MissionOutcomes";
 import { normalizeForFind } from "./normalizeForFind";
 import type { AddressableObjectLink } from "./objectLinks";
-import type { MissionDraft, MissionView, ProjectView, TeamView } from "./session";
+import type { CompletionView, MissionDraft, MissionView, ProjectCharter, ProjectView, TeamView } from "./session";
 import { CharterDraftNotice } from "./CharterDraftNotice";
 import type { Draft } from "./useProjectEditor";
 
@@ -89,6 +91,22 @@ const useStyles = makeStyles({
   },
   // Keep the rest of the brief within reach even at the Project's Team limit.
   teamList: { maxHeight: "min(40vh, 16rem)", overflowY: "auto" },
+  roster: {
+    minWidth: 0,
+    overflowWrap: "anywhere",
+    userSelect: "text",
+    backgroundColor: tokens.colorNeutralBackground1,
+    ...shorthands.borderLeft("3px", "solid", tokens.colorBrandStroke1),
+    ...shorthands.padding(tokens.spacingVerticalS, tokens.spacingHorizontalM),
+  },
+  rosterNote: { margin: 0, color: tokens.colorNeutralForeground2 },
+  rosterMember: { marginTop: tokens.spacingVerticalS },
+  chooser: {
+    cursor: "pointer",
+    fontWeight: tokens.fontWeightSemibold,
+    minHeight: "32px",
+  },
+  choiceText: { whiteSpace: "pre-wrap" },
   teamChoice: {
     display: "flex",
     alignItems: "baseline",
@@ -108,8 +126,59 @@ const useStyles = makeStyles({
   jump: { justifyContent: "start", textAlign: "left", overflowWrap: "anywhere" },
 });
 
+function admissionKey(mission: MissionView) {
+  return `${mission.workspaceId}/${mission.projectId}/${mission.id}`;
+}
+
+type Closure = Pick<CompletionView, "completionId" | "disposition">;
+export type CompletionObservation = Closure | "recorded" | "conflict";
+
+export type MissionClosures = {
+  get: (mission: MissionView) => CompletionObservation | undefined;
+  record: (mission: MissionView, completion?: Closure) => void;
+};
+
+// A refusal can establish closure before a verified read supplies an identity.
+// Contradictions retire comparisons, never reopen a draft or overwrite evidence.
+function useMissionClosures(): MissionClosures {
+  const [observations, setObservations] = useState<ReadonlyMap<string, CompletionObservation>>(() => new Map());
+  const record = useCallback((mission: MissionView, completion?: Closure) => {
+    const key = admissionKey(mission);
+    setObservations((current) => {
+      const previous = current.get(key);
+      if (previous === "conflict" || (previous && !completion)) return current;
+      let next: CompletionObservation = "recorded";
+      if (completion) {
+        const { completionId, disposition } = completion;
+        if (previous && previous !== "recorded") {
+          if (previous.completionId === completionId && previous.disposition === disposition) return current;
+          next = "conflict";
+        } else {
+          next = { completionId, disposition };
+        }
+      }
+      return new Map(current).set(key, next);
+    });
+  }, []);
+  return { get: (mission) => observations.get(admissionKey(mission)), record };
+}
+
+// A comparison owns its return until the record disappears or another visit replaces it.
+type Visit = { sourceId: string; origin: HTMLButtonElement };
+export type VisitSource = (sourceId: string, origin: HTMLButtonElement) => () => void;
+
+function focusMission(card: HTMLElement | null) {
+  if (!card) return false;
+  card.focus({ preventScroll: true });
+  card.scrollIntoView?.({ block: "start" });
+  return true;
+}
+
 export function ProjectMissions({
+  policyRevision,
+  teamFormOpen = false,
   project,
+  charterHistory = null,
   teams,
   missions,
   readFailure,
@@ -122,6 +191,9 @@ export function ProjectMissions({
   onSubmit,
   onCopyObjectLink,
 }: {
+  policyRevision?: number;
+  teamFormOpen?: boolean;
+  charterHistory?: ProjectCharter[] | null;
   project: ProjectView;
   teams: TeamView[] | null;
   /** The Teams+Missions read's own failure, already projected by the owner. Empty means no
@@ -139,6 +211,26 @@ export function ProjectMissions({
   onCopyObjectLink: (link: AddressableObjectLink) => void;
 }) {
   const classes = useStyles();
+  const closures = useMissionClosures();
+  const charters = useMemo(
+    () => verifiedCharters(charterHistory, project.charter),
+    [charterHistory, project.charter],
+  );
+  const [visit, setVisit] = useState<Visit | null>(null);
+  const returnButton = useRef<HTMLButtonElement | null>(null);
+  // A late Completion can retire a visit while the Operator is still on its return button.
+  const trackReturn = useCallback((node: HTMLButtonElement | null) => {
+    const previous = returnButton.current;
+    if (!node && previous && previous === document.activeElement) {
+      focusMission(previous.closest("article"));
+    }
+    returnButton.current = node;
+  }, []);
+  const visitSource = useCallback<VisitSource>((sourceId, origin) => {
+    const next = { sourceId, origin };
+    if (focusMission(document.getElementById(`mission-${sourceId}`))) setVisit(next);
+    return () => setVisit((current) => current === next ? null : current);
+  }, []);
   const eligibleTeams = useMemo(
     () => (teams ?? []).filter((team) => team.members.every((member) => member.eligibleNow)),
     [teams],
@@ -169,12 +261,19 @@ export function ProjectMissions({
           </Button>
         )}
       </div>
+      {/* A refresh withholds Teams but keeps the last Missions. Only a current
+          pair establishes that this Project has no Missions. */}
       {teams === null && missions !== null && !readFailure && (
-        <p role="status">Checking Team eligibility for Mission admission.</p>
+        <p role="status">
+          {missions.length === 0
+            ? "Checking Missions and Team eligibility."
+            : "Checking Team eligibility for Mission admission."}
+        </p>
       )}
       {teams !== null && teams.length > 0 && eligibleTeams.length === 0 && (
         <p className={classes.warning}>
-          No Team is currently eligible. Restore every member’s admitted configuration first.
+          No Team is currently eligible.
+          {!teamFormOpen && " Choose Inspect Team to see which members are ineligible and why."}
         </p>
       )}
       {draft ? (
@@ -182,6 +281,9 @@ export function ProjectMissions({
           draft={draft}
           project={project}
           teams={eligibleTeams}
+          checking={teams === null && !readFailure}
+          readFailed={!!readFailure}
+          onRecheck={onRetryRead}
           busy={busy}
           onCancel={onCancel}
           onSubmit={onSubmit}
@@ -197,7 +299,7 @@ export function ProjectMissions({
         </>
       ) : missions === null ? (
         <p role="status">Loading Missions</p>
-      ) : missions.length === 0 ? (
+      ) : missions.length === 0 && teams !== null ? (
         <p className={classes.body}>No Missions have been admitted for this Project.</p>
       ) : null}
       {cards && cards.length > 0 && (
@@ -212,6 +314,20 @@ export function ProjectMissions({
               aria-label={`${mission.desiredOutcome}, Mission ${mission.id}`}
               aria-current={linkedMissionId === mission.id ? "true" : undefined}
             >
+              {visit?.sourceId === mission.id && (
+                <Button
+                  ref={trackReturn}
+                  size="small"
+                  type="button"
+                  onClick={() => {
+                    setVisit(null);
+                    visit.origin.focus({ preventScroll: true });
+                    visit.origin.scrollIntoView?.({ block: "center" });
+                  }}
+                >
+                  Return to comparison
+                </Button>
+              )}
               <div className={classes.missionHeader}>
                 <p className={classes.outcome}>{mission.desiredOutcome}</p>
                 <Button
@@ -233,20 +349,85 @@ export function ProjectMissions({
               <p className={classes.meta}>
                 Operator admitted · Charter revision {mission.charterRevision} · Mission {mission.id}
               </p>
+              {mission.charterRevision !== project.charter.revision && (
+                <MissionCharterComparison
+                  key={`${admissionKey(mission)}/${mission.charterRevision}/${mission.admittedAtMs}`}
+                  history={mission.projectId === project.id && mission.workspaceId === project.workspaceId
+                    ? charters : null}
+                  revision={mission.charterRevision}
+                />
+              )}
               <p className={classes.body}>
                 {mission.successConditions.length}{" "}
                 {mission.successConditions.length === 1 ? "success condition" : "success conditions"}
                 {" · "}{mission.members.length} {mission.members.length === 1 ? "member" : "members"}
               </p>
+              {mission.desiredOutcome.includes("\n") && (
+                <p className={classes.warning}>
+                  Outcome document unavailable. Desired outcome contains a line break.
+                  Both appendix settings require a single-line Mission title.
+                </p>
+              )}
               <MissionBrief mission={mission} teams={teams} />
               <MissionClassification mission={mission} />
-              <MissionCompletion mission={mission} />
-              <MissionOutcomes missionId={mission.id} />
+              <MissionClosure
+                key={admissionKey(mission)}
+                mission={mission}
+                missions={showList && teams && mission.charterRevision === project.charter.revision ? missions : null}
+                closures={closures}
+                visitSource={visitSource}
+                ruleKey={`${project.charter.revision}/${policyRevision ?? "unpublished"}`}
+              />
+              <MissionOutcomes missionId={mission.id} completion={closures.get(mission)} />
             </article>
           ))}
         </div>
       )}
     </section>
+  );
+}
+
+// Preserve the editor across a Policy change. Only the requirements snapshot
+// depends on that publication. A comparison on another card can also close us.
+function MissionClosure({ mission, missions, closures, ruleKey, visitSource }: {
+  visitSource: VisitSource;
+  mission: MissionView;
+  missions: MissionView[] | null;
+  closures: MissionClosures;
+  ruleKey: string;
+}) {
+  const observation = closures.get(mission);
+  const known = observation !== undefined;
+  const [closed, setClosed] = useState(known);
+  const completion = useRef<HTMLElement>(null);
+  const { record } = closures;
+  const onClosed = useCallback((observed?: Closure) => {
+    record(mission, observed);
+  }, [mission, record]);
+  useLayoutEffect(() => {
+    if (!known || closed) return;
+    if (completion.current?.contains(document.activeElement)) completion.current.focus();
+    setClosed(true);
+  }, [closed, known]);
+  return (
+    <>
+      <MissionLeadRequirements
+        key={ruleKey}
+        visitSource={visitSource}
+        mission={mission}
+        missions={missions}
+        closures={closures}
+        closed={closed}
+        onClosed={onClosed}
+      />
+      <MissionCompletion
+        mission={mission}
+        sectionRef={completion}
+        closed={closed}
+        observation={observation}
+        onClosed={onClosed}
+      />
+    </>
   );
 }
 
@@ -259,12 +440,6 @@ function MissionFinder({ missions }: { missions: MissionView[] }) {
     ? missions.filter((mission) => normalizeForFind(mission.desiredOutcome).includes(term))
     : [];
 
-  function jump(mission: MissionView) {
-    const card = document.getElementById(`mission-${mission.id}`);
-    card?.focus();
-    card?.scrollIntoView?.({ block: "start" });
-  }
-
   function clear() {
     setQuery("");
     input.current?.focus();
@@ -275,7 +450,7 @@ function MissionFinder({ missions }: { missions: MissionView[] }) {
       className={classes.form}
       onSubmit={(event) => {
         event.preventDefault();
-        if (matches[0]) jump(matches[0]);
+        if (matches[0]) focusMission(document.getElementById(`mission-${matches[0].id}`));
       }}
     >
       <Field label="Find Mission by desired outcome" hint="Enter jumps to the first match. Tab to choose another.">
@@ -303,7 +478,7 @@ function MissionFinder({ missions }: { missions: MissionView[] }) {
           className={classes.jump}
           type="button"
           key={mission.id}
-          onClick={() => jump(mission)}
+          onClick={() => focusMission(document.getElementById(`mission-${mission.id}`))}
         >
           Jump to {mission.desiredOutcome} · Mission {mission.id}
         </Button>
@@ -403,6 +578,9 @@ function MissionBrief({ mission, teams }: { mission: MissionView; teams: TeamVie
 }
 
 function MissionComposer({
+  checking,
+  readFailed,
+  onRecheck,
   draft,
   project,
   teams,
@@ -410,6 +588,9 @@ function MissionComposer({
   onCancel,
   onSubmit,
 }: {
+  checking: boolean;
+  readFailed: boolean;
+  onRecheck: () => void;
   draft: Draft<"mission">;
   project: ProjectView;
   teams: TeamView[];
@@ -420,7 +601,11 @@ function MissionComposer({
   const classes = useStyles();
   const changed = draft.charterRevision !== project.charter.revision;
   const { teamId, desiredOutcome, successConditions, constraints, prohibitions } = draft.fields;
+  // Admission trims the edges and preserves internal line breaks. The Outcome
+  // document uses this text as a table label, which cannot contain a line break.
+  const multiline = desiredOutcome.trim().includes("\n");
   const teamGroup = useId();
+  const conditionsField = useRef<HTMLTextAreaElement>(null);
   const selectedTeam = teams.find((team) => team.id === teamId);
 
   function submit(event: FormEvent) {
@@ -449,6 +634,26 @@ function MissionComposer({
         busy={busy}
         className={classes.warning}
       />
+      <div>
+        <Button
+          type="button"
+          size="small"
+          disabled={busy || draft.submitting || checking}
+          disabledFocusable={checking && !busy && !draft.submitting}
+          onClick={() => {
+            if (!busy && !draft.submitting && !checking) onRecheck();
+          }}
+        >
+          Recheck Mission Team
+        </Button>
+        {readFailed ? (
+          <p role="status" className={classes.warning}>
+            Beacon could not verify eligibility. Recheck the Mission Team to try again.
+          </p>
+        ) : teamId && !checking && !selectedTeam ? (
+          <p role="status" className={classes.warning}>The selected Team is no longer eligible.</p>
+        ) : null}
+      </div>
       <fieldset className={classes.teamOptions} disabled={draft.submitting || teams.length === 0}>
         <legend>Mission Team <span aria-hidden="true">*</span></legend>
         <div className={classes.teamList}>
@@ -474,7 +679,44 @@ function MissionComposer({
           ))}
         </div>
       </fieldset>
-      <Field label="Desired outcome" required>
+      {selectedTeam && (
+        <section className={classes.roster} aria-label="Selected Team roster">
+          <h4 className={classes.outcome}>Selected Team roster</h4>
+          <p className={classes.rosterNote}>
+            Team <span className={classes.identity}>{selectedTeam.id}</span>
+            {" · "}{selectedTeam.members.length} {selectedTeam.members.length === 1 ? "member" : "members"}
+          </p>
+          <p className={classes.rosterNote}>
+            These are the configurations from the last check. Beacon verifies them again at admission.
+          </p>
+          <ol className={classes.briefList} aria-label="Selected Team members">
+            {selectedTeam.members.map((member) => (
+              <li className={classes.rosterMember} key={member.residentId}>
+                Resident <span className={classes.identity}>{member.residentId}</span>
+                <div>
+                  Current configuration <span className={classes.identity}>{member.currentConfigurationId}</span>
+                </div>
+                {member.formationConfigurationId !== member.currentConfigurationId && (
+                  <div className={classes.rosterNote}>
+                    Configuration changed · At formation{" "}
+                    <span className={classes.identity}>{member.formationConfigurationId}</span>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+      <Field
+        label="Desired outcome"
+        required
+        validationState={multiline ? "warning" : "none"}
+        validationMessage={
+          multiline
+            ? "Keep Desired outcome on one line to prepare an Outcome document later. You can still admit this Mission with line breaks."
+            : undefined
+        }
+      >
         <Textarea
           aria-label="Desired outcome"
           disabled={draft.submitting}
@@ -487,14 +729,28 @@ function MissionComposer({
       </Field>
       <Field label="Success conditions" hint="One observable condition per line, up to 20." required>
         <Textarea
+          ref={conditionsField}
           aria-label="Success conditions"
           disabled={draft.submitting}
           value={successConditions}
+          rows={Math.max(2, successConditions.split("\n", 8).length)}
           resize="vertical"
           onChange={(_, data) => draft.onEdited({ successConditions: data.value })}
           required
         />
       </Field>
+      {!changed && (
+        <CharterOutcomes
+          key={`${project.workspaceId}/${project.id}/${project.charter.revision}`}
+          outcomes={project.charter.desiredOutcomes}
+          fields={draft.fields}
+          disabled={busy || draft.submitting}
+          onAdd={(value) => {
+            draft.onEdited({ successConditions: value });
+            conditionsField.current?.focus();
+          }}
+        />
+      )}
       <Field label="Mission constraints" hint="Optional. One boundary per line, up to 20.">
         <Textarea
           aria-label="Mission constraints"
@@ -537,6 +793,72 @@ function MissionComposer({
         </Button>
       </div>
     </form>
+  );
+}
+
+function CharterOutcomes({ outcomes, fields, disabled, onAdd }: {
+  outcomes: string[];
+  fields: Draft<"mission">["fields"];
+  disabled: boolean;
+  onAdd: (conditions: string) => void;
+}) {
+  const classes = useStyles();
+  const details = useRef<HTMLDetailsElement>(null);
+  const description = useId();
+  // Selection is a suggestion for this exact draft, never a second set of saved conditions.
+  const [selection, setSelection] = useState<{ basis: typeof fields; values: string[] } | null>(null);
+  const selected = selection?.basis === fields ? selection.values : [];
+  const text = fields.successConditions;
+  const existing = lines(text);
+  const additions = outcomes.filter((line) => selected.includes(line) && !existing.includes(line));
+  const count = existing.length + additions.length;
+  const canAdd = !disabled && count <= 20 && additions.length > 0;
+
+  return (
+    <details ref={details}>
+      <summary className={classes.chooser}>Choose Charter outcomes</summary>
+      <p className={classes.body}>
+        Add outcomes in Charter order after your existing conditions. You can edit them before admission.
+      </p>
+      <div className={classes.teamList}>
+        {outcomes.map((line, index) => {
+          const present = existing.includes(line);
+          return (
+            <label key={line} className={classes.teamChoice}>
+              <input
+                type="checkbox"
+                aria-label={line}
+                aria-describedby={present ? `${description}-${index}` : undefined}
+                checked={selected.includes(line)}
+                disabled={disabled || present || existing.length >= 20}
+                onChange={(event) => setSelection({
+                  basis: fields,
+                  values: event.target.checked ? [...selected, line] : selected.filter((item) => item !== line),
+                })}
+              />
+              <bdi className={classes.choiceText}>{line}</bdi>
+              {present && <span id={`${description}-${index}`}>Already added</span>}
+            </label>
+          );
+        })}
+      </div>
+      <p role="status" className={count > 20 ? classes.warning : classes.body}>
+        {existing.length} existing · {additions.length} selected · 20 maximum
+        {count > 20 && " · Choose fewer outcomes or edit the existing conditions."}
+      </p>
+      <Button
+        type="button"
+        disabled={!canAdd}
+        onClick={() => {
+          if (!canAdd) return;
+          setSelection(null);
+          if (details.current) details.current.open = false;
+          onAdd((text ? `${text}\n` : "") + additions.join("\n"));
+        }}
+      >
+        Add selected conditions
+      </Button>
+    </details>
   );
 }
 

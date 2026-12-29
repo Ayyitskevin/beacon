@@ -18,12 +18,12 @@ use std::thread::{self, JoinHandle};
 
 use beacond::{
     AutonomyProfile, BeaconCapability, CandidateError, CandidateImages, CandidateService,
-    DeclaredCheck, InconsistentCandidate, LocalModelActivationService, LocalModelEndpoint,
-    MalformedCandidate, MissionDraft, MissionMemberDraft, MissionService, MutationKind,
-    OperatorAccountError, OperatorAccountService, OperatorSessionPhase, ProjectCharterDraft,
-    ProjectDraft, ProjectPolicyDraft, ProjectPolicyService, ProjectRepositoryService,
-    ProjectService, ProposalService, ProviderFeature, RepositoryDraft, RepositorySourceKind,
-    ResidentConfigurationService, ResidentLifecycleService, SecretString,
+    DeclaredCheck, InconsistentCandidate, InventoryFile, LocalModelActivationService,
+    LocalModelEndpoint, MalformedCandidate, MissionDraft, MissionMemberDraft, MissionService,
+    MutationKind, OperatorAccountError, OperatorAccountService, OperatorSessionPhase,
+    ProjectCharterDraft, ProjectDraft, ProjectPolicyDraft, ProjectPolicyService,
+    ProjectRepositoryService, ProjectService, ProposalService, ProviderFeature, RepositoryDraft,
+    RepositorySourceKind, ResidentConfigurationService, ResidentLifecycleService, SecretString,
     StarterOrganizationService, StarterResidentDraft, StarterRole, StartupConfig, Supervisor,
     SupervisorError, TeamDraft, TeamLeadAmbiguityRule, TeamLeadAvailabilityRule,
     TeamLeadConflictRule, TeamLeadSelectionPolicy, TeamMemberDraft, TeamService,
@@ -728,6 +728,488 @@ fn the_entries_follow_the_proposals_mutation_order_and_not_its_sorted_paths() {
     assert_eq!(
         candidate.payload().entries[2].post_image_sha256,
         Some([0x44; 32])
+    );
+}
+
+fn record_four_changes(fixture: &Fixture, before: &[u8], after: &[u8]) -> String {
+    let mut proposal = fixture.proposal("Inspect recovered bytes.");
+    proposal
+        .mutations
+        .push((MUTATION_MODIFY, "src/other.rs".to_owned()));
+    let digest = fixture
+        .proposals
+        .submit(&proposal.bytes())
+        .unwrap()
+        .digest()
+        .value
+        .clone();
+    let images = [
+        CandidateImages {
+            pre_image_sha256: Some(sha256(before)),
+            post_image_sha256: Some(sha256(after)),
+        },
+        CandidateImages {
+            pre_image_sha256: Some(sha256(b"")),
+            post_image_sha256: None,
+        },
+        CandidateImages {
+            pre_image_sha256: None,
+            post_image_sha256: Some(sha256(b"")),
+        },
+        CandidateImages {
+            pre_image_sha256: Some(sha256(after)),
+            post_image_sha256: Some(sha256(before)),
+        },
+    ];
+    fixture.candidates.record(&digest, &images).unwrap();
+    digest
+}
+
+#[test]
+fn compare_mutation_checks_both_sides_of_exactly_one_path() {
+    use MutationKind::{CreateFile, DeleteFile, ModifyFile};
+    use beacond::MutationComparison::*;
+
+    let fixture = admitted_mission("compare");
+    let before: &[u8] = b"\x00\xff\r\n";
+    let after: &[u8] = b"\x00\xff\n";
+    let digest = record_four_changes(&fixture, before, after);
+    let view = fixture.candidates.present(&digest).unwrap();
+    let compare = |path, kind, pre, post| view.compare_mutation(path, kind, pre, post);
+    let path = "src/lib.rs";
+    assert_eq!(
+        compare(path, ModifyFile, Some(before), Some(after)),
+        Matches
+    );
+    assert_eq!(
+        compare(path, ModifyFile, Some(after), Some(after)),
+        ContentMismatch
+    );
+    assert_eq!(
+        compare(path, ModifyFile, Some(before), Some(before)),
+        ContentMismatch
+    );
+    // The reversed pair is correct for the neighbour only.
+    assert_eq!(
+        compare(path, ModifyFile, Some(after), Some(before)),
+        ContentMismatch
+    );
+    assert_eq!(
+        compare("src/other.rs", ModifyFile, Some(after), Some(before)),
+        Matches
+    );
+    for alias in ["src/Lib.rs", "./src/lib.rs", "lib.rs", "src//lib.rs"] {
+        assert_eq!(
+            compare(alias, ModifyFile, Some(before), Some(after)),
+            PathNotFound
+        );
+    }
+    assert_eq!(compare(path, CreateFile, None, Some(after)), KindMismatch);
+    assert_eq!(compare(path, ModifyFile, None, Some(after)), MissingImage);
+    assert_eq!(compare(path, ModifyFile, Some(before), None), MissingImage);
+
+    // Empty content still has an identity. The absent side has none.
+    let new = "docs/new.md";
+    let old = "src/old.rs";
+    assert_eq!(compare(new, CreateFile, None, Some(b"")), Matches);
+    assert_eq!(compare(new, CreateFile, None, None), MissingImage);
+    assert_eq!(
+        compare(new, CreateFile, Some(b""), Some(b"")),
+        UnexpectedImage
+    );
+    assert_eq!(compare(new, CreateFile, None, Some(after)), ContentMismatch);
+    assert_eq!(compare(old, DeleteFile, Some(b""), None), Matches);
+    assert_eq!(compare(old, DeleteFile, None, None), MissingImage);
+    assert_eq!(
+        compare(old, DeleteFile, Some(b""), Some(b"")),
+        UnexpectedImage
+    );
+    assert_eq!(
+        compare(old, DeleteFile, Some(before), None),
+        ContentMismatch
+    );
+
+    assert_eq!(view, fixture.candidates.present(&digest).unwrap());
+    assert_eq!(
+        (fixture.candidate_rows(), fixture.candidate_events()),
+        (1, 1)
+    );
+}
+
+#[test]
+fn compare_mutation_bounds_each_image_before_reporting_a_difference() {
+    use beacond::MutationComparison::{ImageTooLarge, Matches};
+
+    let fixture = admitted_mission("compare-limit");
+    let digest = fixture.submit("Compare two full sized files.");
+    let limit = 8 * 1024 * 1024;
+    let over = vec![0x80; limit + 1];
+    let exact = &over[..limit];
+    let after = vec![0x81; limit];
+    let mut images = default_images();
+    images[0] = CandidateImages {
+        pre_image_sha256: Some(sha256(exact)),
+        post_image_sha256: Some(sha256(&after)),
+    };
+    fixture.candidates.record(&digest, &images).unwrap();
+    let view = fixture.candidates.present(&digest).unwrap();
+    let compare = |before, after| {
+        view.compare_mutation(
+            "src/lib.rs",
+            MutationKind::ModifyFile,
+            Some(before),
+            Some(after),
+        )
+    };
+    assert_eq!(compare(exact, &after), Matches);
+    assert_eq!(compare(&over, &after), ImageTooLarge);
+    // Even a wrong small pre-image cannot turn a skipped comparison into a mismatch.
+    assert_eq!(compare(b"wrong", &over), ImageTooLarge);
+}
+
+fn supplied_files<'a>(before: &'a [u8], after: &'a [u8]) -> [beacond::CandidateFile<'a>; 4] {
+    use MutationKind::{CreateFile, DeleteFile, ModifyFile};
+    let file = |path, kind, before, after| beacond::CandidateFile {
+        path,
+        kind,
+        before,
+        after,
+    };
+    [
+        file("src/lib.rs", ModifyFile, Some(before), Some(after)),
+        file("src/old.rs", DeleteFile, Some(b""), None),
+        file("docs/new.md", CreateFile, None, Some(b"")),
+        file("src/other.rs", ModifyFile, Some(after), Some(before)),
+    ]
+}
+
+#[test]
+fn compare_files_requires_the_complete_ordered_change_and_borrows_both_inputs() {
+    use beacond::CandidateFilesError::*;
+    use beacond::MutationComparison::{ContentMismatch, MissingImage, UnexpectedImage};
+
+    let fixture = admitted_mission("compare-files");
+    let before = b"\x00\xff\r\n";
+    let after = b"\x00\xff\n";
+    let digest = record_four_changes(&fixture, before, after);
+    let view = fixture.candidates.present(&digest).unwrap();
+    let files = supplied_files(before, after);
+    let events = fixture.count("SELECT count(*) FROM events");
+    let matched: beacond::MatchedCandidateFiles<'_> = view.compare_files(&files).unwrap();
+    assert!(std::ptr::eq(matched.presentation(), &view));
+    assert!(std::ptr::eq(matched.files(), files.as_slice()));
+    assert_eq!(matched.presentation().pinned_base_revision(), BASE_REVISION);
+    assert_eq!(matched.presentation().proposal().value, digest);
+
+    let rejects = |supplied: &[beacond::CandidateFile<'_>], error| {
+        assert_eq!(view.compare_files(supplied).err(), Some(error));
+    };
+    let count = |supplied| CountMismatch {
+        expected: 4,
+        supplied,
+    };
+    let failure = |index, reason| Mutation { index, reason };
+    let [edit, delete, create, last] = files;
+    rejects(&files[..3], count(3));
+    rejects(&[last, edit, delete, create, last], count(5));
+    rejects(&[create, edit, delete, last], PathMismatch { index: 0 });
+    rejects(&[edit, delete, create, edit], PathMismatch { index: 3 });
+
+    let mut bad = files;
+    bad[3].after = Some(after);
+    rejects(&bad, failure(3, ContentMismatch));
+    bad[0].before = Some(after);
+    rejects(&bad, failure(0, ContentMismatch));
+    // Later shape defects take precedence over an earlier byte mismatch.
+    bad[1].before = None;
+    rejects(&bad, failure(1, MissingImage));
+    bad[1] = delete;
+    bad[2].before = Some(b"");
+    rejects(&bad, failure(2, UnexpectedImage));
+
+    assert_eq!(view, fixture.candidates.present(&digest).unwrap());
+    assert_eq!(fixture.count("SELECT count(*) FROM events"), events);
+    assert_eq!(fixture.count("SELECT count(*) FROM runs"), 0);
+    assert_eq!(fixture.count("SELECT count(*) FROM receipts"), 0);
+}
+
+#[test]
+fn compare_files_counts_repeated_images_and_checks_limits_before_content() {
+    use beacond::CandidateFilesError::*;
+    use beacond::MutationComparison::{ImageTooLarge, KindMismatch, MissingImage};
+
+    let fixture = admitted_mission("compare-files-limit");
+    let limit = 8 * 1024 * 1024;
+    let over = vec![0x80; limit + 1];
+    let exact = &over[..limit];
+    let digest = record_four_changes(&fixture, exact, b"");
+    let view = fixture.candidates.present(&digest).unwrap();
+    // One 8 MiB slice is both the first original and the final replacement.
+    let mut files = supplied_files(exact, b"");
+    assert!(view.compare_files(&files).is_ok());
+    files[1].before = Some(b"x");
+    assert_eq!(view.compare_files(&files).err(), Some(TotalTooLarge));
+
+    files[0].before = Some(b"x");
+    files[3].after = Some(&over);
+    let failure = |reason| Some(Mutation { index: 3, reason });
+    assert_eq!(view.compare_files(&files).err(), failure(ImageTooLarge));
+    files[3].before = None;
+    assert_eq!(view.compare_files(&files).err(), failure(MissingImage));
+    files[3].kind = MutationKind::DeleteFile;
+    assert_eq!(view.compare_files(&files).err(), failure(KindMismatch));
+    files[3].path = "src/Other.rs";
+    assert_eq!(
+        view.compare_files(&files).err(),
+        Some(PathMismatch { index: 3 })
+    );
+}
+
+fn inventory_file<'a>(path: &'a str, bytes: &'a [u8], executable: bool) -> InventoryFile<'a> {
+    InventoryFile {
+        path,
+        bytes,
+        executable,
+    }
+}
+
+// Same four mutations as record_four_changes, in different orders on the two sides.
+fn inventories<'a>(
+    before: &'a [u8],
+    after: &'a [u8],
+) -> ([InventoryFile<'a>; 3], [InventoryFile<'a>; 3]) {
+    (
+        [
+            inventory_file("src/old.rs", b"", true),
+            inventory_file("src/other.rs", after, false),
+            inventory_file("src/lib.rs", before, true),
+        ],
+        [
+            inventory_file("src/lib.rs", after, true),
+            inventory_file("docs/new.md", b"", false),
+            inventory_file("src/other.rs", before, false),
+        ],
+    )
+}
+
+#[test]
+fn compare_inventories_borrows_both_orders_and_checks_neighbors_and_modes() {
+    use beacond::InventoryError::{UndeclaredChange, UnsupportedMode};
+
+    let fixture = admitted_mission("inventory");
+    let digest = record_four_changes(&fixture, b"old", b"new");
+    let view = fixture.candidates.present(&digest).unwrap();
+    let (left, right) = inventories(b"old", b"new");
+    let neighbor = inventory_file("Cargo.toml", b"same\r\n", false);
+    let before = [left[0], neighbor, left[1], left[2]];
+    let after = [right[0], right[1], right[2], neighbor];
+    let events = fixture.count("SELECT count(*) FROM events");
+    let matched: beacond::MatchedInventories<'_> =
+        view.compare_inventories(&before, &after).unwrap();
+    assert!(std::ptr::eq(matched.presentation(), &view));
+    assert!(std::ptr::eq(matched.before(), before.as_slice()));
+    assert!(std::ptr::eq(matched.after(), after.as_slice()));
+
+    // The declared changes alone still match. A neighbor supplied on only one side cannot.
+    assert!(view.compare_inventories(&left, &right).is_ok());
+    assert_eq!(
+        view.compare_inventories(&left, &after).err(),
+        Some(UndeclaredChange)
+    );
+    assert_eq!(
+        view.compare_inventories(&before, &right).err(),
+        Some(UndeclaredChange)
+    );
+    let refuses = |files: &[InventoryFile<'_>], reason| {
+        assert_eq!(view.compare_inventories(&before, files).err(), Some(reason));
+    };
+    let mut edited = after;
+    edited[3].bytes = b"same\n";
+    refuses(&edited, UndeclaredChange);
+    // A neighbor's changed bytes cannot hide a missing declared creation.
+    refuses(
+        &[edited[0], edited[2], edited[3]],
+        beacond::InventoryError::Declared(beacond::CandidateFilesError::Mutation {
+            index: 2,
+            reason: beacond::MutationComparison::MissingImage,
+        }),
+    );
+    // An undeclared extra path is a structural error even with a bad declared byte.
+    let mut wrong = after;
+    wrong[0].bytes = b"wrong";
+    assert_eq!(
+        view.compare_inventories(&left, &wrong).err(),
+        Some(UndeclaredChange)
+    );
+    edited[3] = inventory_file("cargo.toml", neighbor.bytes, false);
+    refuses(&edited, UndeclaredChange);
+    // Existing executable kept, another deleted. Neither grants a mode change or executable creation.
+    for index in 0..after.len() {
+        let mut changed = after;
+        changed[index].executable = !changed[index].executable;
+        refuses(&changed, UnsupportedMode);
+    }
+    assert_eq!(fixture.count("SELECT count(*) FROM events"), events);
+    assert_eq!(view, fixture.candidates.present(&digest).unwrap());
+}
+
+#[test]
+fn compare_inventories_checks_empty_images_and_reports_the_proposal_index() {
+    use beacond::CandidateFilesError::Mutation;
+    use beacond::InventoryError::Declared;
+    use beacond::MutationComparison::{ContentMismatch, MissingImage, UnexpectedImage};
+
+    let fixture = admitted_mission("inventory-declared");
+    let digest = record_four_changes(&fixture, b"\x00\xff\r\n", b"\x00\xff\n");
+    let view = fixture.candidates.present(&digest).unwrap();
+    let (before, after) = inventories(b"\x00\xff\r\n", b"\x00\xff\n");
+    assert!(view.compare_inventories(&before, &after).is_ok());
+    let rejects = |left: &[InventoryFile<'_>], right: &[InventoryFile<'_>], index, reason| {
+        assert_eq!(
+            view.compare_inventories(left, right).err(),
+            Some(Declared(Mutation { index, reason }))
+        );
+    };
+    let [old, other, lib] = before;
+    let [next, created, last] = after;
+    rejects(&[other, lib], &after, 1, MissingImage);
+    rejects(&before, &[next, last], 2, MissingImage);
+    rejects(&[created, old, other, lib], &after, 2, UnexpectedImage);
+    rejects(&before, &[next, created, old, last], 1, UnexpectedImage);
+    rejects(&before, &[next, created, other], 3, ContentMismatch);
+    rejects(&[old, other, next], &after, 0, ContentMismatch);
+    // A missing empty file still takes precedence over the wrong first replacement.
+    rejects(&before, &[lib, last], 2, MissingImage);
+}
+
+#[test]
+fn compare_inventories_validates_each_tree_without_folding_paths() {
+    use beacond::InventoryError::{DuplicatePath, FileAsDirectory, InvalidPath};
+
+    let fixture = admitted_mission("inventory-shape");
+    let digest = record_four_changes(&fixture, b"a", b"b");
+    let view = fixture.candidates.present(&digest).unwrap();
+    let (before, after) = inventories(b"a", b"b");
+    let both = |paths: &[&str]| {
+        let mut left = before.to_vec();
+        let mut right = after.to_vec();
+        for path in paths {
+            let extra = inventory_file(path, b"", false);
+            left.push(extra);
+            right.push(extra);
+        }
+        view.compare_inventories(&left, &right).err()
+    };
+    assert_eq!(
+        both(&["src/Lib.rs", "é", "e\u{301}", "a", "a-b", "ab/c"]),
+        None
+    );
+    // In sorted order the sibling separates the file from its descendant.
+    assert_eq!(both(&["a/b/c", "a-b", "a"]), Some(FileAsDirectory));
+    for path in ["", "/abs", "a//b", "a/./b", "a/../b", "a\\b", "a\0b", "a/"] {
+        assert_eq!(both(&[path]), Some(InvalidPath));
+    }
+    let mut left = before.to_vec();
+    let mut right = after.to_vec();
+    left.push(before[0]);
+    right.push(after[1]);
+    assert_eq!(
+        view.compare_inventories(&left, &after).err(),
+        Some(DuplicatePath)
+    );
+    assert_eq!(
+        view.compare_inventories(&before, &right).err(),
+        Some(DuplicatePath)
+    );
+    left[3] = inventory_file("src/old.rs/sub", b"", false);
+    right[3] = inventory_file("docs/new.md/sub", b"", false);
+    assert_eq!(
+        view.compare_inventories(&left, &after).err(),
+        Some(FileAsDirectory)
+    );
+    assert_eq!(
+        view.compare_inventories(&before, &right).err(),
+        Some(FileAsDirectory)
+    );
+}
+
+#[test]
+fn compare_inventories_counts_files_and_utf8_path_bytes_per_side() {
+    use beacond::InventoryError::{PathsTooLarge, TooManyFiles};
+
+    let fixture = admitted_mission("inventory-paths");
+    let digest = record_four_changes(&fixture, b"a", b"b");
+    let view = fixture.candidates.present(&digest).unwrap();
+    let (before, after) = inventories(b"a", b"b");
+    let names: Vec<_> = (0..1021).map(|i| format!("file-{i}")).collect();
+    let extras = names.iter().map(|name| inventory_file(name, b"", false));
+    let mut left: Vec<_> = before.into_iter().chain(extras.clone()).collect();
+    let mut right: Vec<_> = after.into_iter().chain(extras).collect();
+    assert!(view.compare_inventories(&left, &right).is_ok());
+    let extra = inventory_file("extra", b"", false);
+    left.push(extra);
+    right.push(extra);
+    assert_eq!(
+        view.compare_inventories(&left, &right).err(),
+        Some(TooManyFiles)
+    );
+    left.pop();
+    right.pop();
+
+    // docs/new.md is one byte longer than src/old.rs. Only the right side crosses the limit.
+    let path_bytes =
+        |files: &[InventoryFile<'_>]| files.iter().map(|file| file.path.len()).sum::<usize>();
+    let used = path_bytes(&right) - right[3].path.len();
+    let exact = format!("é{}", "x".repeat(64 * 1024 - used - 2));
+    let over = format!("{exact}x");
+    left[3].path = &exact;
+    right[3].path = &exact;
+    assert_eq!((path_bytes(&left), path_bytes(&right)), (65535, 65536));
+    assert!(view.compare_inventories(&left, &right).is_ok());
+    left[3].path = &over;
+    right[3].path = &over;
+    assert_eq!((path_bytes(&left), path_bytes(&right)), (65536, 65537));
+    assert_eq!(
+        view.compare_inventories(&left, &right).err(),
+        Some(PathsTooLarge)
+    );
+}
+
+#[test]
+fn compare_inventories_accepts_the_full_image_limit_on_each_side() {
+    let fixture = admitted_mission("inventory-image");
+    let bytes = vec![0x81; 8 * 1024 * 1024];
+    let digest = record_four_changes(&fixture, &bytes, b"");
+    let view = fixture.candidates.present(&digest).unwrap();
+    let (before, after) = inventories(&bytes, b"");
+    assert!(view.compare_inventories(&before, &after).is_ok());
+}
+
+#[test]
+fn compare_inventories_counts_repeated_unchanged_bytes_before_content() {
+    use beacond::InventoryError::{ImageTooLarge, TotalTooLarge};
+
+    let fixture = admitted_mission("inventory-bytes");
+    let digest = record_four_changes(&fixture, b"x", b"");
+    let view = fixture.candidates.present(&digest).unwrap();
+    let (before, after) = inventories(b"x", b"");
+    let limit = 8 * 1024 * 1024;
+    let bytes = vec![0x80; limit + 1];
+    let neighbor = inventory_file("data", &bytes[..limit - 1], false);
+    let mut left = [before[0], before[1], before[2], neighbor];
+    let mut right = [after[0], after[1], after[2], neighbor];
+    assert!(view.compare_inventories(&left, &right).is_ok());
+    // Exactly one excess byte, even though this replacement also has the wrong content.
+    right[0].bytes = b"!";
+    assert_eq!(
+        view.compare_inventories(&left, &right).err(),
+        Some(TotalTooLarge)
+    );
+    left[3].bytes = b"";
+    right[3].bytes = &bytes;
+    assert_eq!(
+        view.compare_inventories(&left, &right).err(),
+        Some(ImageTooLarge)
     );
 }
 

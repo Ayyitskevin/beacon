@@ -4,7 +4,9 @@
 //! function of exactly those bytes and a pinned profile, and of nothing else — no clock, no
 //! locale, no host path, no system font, no randomness.
 
-use beacond::{BEACON_OUTCOME_1, PdfProfile, PdfRefusal, TypstRefusal, render_pdf, to_typst};
+use beacond::{
+    BEACON_OUTCOME_1, BEACON_OUTCOME_2, PdfProfile, PdfRefusal, TypstRefusal, render_pdf, to_typst,
+};
 
 const V1: &str = "beacon.outcome.md.v1";
 const DIGEST: &str = "e96fca3429bf3670b04e2e47ca0f5f025bec2247eda874876c304dc21ca8f831";
@@ -498,4 +500,54 @@ fn an_escaped_quote_unescapes_to_a_quote_and_is_escaped_again() {
         "a backslash-escaped quote did not round-trip: {typst}"
     );
     render("He said \\\"hello\\\" once\n", DIGEST, &BEACON_OUTCOME_1);
+}
+
+#[test]
+fn the_record_profile_pairs_every_value_with_its_header_in_source_order() {
+    let profile = BEACON_OUTCOME_2;
+    let wide = "| object | digest | status |\n| --- | --- | --- |\n| one | `abc` | absent |\n| two | `def` | a \\| b |\n";
+    let records = "| object | one |\n| digest | `abc` |\n| status | absent |\n\n| object | two |\n| digest | `def` |\n| status | a \\| b |\n";
+    let actual = render(wide, DIGEST, &profile);
+    assert!(
+        actual == render(records, DIGEST, &profile),
+        "wide rows must become ordered records with the original labels"
+    );
+    assert!(actual != render(&records.replace("def", "xyz"), DIGEST, &profile));
+    assert!(render(wide, DIGEST, &BEACON_OUTCOME_1) != render(records, DIGEST, &BEACON_OUTCOME_1));
+}
+
+#[test]
+fn record_layout_is_opt_in_and_repeatable_on_the_full_document() {
+    let markdown = fixture();
+    let bytes = render(&markdown, DIGEST, &BEACON_OUTCOME_2);
+    assert!(bytes == render(&markdown, DIGEST, &BEACON_OUTCOME_2));
+    assert!(String::from_utf8_lossy(&bytes).contains("beacon-outcome-2"));
+    assert!(bytes != render(&markdown, DIGEST, &BEACON_OUTCOME_1));
+}
+
+#[test]
+fn record_layout_keeps_the_same_input_refusals() {
+    for (bytes, version, refusal) in [
+        (&[0xff][..], V1, PdfRefusal::NotUtf8),
+        (
+            b"hello",
+            "other",
+            PdfRefusal::Translate(TypstRefusal::UnknownRendererVersion("other".into())),
+        ),
+        (
+            b"| a | b | c |\n| one | two |\n",
+            V1,
+            PdfRefusal::Translate(TypstRefusal::TableRowWidth {
+                expected: 3,
+                observed: 2,
+            }),
+        ),
+    ] {
+        for profile in [&BEACON_OUTCOME_1, &BEACON_OUTCOME_2] {
+            assert_eq!(
+                render_pdf(bytes, version, DIGEST, profile).unwrap_err(),
+                refusal
+            );
+        }
+    }
 }

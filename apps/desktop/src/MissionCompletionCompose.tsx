@@ -8,10 +8,12 @@ import {
   makeStyles,
   tokens,
 } from "@fluentui/react-components";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import {
   COMPLETION_CLASSIFICATION_REQUIRED,
+  COMPLETION_MAX_NARRATIVE_ITEMS,
+  COMPLETION_MAX_SUPPORT_PER_CONDITION,
   type CompletionConditionInput,
   type CompletionIntentRequest,
   type CompletionNarrativeInput,
@@ -22,6 +24,7 @@ import {
   type UnfinishedKindToken,
   describeLocalAccountError,
   getMissionCompletionIntent,
+  loadMissionClassification,
   previewMissionCompletion,
   recordMissionCompletion,
 } from "./session";
@@ -35,11 +38,25 @@ const useStyles = makeStyles({
   list: { marginTop: 0, paddingLeft: tokens.spacingHorizontalL },
 });
 
+const DISPOSITIONS = [
+  ["concluded", "Concluded"],
+  ["abandoned", "Abandoned"],
+] as const;
+const SPEND_OPTIONS = [
+  ["recorded", "A measured Spend record"],
+  ["notMeasured", "Not measured"],
+] as const;
 const OUTCOMES = [
   ["met", "Met"],
   ["not_met", "Not met"],
   ["not_assessed", "Not assessed"],
   ["assessment_inconclusive", "Assessment inconclusive"],
+] as const;
+const REFERENCE_KINDS = [
+  ["artifact", "Artifact"],
+  ["receipt", "Receipt"],
+  ["evaluation", "Evaluation"],
+  ["ruling", "Ruling"],
 ] as const;
 const UNFINISHED: readonly (readonly [UnfinishedKindToken, string])[] = [
   ["condition_not_met", "Condition not met"],
@@ -79,7 +96,14 @@ const isShortText = (text: string) => isOwnerText(text, SHORT_TEXT_SCALARS);
 /** Counts, versions and ordinals are lossless `u32` in the owner's codec. `2**32` is a safe JS
  *  integer and an out-of-domain completion value. */
 const U32_MAX = 4_294_967_295;
-const isU32 = (value: number) => Number.isSafeInteger(value) && value >= 0 && value <= U32_MAX;
+const VERSION_ERROR = "Enter a whole number from 0 to 4294967295 using digits only.";
+
+function referenceVersion(text: string): number | null {
+  // Number alone would turn a blank into zero and accept rounded fractions or exponents.
+  if (!/^[0-9]+$/.test(text)) return null;
+  const version = Number(text);
+  return version <= U32_MAX ? version : null;
+}
 
 /** One support reference written out in full: its class and every value it carries. A count is not
  *  a citation, and the Operator is confirming a permanent record. */
@@ -90,6 +114,18 @@ function supportText(ref: SupportRefDto): string {
   return (
     `Receipt run ${ref.receipt.runId} version ${ref.receipt.receiptVersion}` +
     ` bytes ${ref.receipt.receiptBytesSha256}`
+  );
+}
+
+// The current Outcome assembler accepts Receipts separately, but refuses them as
+// condition citations. Keep the Operator's choice intact and explain the consequence.
+function receiptSupportWarning(conditions: number[]): string {
+  const affected = conditions.length === 1
+    ? `condition ${conditions[0]}`
+    : `conditions ${conditions.slice(0, -1).join(", ")} and ${conditions.at(-1)}`;
+  return (
+    `Receipt support for ${affected} prevents Beacon from preparing an Outcome document in the current format. ` +
+    "A recorded Completion cannot be replaced."
   );
 }
 
@@ -150,6 +186,7 @@ function describeCompletionWriteError(error: unknown): string {
 }
 
 type SupportDraft = {
+  rowKey: number;
   kind: "artifact" | "receipt" | "evaluation" | "ruling" | "";
   digest: string;
   runId: string;
@@ -157,9 +194,9 @@ type SupportDraft = {
   receiptBytesSha256: string;
 };
 
-type NarrativeDraft = { kind: string; conditionOrdinal: string; summary: string };
+type NarrativeDraft = { rowKey: number; kind: string; conditionOrdinal: string; summary: string };
 
-const EMPTY_SUPPORT: SupportDraft = {
+const EMPTY_SUPPORT: Omit<SupportDraft, "rowKey"> = {
   kind: "",
   digest: "",
   runId: "",
@@ -172,8 +209,8 @@ function supportFromDraft(draft: SupportDraft): SupportRefDto | null {
   if (draft.kind === "evaluation") return { evaluation: draft.digest };
   if (draft.kind === "ruling") return { ruling: draft.digest };
   if (draft.kind === "receipt") {
-    const version = Number(draft.receiptVersion);
-    if (!isU32(version)) return null;
+    const version = referenceVersion(draft.receiptVersion);
+    if (version === null) return null;
     return {
       receipt: {
         runId: draft.runId,
@@ -185,16 +222,85 @@ function supportFromDraft(draft: SupportDraft): SupportRefDto | null {
   return null;
 }
 
-function narrativeFromDrafts<K extends string>(drafts: NarrativeDraft[]): CompletionNarrativeInput<K>[] | null {
+// Blank means no relation. An invalid number must never silently turn into a blank.
+function conditionRelation(text: string, count: number): number | null | undefined {
+  if (text === "") return null;
+  const number = Number(text);
+  return /^[0-9]+$/.test(text) && number >= 1 && number <= count ? number - 1 : undefined;
+}
+
+function sameNarrative(sent: CompletionNarrativeInput<string>[], returned: CompletionNarrativeInput<string>[]) {
+  return sent.length === returned.length && sent.every((item, i) =>
+    item.ordinal === returned[i].ordinal && item.conditionOrdinal === returned[i].conditionOrdinal &&
+    item.kind === returned[i].kind && item.summary === returned[i].summary,
+  );
+}
+
+// UUIDs entered by hand can come back in the owner's lowercase, hyphenated form.
+function referenceId(text: string): string {
+  const id = text.toLowerCase();
+  if (/^[0-9a-f]{32}$/.test(id)) {
+    return [id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join("-");
+  }
+  if (id.startsWith("{") && id.endsWith("}")) return id.slice(1, -1);
+  return id.startsWith("urn:uuid:") ? id.slice(9) : id;
+}
+
+function supportKey(ref: SupportRefDto): string {
+  if ("artifact" in ref) return "artifact:" + ref.artifact;
+  if ("evaluation" in ref) return "evaluation:" + ref.evaluation;
+  if ("ruling" in ref) return "ruling:" + ref.ruling;
+  const { runId, receiptVersion, receiptBytesSha256 } = ref.receipt;
+  return JSON.stringify(["receipt", referenceId(runId), receiptVersion, receiptBytesSha256]);
+}
+
+// Only delivered Artifacts and support within ONE condition can change order. Neither allows repeats.
+function sameSet(sent: string[], returned: string[]): boolean {
+  if (sent.length !== returned.length) return false;
+  const remaining = new Set(sent);
+  return remaining.size === sent.length && returned.every((entry) => remaining.delete(entry));
+}
+
+function sameAssessment(sent: CompletionIntentRequest, returned: CompletionIntentRequest): boolean {
+  if (
+    sent.disposition !== returned.disposition ||
+    sent.summary !== returned.summary ||
+    !sameSet(sent.deliveredArtifacts, returned.deliveredArtifacts) ||
+    sent.conditionResults.length !== returned.conditionResults.length ||
+    !sent.conditionResults.every((item, index) => {
+      const other = returned.conditionResults[index];
+      return (
+        item.ordinal === other.ordinal &&
+        item.outcome === other.outcome &&
+        item.note === other.note &&
+        sameSet(item.support.map(supportKey), other.support.map(supportKey))
+      );
+    })
+  ) return false;
+
+  if ("notMeasured" in sent.spend) {
+    return "notMeasured" in returned.spend && sent.spend.notMeasured === returned.spend.notMeasured;
+  }
+  return (
+    "recorded" in returned.spend &&
+    referenceId(sent.spend.recorded.spendId) === referenceId(returned.spend.recorded.spendId) &&
+    sent.spend.recorded.spendVersion === returned.spend.recorded.spendVersion &&
+    sent.spend.recorded.spendSha256 === returned.spend.recorded.spendSha256
+  );
+}
+
+function narrativeFromDrafts<K extends string>(
+  drafts: NarrativeDraft[],
+  conditionCount: number,
+): CompletionNarrativeInput<K>[] | null {
   const items: CompletionNarrativeInput<K>[] = [];
   for (const [index, draft] of drafts.entries()) {
     if (draft.kind === "") return null;
     // The Operator types the condition NUMBER they can see on this screen ("condition 2"), and the
     // owner stores the ordinal (1). Review renders the number again, so all three agree; a raw
     // 0-based box under a 1-based screen would silently cite the neighbouring condition.
-    const relation =
-      draft.conditionOrdinal === "" ? null : Number(draft.conditionOrdinal) - 1;
-    if (relation !== null && !isU32(relation)) return null;
+    const relation = conditionRelation(draft.conditionOrdinal, conditionCount);
+    if (relation === undefined) return null;
     if (!isShortText(draft.summary)) return null;
     // Dense from zero: the ordinal is the item's position, never a number the Operator picks.
     items.push({ ordinal: index, kind: draft.kind as K, conditionOrdinal: relation, summary: draft.summary });
@@ -208,10 +314,20 @@ type Leg = { attempt: number; draft: number };
 export function MissionCompletionCompose({
   mission,
   onRecorded,
+  closed = false,
+  onClosed,
+  onRefresh,
+  refreshState,
 }: {
   mission: MissionView;
   /** An explicit local signal: the C3 read re-runs because this told it to, never on a timer. */
   onRecorded: () => void;
+  /** A different completion ends the Mission without confirming the reviewed submission. */
+  closed?: boolean;
+  onClosed?: () => void;
+  onRefresh?: () => void;
+  /** No preview or record until a pending or refused recheck confirms absence again. */
+  refreshState?: "loading" | "empty" | "failure" | "ready";
 }) {
   const classes = useStyles();
   // NOTHING starts selected. A pre-chosen Resident, disposition, outcome or spend state would be
@@ -234,8 +350,9 @@ export function MissionCompletionCompose({
   const [summary, setSummary] = useState("");
 
   const [preview, setPreview] = useState<CompletionPreview | null>(null);
+  const [hasEdits, setHasEdits] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
-  const [pending, setPending] = useState<"" | "preview" | "record" | "recovery">("");
+  const [pending, setPending] = useState<"" | "impact" | "preview" | "record" | "recovery">("");
   const [failure, setFailure] = useState("");
   /** The wire code behind `failure`, when there was one. Kept beside the sentence so a recovery
    *  control can belong to ONE refusal rather than to every failure. */
@@ -248,8 +365,23 @@ export function MissionCompletionCompose({
   // action on the preserved review, never this screen's idea.
   const [submitted, setSubmitted] = useState("");
   /** The control the review was opened from, so cancelling returns the keyboard where it was. */
+  const receiptWarningId = useId();
   const reviewTrigger = useRef<HTMLButtonElement | null>(null);
   const returnFocus = useRef(false);
+  // Keys stay with each draft row when its visible number changes. Never send a key to the owner.
+  const nextRowKey = useRef(0);
+  const addButtons = useRef<Record<string, HTMLElement | null>>({});
+  const focusAfterRemove = useRef<number | string | null>(null);
+  const rowsLocked = closed || pending === "record" || pending === "recovery" || outcome === "unavailable";
+
+  // At the limit Add is disabled until the edit renders. Focus it only after the slot is free.
+  useLayoutEffect(() => {
+    const target = focusAfterRemove.current;
+    if (target === null) return;
+    focusAfterRemove.current = null;
+    addButtons.current[target]?.focus();
+  }, [support, unfinished, uncertainty]);
+
   // Lifetime counters, read at CALLBACK time through a ref -- never compared against a value
   // captured in the same render, which would move with them and could never disagree.
   //
@@ -278,6 +410,7 @@ export function MissionCompletionCompose({
   }
 
   function resetDraft() {
+    setHasEdits(false);
     setResident("");
     setDisposition("");
     setOutcomes(mission.successConditions.map(() => ""));
@@ -296,6 +429,7 @@ export function MissionCompletionCompose({
     setConfirmed(false);
     setPending("");
     setFailure("");
+    setFailureCode("");
     setOutcome("");
   }
 
@@ -336,12 +470,18 @@ export function MissionCompletionCompose({
   function edited<T>(set: (value: T) => void) {
     return (value: T) => {
       live.current.draft += 1;
+      setHasEdits(true);
       setPreview(null);
       setConfirmed(false);
       setOutcome("");
       set(value);
     };
   }
+
+  const conditionCount = mission.successConditions.length;
+  const relationError = conditionCount === 1
+    ? "Enter 1 or leave this blank."
+    : `Enter a whole number from 1 to ${conditionCount} or leave this blank.`;
 
   function request(): CompletionIntentRequest | null {
     if (resident === "" || disposition === "" || spendKind === "") return null;
@@ -363,13 +503,13 @@ export function MissionCompletionCompose({
         note: notes[ordinal] === "" ? null : notes[ordinal],
       });
     }
-    const unfinishedItems = narrativeFromDrafts<UnfinishedKindToken>(unfinished);
-    const uncertaintyItems = narrativeFromDrafts<UncertaintyKindToken>(uncertainty);
+    const unfinishedItems = narrativeFromDrafts<UnfinishedKindToken>(unfinished, conditionCount);
+    const uncertaintyItems = narrativeFromDrafts<UncertaintyKindToken>(uncertainty, conditionCount);
     if (unfinishedItems === null || uncertaintyItems === null) return null;
-    const version = Number(spendVersion);
+    const version = referenceVersion(spendVersion);
     const spend =
       spendKind === "recorded"
-        ? isU32(version)
+        ? version !== null
           ? { recorded: { spendId, spendVersion: version, spendSha256: spendSha } }
           : null
         : { notMeasured: spendReason };
@@ -394,14 +534,61 @@ export function MissionCompletionCompose({
     };
   }
 
+  const refreshBlocked = refreshState !== undefined && refreshState !== "empty";
   const ready = request() !== null;
+
+  const needsImpact = failureCode === COMPLETION_CLASSIFICATION_REQUIRED;
+
+  // A closure can arrive from another panel while this read is outstanding.
+  // Retire only the read. A submitted write still needs its acknowledgement.
+  useLayoutEffect(() => {
+    if (pending !== "impact" || !(closed || refreshBlocked)) return;
+    live.current.attempt += 1;
+    setPending("");
+  }, [closed, pending, refreshBlocked]);
+
+  // The first preview is intentionally available without a classification.
+  // Only a definite refusal leads here. The owner still checks at record time.
+  function checkImpact() {
+    if (closed || refreshBlocked || !ready || pending !== "") return;
+    const mine = fresh();
+    setFailure("");
+    setPending("impact");
+    loadMissionClassification(mission.id, mission.projectId).then(
+      (snapshot) => {
+        if (stale(mine)) return;
+        setPending("");
+        if (describesAGoneDraft(mine)) return;
+        if (snapshot.latest === null) {
+          setFailure(
+            `No Impact classification was recorded as of event ${snapshot.observedAtEventSeq}. ` +
+            "Classify this Mission’s impact, then check again.",
+          );
+          return;
+        }
+        runPreview();
+      },
+      (error: unknown) => {
+        if (stale(mine)) return;
+        setPending("");
+        if (describesAGoneDraft(mine)) return;
+        const code = codeOfError(error);
+        setFailure(
+          code === "not_authenticated" || code === "account_service_unavailable"
+            ? describeLocalAccountError(error)
+            : "Beacon could not verify this Mission’s Impact classification. Check again.",
+        );
+      },
+    );
+  }
 
   function runPreview() {
     const value = request();
-    if (value === null) return;
+    if (closed || refreshBlocked || value === null) return;
     const mine = fresh();
     setPending("preview");
     setFailure("");
+    setFailureCode("");
     previewMissionCompletion(value).then(
       (loaded) => {
         if (stale(mine)) return;
@@ -443,6 +630,18 @@ export function MissionCompletionCompose({
           setFailure("The preview names a different accountable Resident.");
           return;
         }
+        // The owner normalizes sets only. A changed note or relation describes a different draft.
+        if (
+          !sameNarrative(value.unfinishedWork, loaded.request.unfinishedWork) ||
+          !sameNarrative(value.uncertainty, loaded.request.uncertainty)
+        ) {
+          setFailure("The preview changed a note or its condition. Check unfinished work and uncertainty.");
+          return;
+        }
+        if (!sameAssessment(value, loaded.request)) {
+          setFailure("The preview differs from your draft. Check the assessments, evidence and summary before reviewing again.");
+          return;
+        }
         setPreview(loaded);
       },
       (error: unknown) => {
@@ -450,6 +649,7 @@ export function MissionCompletionCompose({
         setPending("");
         if (describesAGoneDraft(mine)) return;
         setFailure(describeCompletionWriteError(error));
+        if (codeOfError(error) === "completion_already_recorded") onClosed?.();
       },
     );
   }
@@ -464,7 +664,10 @@ export function MissionCompletionCompose({
         else if (token.intentSha256 === reviewed) {
           setOutcome("recorded");
           onRecorded();
-        } else setOutcome("conflicting");
+        } else {
+          setOutcome("conflicting");
+          onClosed?.();
+        }
       },
       (error: unknown) => {
         if (stale(mine)) return;
@@ -477,16 +680,6 @@ export function MissionCompletionCompose({
 
   /** A second READ of the submission that was already made. It never writes: the submitted review
    *  is preserved, and recording again stays an explicit Operator action on it. */
-  /** The explicit recovery for B15 F1: clear this refusal and preview again, so the next attempt is
-   *  built on a fresh read of the Mission rather than on the state that refused. It is a READ, and
-   *  it never replays the write. */
-  function retryAfterClassifying() {
-    if (pending !== "") return;
-    setFailure("");
-    setFailureCode("");
-    runPreview();
-  }
-
   function retryRead() {
     if (submitted === "" || pending !== "") return;
     const mine = fresh();
@@ -497,7 +690,7 @@ export function MissionCompletionCompose({
   }
 
   function runRecord() {
-    if (preview === null || !confirmed) return;
+    if (closed || refreshBlocked || preview === null || !confirmed) return;
     const mine = fresh();
     const reviewed = preview.intentSha256;
     setSubmitted(reviewed);
@@ -523,11 +716,16 @@ export function MissionCompletionCompose({
         setFailure(describeCompletionWriteError(error));
         const code = codeOfError(error);
         setFailureCode(code);
+        if (code === "completion_already_recorded") onClosed?.();
         // B15 F1 is a DEFINITE pre-write refusal: the guard runs before any identity, time or
         // boundary is assigned, so nothing could have been written and there is nothing to read
         // back. Every other refusal keeps the read-back, because it is what establishes what
         // happened when the answer is not certain.
         if (code === COMPLETION_CLASSIFICATION_REQUIRED) {
+          // A retry needs a new preview and its own confirmation, even if the draft is unchanged.
+          setPreview(null);
+          setConfirmed(false);
+          setSubmitted("");
           setPending("");
           return;
         }
@@ -537,15 +735,21 @@ export function MissionCompletionCompose({
     );
   }
 
-  return (
-    <section className={classes.section} aria-label="Record Mission completion">
-      <h4 className={classes.heading}>Record completion</h4>
+  // A newer read can close the Mission while the Operator is editing or waiting
+  // for a receipt. Preserve their draft and any pending read-back, never re-submit.
+  if (closed && !hasEdits) return null;
+  const reviewedReceiptConditions = preview?.request.conditionResults
+    .filter((result) => result.support.some((ref) => "receipt" in ref))
+    .map((result) => result.ordinal + 1) ?? [];
+  const fields = (
+    <>
       <p className={classes.body}>{MANUAL_LABEL}</p>
 
       <Field label="Accountable Resident" className={classes.block}>
         <Dropdown
           aria-label="Accountable Resident"
           placeholder="Choose an admitted Resident"
+          value={resident}
           selectedOptions={resident === "" ? [] : [resident]}
           onOptionSelect={(_e, data) => edited(setResident)(data.optionValue ?? "")}
         >
@@ -561,13 +765,15 @@ export function MissionCompletionCompose({
         <Dropdown
           aria-label="Disposition"
           placeholder="Choose how the Mission finished"
+          value={labelFor(DISPOSITIONS, disposition)}
           selectedOptions={disposition === "" ? [] : [disposition]}
           onOptionSelect={(_e, data) =>
             edited(setDisposition)((data.optionValue ?? "") as "" | "concluded" | "abandoned")
           }
         >
-          <Option value="concluded">Concluded</Option>
-          <Option value="abandoned">Abandoned</Option>
+          {DISPOSITIONS.map(([value, text]) => (
+            <Option key={value} value={value}>{text}</Option>
+          ))}
         </Dropdown>
       </Field>
 
@@ -579,6 +785,7 @@ export function MissionCompletionCompose({
               <Dropdown
                 aria-label={`Outcome for condition ${ordinal + 1}`}
                 placeholder="Assess this condition"
+                value={labelFor(OUTCOMES, outcomes[ordinal])}
                 selectedOptions={outcomes[ordinal] === "" ? [] : [outcomes[ordinal]]}
                 onOptionSelect={(_e, data) =>
                   edited((next: string[]) => setOutcomes(next))(
@@ -606,23 +813,31 @@ export function MissionCompletionCompose({
             </Field>
             <Button
               size="small"
-              onClick={() =>
-                edited((next: SupportDraft[][]) => setSupport(next))(
-                  support.map((refs, index) =>
-                    index === ordinal ? [...refs, { ...EMPTY_SUPPORT }] : refs,
-                  ),
-                )
-              }
+              ref={(button) => { addButtons.current[ordinal] = button; }}
+              disabled={rowsLocked || (support[ordinal]?.length ?? 0) >= COMPLETION_MAX_SUPPORT_PER_CONDITION}
+              onClick={() => {
+                const row = { ...EMPTY_SUPPORT, rowKey: nextRowKey.current++ };
+                edited(setSupport)(support.map((refs, index) => index === ordinal ? [...refs, row] : refs));
+              }}
             >
               Add support to condition {ordinal + 1}
             </Button>
+            {(support[ordinal]?.length ?? 0) >= COMPLETION_MAX_SUPPORT_PER_CONDITION && (
+              <span role="status">Limit of {COMPLETION_MAX_SUPPORT_PER_CONDITION} references reached.</span>
+            )}
           </div>
+          {!closed && support[ordinal]?.some((draft) => draft.kind === "receipt") && (
+            <p role="status" className={classes.body}>
+              {receiptSupportWarning([ordinal + 1])}
+            </p>
+          )}
           {(support[ordinal] ?? []).map((draft, refIndex) => (
-            <div key={refIndex} className={classes.row}>
+            <div key={draft.rowKey} className={classes.row}>
               <Field label="Reference kind">
                 <Dropdown
                   aria-label={`Reference kind ${ordinal + 1}.${refIndex + 1}`}
                   placeholder="Choose a reference kind"
+                  value={labelFor(REFERENCE_KINDS, draft.kind)}
                   selectedOptions={draft.kind === "" ? [] : [draft.kind]}
                   onOptionSelect={(_e, data) =>
                     edited((next: SupportDraft[][]) => setSupport(next))(
@@ -638,10 +853,9 @@ export function MissionCompletionCompose({
                     )
                   }
                 >
-                  <Option value="artifact">Artifact</Option>
-                  <Option value="receipt">Receipt</Option>
-                  <Option value="evaluation">Evaluation</Option>
-                  <Option value="ruling">Ruling</Option>
+                  {REFERENCE_KINDS.map(([value, text]) => (
+                    <Option key={value} value={value}>{text}</Option>
+                  ))}
                 </Dropdown>
               </Field>
               {draft.kind === "receipt" ? (
@@ -661,7 +875,10 @@ export function MissionCompletionCompose({
                       }
                     />
                   </Field>
-                  <Field label="Receipt version">
+                  <Field
+                    label="Receipt version"
+                    validationMessage={referenceVersion(draft.receiptVersion) === null ? VERSION_ERROR : undefined}
+                  >
                     <Input
                       aria-label={`Receipt version ${ordinal + 1}.${refIndex + 1}`}
                       value={draft.receiptVersion}
@@ -713,6 +930,19 @@ export function MissionCompletionCompose({
                   />
                 </Field>
               )}
+              <Button
+                size="small"
+                aria-label={`Remove support ${refIndex + 1} from condition ${ordinal + 1}`}
+                disabled={rowsLocked}
+                onClick={() => {
+                  focusAfterRemove.current = ordinal;
+                  edited(setSupport)(support.map((refs, index) =>
+                    index === ordinal ? refs.filter((_, i) => i !== refIndex) : refs,
+                  ));
+                }}
+              >
+                Remove
+              </Button>
             </div>
           ))}
         </div>
@@ -735,21 +965,25 @@ export function MissionCompletionCompose({
         <div key={label} className={classes.block}>
           <Button
             size="small"
-            onClick={() =>
-              edited((next: NarrativeDraft[]) => set(next))([
-                ...drafts,
-                { kind: "", conditionOrdinal: "", summary: "" },
-              ])
-            }
+            ref={(button) => { addButtons.current[label] = button; }}
+            disabled={rowsLocked || drafts.length >= COMPLETION_MAX_NARRATIVE_ITEMS}
+            onClick={() => edited(set)([
+              ...drafts,
+              { rowKey: nextRowKey.current++, kind: "", conditionOrdinal: "", summary: "" },
+            ])}
           >
             Add {label.toLowerCase()} item
           </Button>
+          {drafts.length >= COMPLETION_MAX_NARRATIVE_ITEMS && (
+            <span role="status">Limit of {COMPLETION_MAX_NARRATIVE_ITEMS} items reached.</span>
+          )}
           {drafts.map((draft, index) => (
-            <div key={index} className={classes.row}>
+            <div key={draft.rowKey} className={classes.row}>
               <Field label={`${label} kind ${index + 1}`}>
                 <Dropdown
                   aria-label={`${label} kind ${index + 1}`}
                   placeholder="Choose a kind"
+                  value={labelFor(kinds, draft.kind)}
                   selectedOptions={draft.kind === "" ? [] : [draft.kind]}
                   onOptionSelect={(_e, data) =>
                     edited((next: NarrativeDraft[]) => set(next))(
@@ -768,7 +1002,10 @@ export function MissionCompletionCompose({
               </Field>
               <Field
                 label={`${label} condition ${index + 1}`}
-                hint="Condition number as numbered above; blank for none"
+                hint="Use the condition number shown above or leave blank."
+                validationMessage={
+                  conditionRelation(draft.conditionOrdinal, conditionCount) === undefined ? relationError : undefined
+                }
               >
                 <Input
                   aria-label={`${label} condition ${index + 1}`}
@@ -795,6 +1032,17 @@ export function MissionCompletionCompose({
                   }
                 />
               </Field>
+              <Button
+                size="small"
+                aria-label={`Remove ${label.toLowerCase()} item ${index + 1}`}
+                disabled={rowsLocked}
+                onClick={() => {
+                  focusAfterRemove.current = label;
+                  edited(set)(drafts.filter((_, i) => i !== index));
+                }}
+              >
+                Remove
+              </Button>
             </div>
           ))}
         </div>
@@ -804,13 +1052,15 @@ export function MissionCompletionCompose({
         <Dropdown
           aria-label="Spend"
           placeholder="Choose how spend is reported"
+          value={labelFor(SPEND_OPTIONS, spendKind)}
           selectedOptions={spendKind === "" ? [] : [spendKind]}
           onOptionSelect={(_e, data) =>
             edited(setSpendKind)((data.optionValue ?? "") as "" | "recorded" | "notMeasured")
           }
         >
-          <Option value="recorded">A measured Spend record</Option>
-          <Option value="notMeasured">Not measured</Option>
+          {SPEND_OPTIONS.map(([value, text]) => (
+            <Option key={value} value={value}>{text}</Option>
+          ))}
         </Dropdown>
       </Field>
       {spendKind === "recorded" && (
@@ -818,7 +1068,10 @@ export function MissionCompletionCompose({
           <Field label="Spend id">
             <Input aria-label="Spend id" value={spendId} onChange={(_e, d) => edited(setSpendId)(d.value)} />
           </Field>
-          <Field label="Spend version">
+          <Field
+            label="Spend version"
+            validationMessage={referenceVersion(spendVersion) === null ? VERSION_ERROR : undefined}
+          >
             <Input
               aria-label="Spend version"
               value={spendVersion}
@@ -848,18 +1101,38 @@ export function MissionCompletionCompose({
         />
       </Field>
 
+    </>
+  );
+
+  return (
+    <section className={classes.section} aria-label={closed ? "Completion draft" : "Record Mission completion"}>
+      {!closed && onRefresh && (
+        <Button
+          size="small"
+          disabledFocusable={refreshState === "loading"}
+          disabled={pending !== "" || preview !== null || submitted !== ""}
+          onClick={onRefresh}
+        >
+          Refresh completion
+        </Button>
+      )}
+      <h4 className={classes.heading}>{closed ? "Completion draft · read only" : "Record completion"}</h4>
+      {closed ? <fieldset disabled>{fields}</fieldset> : fields}
+
       {failure !== "" && (
         <p role="alert" className={classes.body}>
-          {failure}
+          {needsImpact && failure === CODE_COPY[COMPLETION_CLASSIFICATION_REQUIRED] && (
+            <strong>Previous attempt. </strong>
+          )}
+          <span>{failure}</span>
         </p>
       )}
 
-      {failureCode === COMPLETION_CLASSIFICATION_REQUIRED && (
-        <Button disabled={pending !== ""} onClick={retryAfterClassifying}>
-          Check the classification again
-        </Button>
+      {pending === "impact" && (
+        <p role="status" className={classes.body}>
+          Checking the Impact classification
+        </p>
       )}
-
       {pending === "preview" && (
         <p role="status" className={classes.body}>
           Deriving the completion for review
@@ -876,14 +1149,16 @@ export function MissionCompletionCompose({
         </p>
       )}
 
-      {preview === null ? (
+      {closed ? null : preview === null ? (
         <Button
           appearance="primary"
-          disabled={!ready || pending !== ""}
-          onClick={runPreview}
+          disabled={!ready || refreshBlocked || pending !== ""}
+          onClick={needsImpact ? checkImpact : runPreview}
           ref={reviewTrigger}
         >
-          Review completion
+          {needsImpact
+            ? "Check the classification again"
+            : "Review completion"}
         </Button>
       ) : (
         <div aria-label="Completion review">
@@ -906,7 +1181,7 @@ export function MissionCompletionCompose({
           <p className={classes.body}>
             Accountable Resident {preview.request.accountableResidentId} · admitted configuration{" "}
             {preview.accountableResidentConfigurationId} ·{" "}
-            {preview.request.disposition === "concluded" ? "Concluded" : "Abandoned"}
+            {labelFor(DISPOSITIONS, preview.request.disposition)}
           </p>
           <ol className={classes.list} aria-label="Reviewed condition results">
             {preview.request.conditionResults.map((result) => (
@@ -971,9 +1246,15 @@ export function MissionCompletionCompose({
                 `${preview.request.spend.recorded.spendSha256}`}
           </p>
           <p className={classes.body}>Summary: {preview.request.summary}</p>
+          {reviewedReceiptConditions.length > 0 && (
+            <p id={receiptWarningId} className={classes.body}>
+              {receiptSupportWarning(reviewedReceiptConditions)}
+            </p>
+          )}
           <div className={classes.row}>
             <Button
               appearance={confirmed ? "primary" : "secondary"}
+              aria-describedby={reviewedReceiptConditions.length > 0 ? receiptWarningId : undefined}
               onClick={() => setConfirmed(!confirmed)}
             >
               {confirmed
@@ -982,7 +1263,7 @@ export function MissionCompletionCompose({
             </Button>
             <Button
               appearance="primary"
-              disabled={!confirmed || pending !== ""}
+              disabled={!confirmed || refreshBlocked || pending !== ""}
               onClick={runRecord}
             >
               Record completion
@@ -1010,7 +1291,7 @@ export function MissionCompletionCompose({
           A different completion is already recorded for this Mission. It was not replaced.
         </p>
       )}
-      {outcome === "not_visible" && (
+      {!closed && outcome === "not_visible" && (
         <p role="alert" className={classes.body}>
           No completion is visible yet. The reviewed details are preserved; recording again is your
           choice.

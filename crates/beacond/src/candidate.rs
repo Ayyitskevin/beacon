@@ -41,7 +41,7 @@
 //! a verified Proposal -- a second definition could only ever disagree with the first about which
 //! file a name means.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -808,6 +808,154 @@ pub struct PresentedMutation {
     pub post_image_sha256: Option<String>,
 }
 
+/// How supplied file bytes compare with one mutation in a presented Candidate.
+/// A match says nothing about other paths, the current repository, checks or approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum MutationComparison {
+    Matches,
+    PathNotFound,
+    KindMismatch,
+    MissingImage,
+    UnexpectedImage,
+    /// At least one required image exceeds the inspection limit. Content remains unverified.
+    ImageTooLarge,
+    ContentMismatch,
+}
+
+// Inspection limits only. These do not change the Candidate grammar or dispatch.
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Caller-supplied contents of a declared change. An absent side differs from an empty file.
+/// Keep file bytes out of diagnostic output.
+#[derive(Clone, Copy)]
+pub struct CandidateFile<'a> {
+    pub path: &'a str,
+    pub kind: MutationKind,
+    pub before: Option<&'a [u8]>,
+    pub after: Option<&'a [u8]>,
+}
+
+/// Why the supplied files could not be verified together. Indices follow the Proposal from zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateFilesError {
+    CountMismatch {
+        expected: usize,
+        supplied: usize,
+    },
+    PathMismatch {
+        index: usize,
+    },
+    Mutation {
+        index: usize,
+        reason: MutationComparison,
+    },
+    TotalTooLarge,
+}
+
+/// The complete set of file images compared against one verified presentation.
+/// The caller still owns the bytes. This borrows them only for inspection.
+pub struct MatchedCandidateFiles<'a> {
+    presentation: &'a CandidatePresentation,
+    files: &'a [CandidateFile<'a>],
+}
+
+impl<'a> MatchedCandidateFiles<'a> {
+    pub fn presentation(&self) -> &'a CandidatePresentation {
+        self.presentation
+    }
+
+    pub fn files(&self) -> &'a [CandidateFile<'a>] {
+        self.files
+    }
+}
+
+/// An exact regular file in a caller-supplied inventory. Keep its path and bytes out of diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InventoryFile<'a> {
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+    pub executable: bool,
+}
+
+/// Why the two supplied inventories could not be matched against one Candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryError {
+    TooManyFiles,
+    PathsTooLarge,
+    ImageTooLarge,
+    TotalTooLarge,
+    InvalidPath,
+    DuplicatePath,
+    FileAsDirectory,
+    UnsupportedMode,
+    UndeclaredChange,
+    Declared(CandidateFilesError),
+}
+
+/// The exact slices compared, in the caller's order. This makes no claim about omitted files.
+pub struct MatchedInventories<'a> {
+    presentation: &'a CandidatePresentation,
+    before: &'a [InventoryFile<'a>],
+    after: &'a [InventoryFile<'a>],
+}
+
+impl<'a> MatchedInventories<'a> {
+    pub fn presentation(&self) -> &'a CandidatePresentation {
+        self.presentation
+    }
+
+    pub fn before(&self) -> &'a [InventoryFile<'a>] {
+        self.before
+    }
+
+    pub fn after(&self) -> &'a [InventoryFile<'a>] {
+        self.after
+    }
+}
+
+// Each side is a set of regular files, indexed without changing the caller's order.
+fn inventory_index<'a>(
+    files: &'a [InventoryFile<'a>],
+    remaining: &mut usize,
+) -> Result<BTreeMap<&'a str, InventoryFile<'a>>, InventoryError> {
+    if files.len() > 1024 {
+        return Err(InventoryError::TooManyFiles);
+    }
+    let mut paths_left = 64 * 1024usize;
+    let mut index = BTreeMap::new();
+    for file in files {
+        paths_left = paths_left
+            .checked_sub(file.path.len())
+            .ok_or(InventoryError::PathsTooLarge)?;
+        if !is_repository_relative_path(file.path) {
+            return Err(InventoryError::InvalidPath);
+        }
+        if file.bytes.len() > MAX_IMAGE_BYTES {
+            return Err(InventoryError::ImageTooLarge);
+        }
+        *remaining = remaining
+            .checked_sub(file.bytes.len())
+            .ok_or(InventoryError::TotalTooLarge)?;
+        if index.insert(file.path, *file).is_some() {
+            return Err(InventoryError::DuplicatePath);
+        }
+    }
+    // Seek the first possible descendant. In byte order "src-" can separate "src" and "src/lib".
+    for path in index.keys() {
+        let prefix = format!("{path}/");
+        if index
+            .range(prefix.as_str()..)
+            .next()
+            .is_some_and(|(name, _)| name.starts_with(&prefix))
+        {
+            return Err(InventoryError::FileAsDirectory);
+        }
+    }
+    Ok(index)
+}
+
 impl CandidatePresentation {
     pub fn proposal(&self) -> &ProposalDigest {
         &self.proposal
@@ -824,6 +972,176 @@ impl CandidatePresentation {
     /// The change, one line per declared mutation, in the Proposal's own order.
     pub fn lines(&self) -> &[PresentedMutation] {
         &self.lines
+    }
+
+    /// Check the entire difference between two supplied regular-file inventories, in any order.
+    /// Each side allows 1,024 files and 64 KiB of exact path bytes. All images, including
+    /// unchanged neighbors, share the 16 MiB limit with at most 8 MiB per image.
+    ///
+    /// This checks only what the caller supplies. It neither reads the repository nor proves
+    /// that the inventories are complete, that the base was checked out or that work may run.
+    pub fn compare_inventories<'a>(
+        &'a self,
+        before: &'a [InventoryFile<'a>],
+        after: &'a [InventoryFile<'a>],
+    ) -> Result<MatchedInventories<'a>, InventoryError> {
+        let mut remaining = MAX_TOTAL_BYTES;
+        let mut originals = inventory_index(before, &mut remaining)?;
+        let mut replacements = inventory_index(after, &mut remaining)?;
+
+        // Candidate v1 binds content only. Do not treat an executable toggle or a newly
+        // executable file as a declared effect, even when the bytes match.
+        for file in after {
+            let was_executable = originals
+                .get(file.path)
+                .is_some_and(|prior| prior.executable);
+            if was_executable != file.executable {
+                return Err(InventoryError::UnsupportedMode);
+            }
+        }
+
+        // Pull out declared paths in Proposal order. Everything left must be identical.
+        let files: Vec<_> = self
+            .lines
+            .iter()
+            .map(|line| CandidateFile {
+                path: &line.path,
+                kind: line.kind,
+                before: originals.remove(line.path.as_str()).map(|item| item.bytes),
+                after: replacements
+                    .remove(line.path.as_str())
+                    .map(|item| item.bytes),
+            })
+            .collect();
+        // Check residual paths and declared presence before comparing any bytes.
+        if originals.keys().ne(replacements.keys()) {
+            return Err(InventoryError::UndeclaredChange);
+        }
+        self.compare_files(&files)
+            .map_err(InventoryError::Declared)?;
+        if originals.values().ne(replacements.values()) {
+            return Err(InventoryError::UndeclaredChange);
+        }
+        Ok(MatchedInventories {
+            presentation: self,
+            before,
+            after,
+        })
+    }
+
+    /// Compare the supplied files in declared order. A complete match covers the declared images
+    /// only. It does not examine the working tree, run checks or change any Ruling requirement.
+    /// Each image is limited to 8 MiB and the whole comparison to 16 MiB.
+    pub fn compare_files<'a>(
+        &'a self,
+        files: &'a [CandidateFile<'a>],
+    ) -> Result<MatchedCandidateFiles<'a>, CandidateFilesError> {
+        if files.len() != self.lines.len() {
+            return Err(CandidateFilesError::CountMismatch {
+                expected: self.lines.len(),
+                supplied: files.len(),
+            });
+        }
+
+        // Check the whole shape and budget first. A byte difference on one path cannot
+        // establish that later paths were present and within the inspection limit.
+        let mut remaining = MAX_TOTAL_BYTES;
+        for (index, (line, file)) in self.lines.iter().zip(files).enumerate() {
+            if file.path != line.path {
+                return Err(CandidateFilesError::PathMismatch { index });
+            }
+            let size = line
+                .image_size(file)
+                .map_err(|reason| CandidateFilesError::Mutation { index, reason })?;
+            remaining = remaining
+                .checked_sub(size)
+                .ok_or(CandidateFilesError::TotalTooLarge)?;
+        }
+        for (index, (line, file)) in self.lines.iter().zip(files).enumerate() {
+            if !line.contents_match(file) {
+                return Err(CandidateFilesError::Mutation {
+                    index,
+                    reason: MutationComparison::ContentMismatch,
+                });
+            }
+        }
+        Ok(MatchedCandidateFiles {
+            presentation: self,
+            files,
+        })
+    }
+
+    /// Compare raw bytes for an exact repository-relative path. No file is read or retained.
+    /// Pass `None` for a side absent by design (before creation or after deletion) and
+    /// `Some(b"")` for an empty file. Both sides are required for modification.
+    ///
+    /// Check path, kind and image presence first. Each image may be at most 8 MiB for
+    /// this inspection. This limit changes neither the Candidate format nor dispatch.
+    pub fn compare_mutation(
+        &self,
+        path: &str,
+        kind: MutationKind,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> MutationComparison {
+        let Some(line) = self.lines.iter().find(|line| line.path == path) else {
+            return MutationComparison::PathNotFound;
+        };
+        let file = CandidateFile {
+            path,
+            kind,
+            before,
+            after,
+        };
+        if let Err(reason) = line.image_size(&file) {
+            return reason;
+        }
+        if line.contents_match(&file) {
+            MutationComparison::Matches
+        } else {
+            MutationComparison::ContentMismatch
+        }
+    }
+}
+
+impl PresentedMutation {
+    /// Check both sides before counting their bytes. An absent image and a present empty
+    /// file have the same length but different meanings.
+    fn image_size(&self, file: &CandidateFile<'_>) -> Result<usize, MutationComparison> {
+        if self.kind != file.kind {
+            return Err(MutationComparison::KindMismatch);
+        }
+        for (expected, supplied) in [
+            (self.pre_image_sha256.is_some(), file.before.is_some()),
+            (self.post_image_sha256.is_some(), file.after.is_some()),
+        ] {
+            match (expected, supplied) {
+                (true, false) => return Err(MutationComparison::MissingImage),
+                (false, true) => return Err(MutationComparison::UnexpectedImage),
+                _ => {}
+            }
+        }
+        let mut size = 0;
+        for bytes in [file.before, file.after].into_iter().flatten() {
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(MutationComparison::ImageTooLarge);
+            }
+            size += bytes.len();
+        }
+        Ok(size)
+    }
+
+    fn contents_match(&self, file: &CandidateFile<'_>) -> bool {
+        [
+            (self.pre_image_sha256.as_deref(), file.before),
+            (self.post_image_sha256.as_deref(), file.after),
+        ]
+        .into_iter()
+        .all(|(expected, supplied)| match (expected, supplied) {
+            (Some(digest), Some(bytes)) => HEXLOWER.encode(&sha256(bytes)) == digest,
+            (None, None) => true,
+            _ => false,
+        })
     }
 }
 

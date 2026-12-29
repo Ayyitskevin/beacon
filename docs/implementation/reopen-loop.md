@@ -95,8 +95,10 @@ does not enforce the sandbox.
   stores no link between a check's Receipt and a Candidate, and the dispatch Receipt still lists
   `declared_checks_against_result` and `non_author_evaluation_of_candidate` as not verified.
 - **That the Owner can see the change.** A presentation holds paths and digests. The content is
-  supplied again at dispatch and is not stored, so after a restart Beacon can prove which bytes were
-  decided but cannot show them.
+  supplied again at dispatch and is not stored. After restart a caller with both versions of
+  `src/lib.rs` can use `compare_mutation` on a fresh presentation to check the exact path, kind
+  and bytes. A match covers only that file. Each version is limited to 8 MiB for this inspection.
+  Beacon cannot reconstruct either version from its digest.
 - **Containment beyond the current sandbox.** Checks can read the whole filesystem, and UDP is not
   restricted.
 - **Other toolchains and platforms.** The pinned toolchain links with lld. GNU ld was

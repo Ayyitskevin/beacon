@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
+import { ProjectTeams } from "./ProjectTeams";
 import type { TeamIneligibilityReason } from "./session";
 import { expectNoWcagViolations } from "./test/axe";
 import {
@@ -37,6 +38,149 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 describe("Beacon desktop shell", () => {
   resetDesktopBetweenTests();
+
+  describe("saved Repository fields", () => {
+    const ordinary = { name: "format", argv: ["cargo", "fmt"], workingDirectory: "." };
+    const special = {
+      name: "test",
+      argv: ["cargo", " test ", " ", "x\ny", "test --locked"],
+      workingDirectory: " dist ",
+    };
+
+    async function revise(checks = [ordinary, special], source = "/srv/repo") {
+      const user = userEvent.setup();
+      const repository = { ...n15Repository(N15_A, "unused"), source, declaredChecks: checks };
+      const save = createDeferred<unknown>();
+      installBcn300Adapter();
+      const base = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((cmd, args) => {
+        if (cmd === "current_project_repository") return Promise.resolve(repository);
+        if (cmd === "project_repository_history") return Promise.resolve([repository]);
+        if (cmd === "bind_project_repository") return save.promise;
+        return base(cmd, args);
+      });
+      render(<App />);
+      await screen.findByText("No Receipts yet.");
+      await openAlphaFromBriefing(user);
+      const click = async (name: string) => user.click(await screen.findByRole("button", { name }));
+      await click("Revise Repository Binding");
+      const bind = () => screen.getByRole("button", { name: "Bind Repository revision 2" });
+      async function submit(declaredChecks: typeof checks, expectedSource = source) {
+        expect(bind()).toBeEnabled();
+        await user.click(bind());
+        expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "bind_project_repository")).toEqual([
+          ["bind_project_repository", {
+            projectId: N15_A, expectedCharterRevision: 1, expectedPriorRepositoryRevision: 1,
+            draft: {
+              sourceKind: "local_path", source: expectedSource, baseRevision: repository.baseRevision,
+              declaredChecks,
+            },
+          }],
+        ]);
+      }
+      return { user, click, bind, submit };
+    }
+
+    it("submits the trimmed, sorted declaration shown in Binding review after cancel and reopen", async () => {
+      const { user, click, submit } = await revise([ordinary, special], "/srv/a\nb");
+      const form = () => within(screen.getByRole("form", { name: "Bind Repository" }));
+      const review = () => form().getByRole("region", { name: "Binding review" });
+      const unchanged = "Source, pinned base and checks unchanged.";
+      expect(review()).toHaveTextContent(unchanged);
+      expect(review()).toHaveTextContent("Charter revision 1");
+      expect(review()).not.toHaveTextContent(/Charter revision 1 →/);
+      await user.type(screen.getByLabelText("Check 1 arguments"), "{Enter}--all");
+      expect(review()).toHaveTextContent("Changed check format");
+      expect(review()).toHaveTextContent("cargo fmt --all");
+      await user.click(form().getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("region", { name: "Binding review" })).toBeNull();
+      await click("Revise Repository Binding");
+      expect(review()).toHaveTextContent(unchanged);
+      await click("Replace check 2 arguments");
+      const args = screen.getByLabelText("Check 2 arguments");
+      expect(args).toHaveFocus();
+      await user.keyboard(" cargo {Enter}  test --locked  {Enter}{Enter}--offline ");
+      expect(args).toHaveFocus();
+      fireEvent.change(screen.getByLabelText("Check 1 name"), { target: { value: "  verify " } });
+      expect(review()).toHaveTextContent("Removed check format");
+      expect(review()).toHaveTextContent("Added check verify");
+      expect(review()).toHaveTextContent("Changed check test");
+      expect(review()).toHaveTextContent(String.raw`cargo " test " " " "x\ny" "test --locked"`);
+      expect(review()).toHaveTextContent('cargo "test --locked" --offline');
+      expect(review()).toHaveTextContent('" dist "');
+      expect(review()).not.toHaveTextContent(unchanged);
+      expect(review()).not.toHaveTextContent(/Source changed|Pinned base changed/);
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "bind_project_repository")).toBe(false);
+      await submit([
+        { ...special, argv: ["cargo", "test --locked", "--offline"] },
+        { ...ordinary, name: "verify" },
+      ]);
+    });
+
+    it("keeps the second check byte for byte when only the first name changes", async () => {
+      const { user, submit } = await revise();
+      await user.type(screen.getByLabelText("Check 1 name"), "-next");
+      await submit([{ ...ordinary, name: "format-next" }, special]);
+    });
+
+    it("keeps the original argument with its row across removal and Briefing", async () => {
+      const normal = { ...ordinary, argv: ["x", "y"] };
+      const multiline = { ...special, argv: ["x\ny"], workingDirectory: "." };
+      const { click, submit } = await revise([normal, multiline]);
+      expect(screen.getByLabelText("Check 1 arguments")).toHaveValue("x\ny");
+      await click("Remove check 1");
+      await click("Briefing");
+      await click("Projects");
+      await screen.findByRole("button", { name: "Bind Repository revision 2" });
+      await submit([multiline]);
+    });
+
+    it("does not treat a saved space as a missing program or directory", async () => {
+      const padded = { ...special, argv: [" "], workingDirectory: " " };
+      const { user, submit } = await revise([padded]);
+      await user.type(screen.getByLabelText("Check 1 name"), "-next");
+      await submit([{ ...padded, name: "test-next" }]);
+    });
+
+    it("requires explicit replacement and keeps the separate saved directory", async () => {
+      const { user, click, bind, submit } = await revise();
+      expect(screen.queryByLabelText("Check 2 arguments")).toBeNull();
+      expect(screen.getByText(String.raw`cargo " test " " " "x\ny" "test --locked"`)).toBeVisible();
+      expect(screen.getByText('" dist "')).toBeVisible();
+      await expectNoWcagViolations(document.body);
+      await click("Replace check 2 arguments");
+      expect(bind()).toBeDisabled();
+      const field = screen.getByLabelText("Check 2 arguments");
+      expect(field).toHaveValue("");
+      expect(field).toHaveFocus();
+      await user.type(field, "cargo{Enter}  test --locked  {Enter}");
+      await submit([ordinary, { ...special, argv: ["cargo", "test --locked"] }]);
+    });
+
+    it("can cancel replacements and reopen the original source and directory", async () => {
+      const source = "/srv/a\nb";
+      const cr = { ...special, argv: ["tool", "x\ry"], workingDirectory: "one\rtwo" };
+      const { user, click, bind, submit } = await revise([cr], source);
+      await click("Replace repository source");
+      await click("Replace check 1 working directory");
+      expect(bind()).toBeDisabled();
+      await user.click(within(screen.getByRole("form", { name: "Bind Repository" }))
+        .getByRole("button", { name: "Cancel" }));
+      await click("Revise Repository Binding");
+      expect(screen.getByRole("button", { name: "Replace repository source" })).toBeVisible();
+      await user.type(screen.getByLabelText("Check 1 name"), "-next");
+      await submit([{ ...cr, name: "test-next" }]);
+    });
+
+    it("allows replacing only the source and directory and leaves the arguments alone", async () => {
+      const { user, click, submit } = await revise([special], "/srv/a\rb");
+      await click("Replace repository source");
+      await user.type(screen.getByLabelText("Repository source"), "/srv/other");
+      await click("Replace check 1 working directory");
+      await user.type(screen.getByLabelText("Check 1 working directory"), "  src  ");
+      await submit([{ ...special, workingDirectory: "src" }], "/srv/other");
+    });
+  });
 
   it.each([
     "save first", "Team first", "save already refused", "same action",
@@ -545,13 +689,18 @@ describe("Beacon desktop shell", () => {
       const member = () => screen.queryByRole("checkbox", { name: "Northstar — lead" });
       const action = () => screen.getByRole("button", { name: "Form Team" });
       const form = () => screen.getByRole("form", { name: "Form Team" });
+      const selection = () => within(form()).queryByRole("list", { name: "Selected members" });
       const writes = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "form_team");
       render(<App />);
       await screen.findByText("No Receipts yet.");
       await openAlphaFromBriefing(user);
       await click("Form Team");
       await user.type(await screen.findByLabelText("Team name"), "Kept");
+      expect(selection()).toBeNull();
       await user.click(member()!);
+      expect(selection()).toHaveTextContent(configuration.id);
+      expect(selection()).toHaveTextContent(resident.id);
+      expect(selection()).toHaveTextContent("work.create_mission");
       expect(action()).toBeEnabled();
       const link = screen.getByLabelText("Beacon link");
       await user.type(link, `beacon:/${acceptedOrganization.workspaceId}/briefing`);
@@ -560,6 +709,7 @@ describe("Beacon desktop shell", () => {
       await click("Projects");
       expect(action()).toBeDisabled();
       expect(member()).toBeNull();
+      expect(selection()).toBeNull();
       expect(screen.getByText(/Checking Resident eligibility/)).toBeVisible();
       expect(screen.queryByText(/No Resident is currently eligible/)).toBeNull();
       fireEvent.submit(form());
@@ -574,6 +724,9 @@ describe("Beacon desktop shell", () => {
         await click("Briefing");
         await click("Projects");
         expect(member()).toBeChecked();
+        expect(selection()).toHaveTextContent(next.id);
+        expect(selection()).not.toHaveTextContent(configuration.id);
+        expect(selection()).toHaveTextContent(resident.id);
       }
       await act(async () => {
         if (mode === "rejected") repeat.reject(new Error("read unavailable"));
@@ -584,11 +737,13 @@ describe("Beacon desktop shell", () => {
       expect(screen.getByLabelText("Team name")).toHaveValue(mode === "cancel" ? "New draft" : "Kept draft");
       if (mode === "cancel") {
         expect(member()).not.toBeChecked();
+        expect(selection()).toBeNull();
         expect(action()).toBeDisabled();
         await act(async () => expectNoWcagViolations(document.body));
         return;
       }
       if (mode === "selection changed") {
+        expect(selection()).toBeNull();
         expect(member()).toBeNull();
         expect(screen.getByText(/No Resident is currently eligible/)).toBeVisible();
         expect(action()).toBeDisabled();
@@ -598,6 +753,7 @@ describe("Beacon desktop shell", () => {
         return;
       }
       if (mode === "rejected") {
+        expect(selection()).toBeNull();
         expect(member()).toBeNull();
         expect(screen.getByText(/could not check Resident eligibility/)).toBeVisible();
         expect(screen.queryByText(/No Resident is currently eligible/)).toBeNull();
@@ -607,6 +763,9 @@ describe("Beacon desktop shell", () => {
         await click("Recheck eligibility");
       }
       expect(member()).toBeChecked();
+      expect(selection()).toHaveTextContent(next.id);
+      expect(selection()).not.toHaveTextContent(configuration.id);
+      expect(selection()).toHaveTextContent(resident.id);
       expect(action()).toBeEnabled();
       expect(writes()).toHaveLength(0);
       await user.click(action());
@@ -617,6 +776,63 @@ describe("Beacon desktop shell", () => {
       await act(async () => expectNoWcagViolations(document.body));
     },
   );
+
+  it("shows exactly the ordered Team draft for same-name Residents and missing labels", async () => {
+    const user = userEvent.setup();
+    const { resident, configuration } = projectEditorFixture();
+    const other = { ...resident, id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" };
+    const configs = [
+      configuration,
+      { ...configuration, id: N15_B, residentId: other.id,
+        binding: { ...configuration.binding, capabilities: ["artifact.evaluate"] } },
+      { ...configuration, id: RECOVERY_GAMMA, residentId: "ffffffff-ffff-4fff-8fff-ffffffffffff" },
+    ].sort((a, b) => a.residentId.localeCompare(b.residentId));
+    installBcn300Adapter();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "residents") return Promise.resolve([other, resident]);
+      if (cmd === "resident_configurations") return Promise.resolve(configs);
+      if (cmd === "form_team") return Promise.reject({ code: "team_unavailable" });
+      return base(cmd, args);
+    });
+    render(<App />);
+    await screen.findByText("No Receipts yet.");
+    await openAlphaFromBriefing(user);
+    await user.click(await screen.findByRole("button", { name: "Form Team" }));
+    const form = within(await screen.findByRole("form", { name: "Form Team" }));
+    await user.type(form.getByLabelText("Team name"), "Autumn desk");
+    const boxes = await form.findAllByRole("checkbox");
+    expect(boxes).toHaveLength(3);
+    for (const [i, box] of boxes.entries()) {
+      expect(box).toHaveAccessibleName(new RegExp(configs[i].residentId));
+    }
+    boxes[2].focus();
+    await user.keyboard(" ");
+    expect(boxes[2]).toBeChecked();
+    for (const box of [boxes[1], boxes[0]]) await user.click(box);
+    const selection = () => within(form.getByRole("list", { name: "Selected members" })).getAllByRole("listitem");
+    const items = selection();
+    expect(items).toHaveLength(3);
+    for (const [i, row] of items.entries()) {
+      expect(row).toHaveTextContent(configs[i].residentId);
+      expect(row).toHaveTextContent(configs[i].id);
+      expect(row).toHaveTextContent(configs[i].binding.capabilities[0]);
+      if (configs[i].residentId.startsWith("ffffffff")) expect(row).not.toHaveTextContent("Northstar");
+      else expect(row).toHaveTextContent("Northstar — lead");
+    }
+    await act(async () => expectNoWcagViolations(document.body));
+    await user.click(boxes[1]);
+    expect(selection()).toHaveLength(2);
+    expect(form.queryByText(configs[1].id)).toBeNull();
+    const writes = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "form_team");
+    expect(writes()).toHaveLength(0);
+    await user.click(form.getByRole("button", { name: "Form Team" }));
+    expect(writes()).toEqual([["form_team", { draft: {
+      projectId: N15_A, name: "Autumn desk", members: [configs[0], configs[2]].map((c) => ({
+        residentId: c.residentId, expectedConfigurationId: c.id,
+      })),
+    } }]]);
+  });
 
   function secondTeam(name: string) {
     const team = b12Team(N15_A, name);
@@ -631,10 +847,23 @@ describe("Beacon desktop shell", () => {
     return screen.getByRole("radio", { name: `${choice.name} ${choice.id}` });
   }
 
+  function selectedRoster() {
+    return screen.getByRole("region", { name: "Selected Team roster" });
+  }
+
   it("moves between same-named Mission Teams without submitting and binds the chosen roster", async () => {
     const user = userEvent.setup();
     const { team, mission } = projectEditorFixture();
     const other = secondTeam(team.name);
+    // Distinct only at the last digit and deliberately out of alphabetical order.
+    const firstMember = other.members[0];
+    const lastMember = {
+      ...firstMember,
+      residentId: "88888888-8888-4888-8888-888888888887",
+      formationConfigurationId: "77777777-7777-4777-8777-777777777787",
+      currentConfigurationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9",
+    };
+    other.members.push(lastMember);
     const writes = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "admit_mission");
     installBcn300Adapter();
     const base = invokeMock.getMockImplementation()!;
@@ -656,6 +885,8 @@ describe("Beacon desktop shell", () => {
     expect(admit()).toBeDisabled();
     expect(first).not.toBeChecked();
     expect(second).not.toBeChecked();
+    expect(screen.queryByRole("region", { name: "Selected Team roster" })).toBeNull();
+    const callsBeforeSelection = invokeMock.mock.calls.length;
     await user.click(within(screen.getByRole("group", { name: "Mission Team" })).getByText(other.id));
     expect(second).toBeChecked();
     await user.tab();
@@ -671,12 +902,37 @@ describe("Beacon desktop shell", () => {
     expect(first).toHaveFocus();
     expect(first).toBeChecked();
     expect(second).not.toBeChecked();
+    const single = selectedRoster();
+    expect(single).toBeVisible();
+    expect(single).toHaveTextContent(team.id);
+    expect(single).toHaveTextContent(/1 member(?!s)/);
+    expect(single).toHaveTextContent(team.members[0].residentId);
+    expect(single).toHaveTextContent(team.members[0].currentConfigurationId);
+    expect(single).not.toHaveTextContent("At formation");
+    expect(single).not.toHaveTextContent(other.id);
+    expect(single).not.toHaveTextContent(firstMember.residentId);
     expect(revealFirst).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
     expect(revealSecond).not.toHaveBeenCalled();
     await user.keyboard("{ArrowDown}");
     expect(second).toHaveFocus();
     expect(second).toBeChecked();
     expect(first).not.toBeChecked();
+    const pair = selectedRoster();
+    expect(pair).toBeVisible();
+    expect(pair).toHaveTextContent(other.id);
+    expect(pair).toHaveTextContent("2 members");
+    expect(pair).not.toHaveTextContent(team.id);
+    expect(pair).not.toHaveTextContent(team.members[0].residentId);
+    const list = within(pair).getByRole("list");
+    expect(list.tagName).toBe("OL");
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    for (const [index, member] of [firstMember, lastMember].entries()) {
+      expect(rows[index]).toBeVisible();
+      expect(rows[index]).toHaveTextContent(member.residentId);
+      expect(rows[index]).toHaveTextContent(new RegExp(`Current configuration\\D*${member.currentConfigurationId}`));
+      expect(rows[index]).toHaveTextContent(new RegExp(`At formation\\D*${member.formationConfigurationId}`));
+    }
     expect(revealSecond).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
     await user.tab();
     expect(outcome).toHaveFocus();
@@ -684,6 +940,8 @@ describe("Beacon desktop shell", () => {
     // user-event selects the full textarea on Tab. Move the caret before adding to the draft.
     await user.keyboard("{End}!");
     expect(outcome).toHaveValue(mission.desiredOutcome + "!");
+    const sessionCalls = ["session_status", "platform_session_monitor_status", "record_operator_activity"];
+    expect(invokeMock.mock.calls.slice(callsBeforeSelection).filter(([cmd]) => !sessionCalls.includes(cmd))).toEqual([]);
     expect(writes()).toHaveLength(0);
     await act(async () => expectNoWcagViolations(document.body));
     await user.click(admit());
@@ -691,11 +949,128 @@ describe("Beacon desktop shell", () => {
       projectId: N15_A, expectedCharterRevision: 1, teamId: other.id,
       desiredOutcome: mission.desiredOutcome + "!", successConditions: mission.successConditions,
       constraints: [], prohibitions: [],
-      members: other.members.map((member) => ({
-        residentId: member.residentId, expectedConfigurationId: member.currentConfigurationId,
-      })),
+      members: [
+        { residentId: firstMember.residentId, expectedConfigurationId: firstMember.currentConfigurationId },
+        { residentId: lastMember.residentId, expectedConfigurationId: lastMember.currentConfigurationId },
+      ],
     } }]]);
     expect(second).toBeChecked();
+  });
+
+  it("explains saved Team eligibility from the existing Project reading", async () => {
+    const user = userEvent.setup();
+    const { team, resident } = projectEditorFixture();
+    const member = {
+      ...team.members[0],
+      currentConfigurationId: N15_B,
+      eligibleNow: false,
+      ineligibilityReasons: ["configuration_cleared"] satisfies TeamIneligibilityReason[],
+    };
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    installBcn300Adapter();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "teams") return Promise.resolve([{ ...team, members: [member] }]);
+      if (cmd === "resident_configurations") return Promise.resolve([]);
+      if (cmd === "residents") return Promise.resolve([resident]);
+      return base(cmd, args);
+    });
+    const { container } = render(<App />);
+    await screen.findByText("No Receipts yet.");
+    await openAlphaFromBriefing(user);
+    const roster = within(await screen.findByRole("region", { name: "Teams" }));
+    const note = await screen.findByText(/No Team is currently eligible/);
+    expect(note).toHaveTextContent(/Inspect Team/);
+    expect(note).not.toHaveTextContent(/Restore every member/);
+    const inspect = roster.getByRole("button", { name: "Inspect Team " + team.name + " " + team.id });
+    expect(roster.queryByText(member.currentConfigurationId)).toBeNull();
+    invokeMock.mockClear();
+    inspect.focus();
+    await user.keyboard("{Enter}");
+    expect(inspect).toHaveAttribute("aria-expanded", "true");
+    expect(inspect).toHaveFocus();
+    expect(roster.getByText("Formation configuration ID")).toBeVisible();
+    expect(roster.getByText(member.formationConfigurationId)).toBeVisible();
+    expect(roster.getByText("Latest decision ID")).toBeVisible();
+    expect(roster.getByText(member.currentConfigurationId)).toBeVisible();
+    expect(roster.getByText(/configuration cleared/)).toBeVisible();
+    expect(roster.queryByText("Eligible for Mission admission")).toBeNull();
+    expect(screen.getByRole("button", { name: "Admit Mission" })).toBeDisabled();
+    expect(invokeMock).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    await expectNoWcagViolations(container);
+    await user.keyboard(" ");
+    expect(inspect).toHaveAttribute("aria-expanded", "false");
+    expect(roster.queryByText("Latest decision ID")).toBeNull();
+
+    await user.click(roster.getByRole("button", { name: "Form Team" }));
+    const form = within(await roster.findByRole("form", { name: "Form Team" }));
+    expect(roster.queryByRole("button", { name: /Inspect Team/ })).toBeNull();
+    expect(screen.getByText(/No Team is currently eligible/)).not.toHaveTextContent(/Inspect Team/);
+    await user.click(form.getByRole("button", { name: "Cancel" }));
+    expect(await roster.findByRole("button", { name: /Inspect Team/ })).toBeVisible();
+    expect(screen.getByText(/No Team is currently eligible/)).toHaveTextContent(/Inspect Team/);
+    expect(screen.getByRole("button", { name: "Admit Mission" })).toBeDisabled();
+  });
+
+  it("keeps saved Team eligibility tied to the ordered members across duplicate names and stale reads", async () => {
+    const user = userEvent.setup();
+    const fixture = projectEditorFixture();
+    const team = { ...fixture.team, formedBy: "operator" as const };
+    const resident = { ...fixture.resident, lifecycle: "active" as const };
+    const second = { ...resident, id: N15_B };
+    const members = [
+      { ...team.members[0], currentConfigurationId: RECOVERY_GAMMA },
+      {
+        residentId: second.id,
+        formationConfigurationId: N15_A,
+        currentConfigurationId: RECOVERY_MISSION,
+        eligibleNow: false,
+        ineligibilityReasons: ["resident_suspended", "model_activation_unavailable"] satisfies TeamIneligibilityReason[],
+      },
+    ];
+    const sameName = { ...team, id: RECOVERY_WS2 };
+    const view = (teamsCurrent: boolean, readFailure = "") => (
+      <ProjectTeams teams={[sameName, { ...team, members }]} projectId={N15_A} residents={[second, resident]}
+        teamsCurrent={teamsCurrent} readFailure={readFailure} draft={null} busy={false}
+        onRetryRead={vi.fn()} onOpenComposer={vi.fn()} onCancel={vi.fn()} onSubmit={vi.fn()} />
+    );
+    const { container, rerender } = render(view(true));
+    const inspect = screen.getByRole("button", { name: "Inspect Team " + team.name + " " + team.id });
+    const other = screen.getByRole("button", { name: "Inspect Team " + sameName.name + " " + sameName.id });
+    await user.click(inspect);
+    expect(other).toHaveAttribute("aria-expanded", "false");
+    const group = within(inspect.closest("article")!);
+    const rows = group.getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    for (const [i, row] of rows.entries()) {
+      expect(row).toHaveTextContent("Northstar");
+      expect(row).toHaveTextContent(members[i].residentId);
+      expect(row).toHaveTextContent(members[i].formationConfigurationId);
+      expect(row).toHaveTextContent(members[i].currentConfigurationId);
+    }
+    expect(rows[0]).toHaveTextContent("Eligible for Mission admission");
+    expect(rows[0]).toHaveTextContent(/changed since formation/i);
+    expect(rows[1]).toHaveTextContent(/Resident suspended.*bound model activation unavailable/);
+    expect(rows[1]).not.toHaveTextContent("Eligible for Mission admission");
+    await expectNoWcagViolations(container);
+    for (const [current, failure] of [[false, ""], [false, "Read failed"], [true, "Read failed"]] as const) {
+      rerender(view(current, failure));
+      expect(group.getByText(members[1].formationConfigurationId)).toBeVisible();
+      expect(group.queryByText("Latest decision ID")).toBeNull();
+      expect(group.queryByText(/Resident suspended/)).toBeNull();
+      expect(group.queryByText("Eligible for Mission admission")).toBeNull();
+      expect(group.queryByText(RECOVERY_GAMMA)).toBeNull();
+      expect(group.queryByText(RECOVERY_MISSION)).toBeNull();
+      expect(group.queryByText(/needs configuration attention/)).toBeNull();
+    }
+    rerender(view(true));
+    expect(group.getByText(RECOVERY_MISSION)).toBeVisible();
+    await user.click(other);
+    const unchanged = within(other.closest("article")!);
+    expect(unchanged.getByText(/unchanged since formation/i)).toBeVisible();
+    expect(unchanged.getAllByText(team.members[0].formationConfigurationId)).toHaveLength(2);
+    expect(invokeMock).not.toHaveBeenCalled();
   });
 
   it("keeps the Team roster without a stale warning while rechecking a reactivated Resident", async () => {
@@ -756,6 +1131,150 @@ describe("Beacon desktop shell", () => {
     await act(async () => expectNoWcagViolations(document.body));
   });
 
+  it.each(["omitted Team", "Teams refused", "Missions refused", "lost admission"] as const)(
+    "rechecks the Mission Team without leaving the draft (%s)",
+    async (route) => {
+      const user = userEvent.setup();
+      const { team, resident } = projectEditorFixture();
+      const other = secondTeam(team.name);
+      const omitted = route === "omitted Team";
+      const lost = route === "lost admission";
+      const refused = route === "Teams refused" || route === "Missions refused";
+      const sibling = createDeferred<unknown>();
+      const updatedId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeef";
+      const updated = { ...team, members: [{ ...team.members[0], currentConfigurationId: updatedId }] };
+      const ineligible = { ...team, members: [{
+        ...team.members[0], eligibleNow: false,
+        ineligibilityReasons: ["resident_suspended"] satisfies TeamIneligibilityReason[],
+      }] };
+      const pending = createDeferred<unknown>();
+      let teams = 0;
+      let missions = 0;
+      installBcn300Adapter();
+      const base = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((cmd, args) => {
+        if (cmd === "residents") return Promise.resolve([resident]);
+        if (cmd === "teams") {
+          teams += 1;
+          if (teams === 1) return Promise.resolve([team, other]);
+          // Even omitting the unselected namesake makes the paired read incomplete.
+          if (teams === 2 && route === "Missions refused") return sibling.promise;
+          if (teams === 2) return omitted ? Promise.resolve([team]) : pending.promise;
+          return Promise.resolve([omitted ? ineligible : updated, other]);
+        }
+        if (cmd === "missions") {
+          missions += 1;
+          if (missions === 2 && route === "Teams refused") return sibling.promise;
+          return missions === 2 && !lost ? pending.promise : Promise.resolve([]);
+        }
+        if (cmd === "admit_mission") return Promise.reject({ code: lost ? "local_request_failed" : "stale_mission_team" });
+        return base(cmd, args);
+      });
+      const writes = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "admit_mission");
+      render(<App />);
+      await screen.findByText("No Receipts yet.");
+      await openAlphaFromBriefing(user);
+      await user.click(screen.getByRole("button", { name: "Admit Mission" }));
+      const form = screen.getByRole("form", { name: "Admit Mission" });
+      const draft = within(form);
+      const admit = () => draft.getByRole("button", { name: "Admit Mission" });
+      const recheck = () => draft.getByRole("button", { name: "Recheck Mission Team" });
+      const values = [
+        ["Desired outcome", "  Ship  "], ["Success conditions", "  Check  "],
+        ["Mission constraints", "  Here  "], ["Mission prohibitions", "  No  "],
+      ] as const;
+      const retained = () => {
+        for (const [label, value] of values) expect(draft.getByLabelText(label)).toHaveValue(value);
+        expect(writes()).toHaveLength(1);
+      };
+      const unavailable = () => {
+        expect(admit()).toBeDisabled();
+        expect(draft.queryByRole("radio")).toBeNull();
+        expect(draft.queryByRole("region", { name: "Selected Team roster" })).toBeNull();
+        fireEvent.submit(form);
+        retained();
+      };
+      await user.click(missionChoice(team));
+      await user.tab();
+      expect(draft.getByLabelText("Desired outcome")).toHaveFocus();
+      for (const [label, value] of values) await user.type(draft.getByLabelText(label), value);
+      await user.click(admit());
+      const uncertain = "Beacon could not confirm whether the Mission was admitted.";
+      expect(screen.getByRole("alert")).toHaveTextContent(lost ? uncertain :
+        "The previous admission was refused because the Team or a Resident configuration changed. Recheck the Mission Team before trying again.");
+
+      const control = recheck();
+      control.focus();
+      await user.keyboard("{Enter}");
+      expect(control).toHaveFocus();
+      expect(control).toHaveAttribute("aria-disabled", "true");
+      await user.keyboard(" ");
+      await user.click(control);
+      expect([teams, missions]).toEqual([2, 2]);
+      unavailable();
+      if (lost) await user.click(draft.getByLabelText("Mission constraints"));
+      await act(async () => {
+        if (refused) pending.reject({ code: route === "Teams refused" ? "team_unavailable" : "mission_unavailable" });
+        else pending.resolve(omitted ? [] : [updated, other]);
+        await pending.promise.catch(() => {});
+      });
+      if (refused) {
+        // A refusal on either side must not start another pair while its sibling is still pending.
+        expect(control).toHaveAttribute("aria-disabled", "true");
+        expect(screen.queryByRole("button", { name: "Retry Teams and Missions" })).toBeNull();
+        await user.click(control);
+        expect([teams, missions]).toEqual([2, 2]);
+        unavailable();
+        await act(async () => {
+          sibling.resolve(route === "Teams refused" ? [] : [updated, other]);
+          await sibling.promise;
+        });
+      }
+      if (lost) {
+        expect(draft.getByLabelText("Mission constraints")).toHaveFocus();
+        expect(screen.getByRole("alert")).toHaveTextContent(uncertain);
+      } else {
+        expect(control).toHaveFocus();
+        const roster = within(screen.getByRole("region", { name: "Teams" }));
+        expect(roster.getByRole("alert")).toHaveTextContent(omitted
+          ? "The Team list is incomplete. Recheck Teams and Missions before admitting a Mission."
+          : route === "Teams refused" ? "Beacon could not verify Team state." : "Beacon could not verify Mission state.");
+        expect(roster.getByText(other.id)).toBeVisible();
+        expect(roster.getByText(/eligibility is unverified/i)).toBeVisible();
+        unavailable();
+        await user.click(recheck());
+        expect([teams, missions]).toEqual([3, 3]);
+      }
+      expect(recheck()).not.toHaveAttribute("aria-disabled", "true");
+      if (omitted) {
+        expect(draft.getByText("The selected Team is no longer eligible.")).toBeVisible();
+        expect(missionChoice(other)).not.toBeChecked();
+        expect(admit()).toBeDisabled();
+        fireEvent.submit(form);
+        retained();
+        await user.click(missionChoice(other));
+      } else {
+        expect(missionChoice(team)).toBeChecked();
+        expect(selectedRoster()).toHaveTextContent(new RegExp(`Current configuration\\D*${updatedId}`));
+        expect(selectedRoster()).toHaveTextContent(new RegExp(`At formation\\D*${team.members[0].formationConfigurationId}`));
+      }
+      retained();
+      await act(async () => expectNoWcagViolations(document.body));
+      if (!lost) {
+        const chosen = omitted ? other : updated;
+        const { residentId, currentConfigurationId } = chosen.members[0];
+        await user.click(admit());
+        expect(writes()).toHaveLength(2);
+        expect(writes()[1]).toEqual(["admit_mission", { draft: {
+          projectId: N15_A, expectedCharterRevision: 1, teamId: chosen.id,
+          desiredOutcome: "Ship", successConditions: ["Check"], constraints: ["Here"], prohibitions: ["No"],
+          members: [{ residentId, expectedConfigurationId: currentConfigurationId }],
+        } }]);
+      }
+    },
+    15000,
+  );
+
   it.each(["new Mission", "retained draft", "ineligible after retry", "another eligible Team"] as const)(
     "waits for current Team eligibility on return before admitting a Mission (%s)",
     async (route) => {
@@ -769,6 +1288,8 @@ describe("Beacon desktop shell", () => {
       const retained = route !== "new Mission";
       const replacement = route === "another eligible Team";
       const changed = route === "ineligible after retry" || replacement;
+      const updatedId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeef";
+      const updated = { ...team, members: [{ ...team.members[0], currentConfigurationId: updatedId }] };
       const other = secondTeam(team.name);
       const repeat = createDeferred<unknown>();
       let reads = 0;
@@ -780,12 +1301,15 @@ describe("Beacon desktop shell", () => {
           reads += 1;
           if (reads === 2) return repeat.promise;
           if (reads > 2 && changed) return Promise.resolve(replacement ? [ineligible, other] : [ineligible]);
+          if (reads > 2 && retained) return Promise.resolve([updated]);
           return Promise.resolve([team]);
         }
         if (cmd === "residents") return Promise.resolve([resident]);
         if (cmd === "admit_mission") {
           submissions += 1;
-          return Promise.resolve(mission);
+          return Promise.resolve({
+            ...mission, members: [{ residentId: resident.id, admissionConfigurationId: updatedId }],
+          });
         }
         return base(cmd, args);
       });
@@ -793,6 +1317,7 @@ describe("Beacon desktop shell", () => {
       const button = () => screen.getByRole("button", { name: "Admit Mission" });
       const disabled = () => {
         expect(button()).toBeDisabled();
+        expect(screen.queryByRole("region", { name: "Selected Team roster" })).toBeNull();
         if (retained) {
           const form = screen.getByRole("form", { name: "Admit Mission" });
           expect(screen.getByLabelText("Desired outcome")).toHaveValue(mission.desiredOutcome);
@@ -816,6 +1341,8 @@ describe("Beacon desktop shell", () => {
         expect(missionChoice(team)).not.toBeChecked();
         await user.keyboard(" ");
         expect(missionChoice(team)).toBeChecked();
+        expect(selectedRoster()).toHaveTextContent(team.members[0].currentConfigurationId);
+        expect(selectedRoster()).not.toHaveTextContent(updatedId);
         await user.tab();
         expect(outcome).toHaveFocus();
         expect(submissions).toBe(0);
@@ -840,10 +1367,13 @@ describe("Beacon desktop shell", () => {
         const form = screen.getByRole("form", { name: "Admit Mission" });
         expect(within(form).getAllByRole("radio")).toEqual([missionChoice(other)]);
         expect(missionChoice(other)).not.toBeChecked();
+        expect(screen.queryByRole("region", { name: "Selected Team roster" })).toBeNull();
         expect(button()).toBeDisabled();
         fireEvent.submit(form);
         expect(submissions).toBe(0);
         await user.click(missionChoice(other));
+        expect(selectedRoster()).toHaveTextContent(other.id);
+        expect(selectedRoster()).not.toHaveTextContent(resident.id);
         expect(screen.getByLabelText("Desired outcome")).toHaveValue(mission.desiredOutcome);
         expect(button()).toBeEnabled();
       } else if (changed) {
@@ -854,10 +1384,15 @@ describe("Beacon desktop shell", () => {
         expect(button()).toBeEnabled();
         if (retained) {
           expect(missionChoice(team)).toBeChecked();
+          expect(selectedRoster()).toHaveTextContent(new RegExp(`Current configuration\\D*${updatedId}`));
+          expect(selectedRoster()).toHaveTextContent(new RegExp(`At formation\\D*${team.members[0].formationConfigurationId}`));
           expect(screen.getByLabelText("Desired outcome")).toHaveValue(mission.desiredOutcome);
           expect(submissions).toBe(0);
           await user.click(button());
           expect(submissions).toBe(1);
+          expect(invokeMock).toHaveBeenCalledWith("admit_mission", { draft: expect.objectContaining({
+            teamId: team.id, members: [{ residentId: resident.id, expectedConfigurationId: updatedId }],
+          }) });
         } else {
           expect(submissions).toBe(0);
         }
@@ -944,6 +1479,211 @@ describe("Beacon desktop shell", () => {
       await act(async () => expectNoWcagViolations(document.body));
     },
   );
+
+  it.each(["before", "after"] as const)(
+    "keeps the formed Team when the paired read fails %s confirmation",
+    async (order) => {
+      const user = userEvent.setup();
+      const { resident, configuration, team } = projectEditorFixture();
+      const formation = createDeferred<unknown>();
+      const initialTeams = createDeferred<unknown>();
+      const retriedMissions = createDeferred<unknown>();
+      const current = order === "before" ? team : {
+        ...team,
+        members: team.members.map((member) => ({
+          ...member,
+          eligibleNow: false,
+          ineligibilityReasons: ["resident_suspended"] satisfies TeamIneligibilityReason[],
+        })),
+      };
+      let retrying = false;
+      installBcn300Adapter();
+      const base = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((cmd, args) => {
+        if (cmd === "residents") return Promise.resolve([resident]);
+        if (cmd === "resident_configurations") return Promise.resolve([configuration]);
+        if (cmd === "form_team") return formation.promise;
+        if (cmd === "teams") return retrying ? Promise.resolve([current]) : initialTeams.promise;
+        if (cmd === "missions" && retrying) return retriedMissions.promise;
+        return base(cmd, args);
+      });
+      const roster = () => within(screen.getByRole("region", { name: "Teams" }));
+      const admit = () => screen.getByRole("button", { name: "Admit Mission" });
+      const confirm = () => act(async () => {
+        formation.resolve(team);
+        await formation.promise;
+      });
+      const fail = () => act(async () => {
+        initialTeams.reject({ code: "team_unavailable", message: "private rejection" });
+        await initialTeams.promise.catch(() => {});
+      });
+      const confirmed = () => {
+        const card = within(roster().getByRole("article"));
+        expect(card.getByText(team.name)).toBeVisible();
+        expect(card.getByText(team.id)).toBeVisible();
+        expect(card.getByText(resident.displayName)).toBeVisible();
+      };
+      render(<App />);
+      await screen.findByText("No Receipts yet.");
+      await openAlphaFromBriefing(user);
+      expect(roster().getByText("Loading Teams")).toBeVisible();
+      await user.click(roster().getByRole("button", { name: "Form Team" }));
+      await user.type(await screen.findByLabelText("Team name"), team.name);
+      await user.click(screen.getByRole("checkbox", { name: "Northstar — lead" }));
+      await user.click(roster().getByRole("button", { name: "Form Team" }));
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "form_team")).toHaveLength(1);
+      if (order === "before") {
+        await fail();
+        expect(screen.getByText("Beacon could not verify Team state.")).toBeVisible();
+        await confirm();
+      } else {
+        await confirm();
+        expect(roster().getByText(team.name)).toBeVisible();
+        expect(roster().getByText("Checking Team member eligibility…")).toBeVisible();
+        expect(admit()).toBeDisabled();
+        await fail();
+      }
+
+      confirmed();
+      expect(roster().getByRole("alert")).toHaveTextContent("Beacon could not verify Team state.");
+      expect(roster().getByText(/list may be incomplete.*eligibility is unverified/i)).toBeVisible();
+      expect(screen.queryByText(/private rejection/)).toBeNull();
+      expect(roster().queryByRole("status")).toBeNull();
+      expect(admit()).toBeDisabled();
+      await act(async () => expectNoWcagViolations(document.body));
+
+      // Even a fresh Team reply must wait for the Missions half of the retry.
+      const pair = [["teams", { projectId: N15_A }], ["missions", { projectId: N15_A }]];
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "teams" || cmd === "missions")).toEqual(pair);
+      retrying = true;
+      const mark = invokeMock.mock.calls.length;
+      await user.click(roster().getByRole("button", { name: "Retry Teams and Missions" }));
+      confirmed();
+      expect(roster().queryByRole("alert")).toBeNull();
+      expect(roster().getByText("Checking Team member eligibility…")).toBeVisible();
+      expect(roster().queryByText(/needs configuration attention/)).toBeNull();
+      expect(admit()).toBeDisabled();
+      await act(async () => {
+        retriedMissions.resolve([]);
+        await retriedMissions.promise;
+      });
+      confirmed();
+      expect(roster().queryByRole("status")).toBeNull();
+      expect(roster().queryByText(/list may be incomplete/i)).toBeNull();
+      if (order === "before") {
+        expect(admit()).toBeEnabled();
+      } else {
+        expect(roster().getByText(/needs configuration attention/)).toBeVisible();
+        expect(admit()).toBeDisabled();
+      }
+      const ambient = ["session_status", "platform_session_monitor_status", "record_operator_activity"];
+      expect(invokeMock.mock.calls.slice(mark).filter(([cmd]) => !ambient.includes(cmd))).toEqual(pair);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "form_team")).toHaveLength(1);
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "admit_mission")).toBe(false);
+    },
+  );
+
+  it.each([
+    ["teams", "team_unavailable", "Beacon could not verify Team state."],
+    ["missions", "mission_unavailable", "Beacon could not verify Mission state."],
+  ] as const)(
+    "waits for a current reply before declaring the Team roster empty on retry (%s)",
+    async (command, code, failure) => {
+      const user = userEvent.setup();
+      const retry = createDeferred<unknown>();
+      let reads = 0;
+      installBcn300Adapter();
+      const base = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((cmd, args) => {
+        if (cmd === command) {
+          reads += 1;
+          if (reads === 2) return Promise.reject({ code });
+          if (reads === 3) return retry.promise;
+        }
+        return base(cmd, args);
+      });
+      const roster = () => within(screen.getByRole("region", { name: "Teams" }));
+      const empty = "No Teams have been formed for this Project.";
+      render(<App />);
+      await screen.findByText("No Receipts yet.");
+      await openAlphaFromBriefing(user);
+      expect(roster().getByText(empty)).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Briefing" }));
+      await user.click(screen.getByRole("button", { name: "Projects" }));
+      expect(roster().queryByText(empty)).toBeNull();
+      const warning = roster().getByRole("alert");
+      expect(warning).toHaveTextContent(failure);
+      expect(warning).toHaveTextContent(/list may be incomplete.*eligibility is unverified/i);
+      await user.click(roster().getByRole("button", { name: "Retry Teams and Missions" }));
+      expect(reads).toBe(3);
+      expect(roster().queryByText(empty)).toBeNull();
+      expect(roster().getByText("Loading Teams")).toBeVisible();
+      expect(roster().queryByRole("alert")).toBeNull();
+      expect(roster().getByRole("button", { name: "Form Team" })).toBeEnabled();
+      await act(async () => expectNoWcagViolations(document.body));
+      await act(async () => {
+        retry.resolve([]);
+        await retry.promise;
+      });
+      expect(roster().getByText(empty)).toBeVisible();
+      expect(roster().queryByRole("status")).toBeNull();
+    },
+  );
+
+  it("distinguishes identical Team rosters by full ID through a failed recheck", async () => {
+    const user = userEvent.setup();
+    const { team, resident } = projectEditorFixture();
+    const name = "W".repeat(120);
+    const ids = ["abcd1234-abcd-4abc-8abc-123456789abc", "abcd1234-abcd-4abc-8abc-123456789abd"];
+    const rows = ids.map((id) => ({
+      ...team, id, name,
+      members: team.members.map((member) => ({
+        ...member,
+        eligibleNow: false,
+        ineligibilityReasons: ["model_activation_unavailable"] satisfies TeamIneligibilityReason[],
+      })),
+    }));
+    let reads = 0;
+    installBcn300Adapter();
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "residents") return Promise.resolve([resident]);
+      if (cmd === "teams") {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(rows);
+        if (reads === 2) return Promise.reject({ code: "team_unavailable" });
+      }
+      return base(cmd, args);
+    });
+    const roster = () => within(screen.getByRole("region", { name: "Teams" }));
+    const checkIdentities = () => {
+      const cards = roster().getAllByRole("article");
+      expect(cards).toHaveLength(2);
+      cards.forEach((card, index) => {
+        expect(within(card).getByText(name)).toBeVisible();
+        expect(within(card).getByText(ids[index])).toBeVisible();
+        expect(within(card).getByText(resident.displayName)).toBeVisible();
+      });
+    };
+    render(<App />);
+    await screen.findByText("No Receipts yet.");
+    await openAlphaFromBriefing(user);
+    checkIdentities();
+    expect(roster().getAllByText(/needs configuration attention/)).toHaveLength(2);
+    await act(async () => expectNoWcagViolations(document.body));
+    await user.click(screen.getByRole("button", { name: "Briefing" }));
+    await user.click(screen.getByRole("button", { name: "Projects" }));
+    expect(roster().getByRole("alert")).toHaveTextContent(/eligibility is unverified/);
+    checkIdentities();
+    expect(roster().queryByText(/needs configuration attention/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "All Projects" }));
+    await user.click(await screen.findByRole("button", { name: /Bravo Project/i }));
+    expect(await screen.findByRole("heading", { name: "Bravo Project" })).toBeVisible();
+    expect(roster().getByText("No Teams have been formed for this Project.")).toBeVisible();
+    expect(roster().queryByRole("article")).toBeNull();
+    expect(roster().queryByRole("alert")).toBeNull();
+    for (const id of ids) expect(screen.queryByText(id)).toBeNull();
+  });
 
   // A mutation can outlive the view that submitted it. Include the actual Commands here so a
   // suppressed click, invalid fixture or failed Project open cannot make an ownership test pass.
@@ -1444,6 +2184,7 @@ describe("Beacon desktop shell", () => {
     const user = userEvent.setup();
     const { resident, configuration, team, mission } = projectEditorFixture();
     const results = { Team: team, Policy: bcn300Policy(N15_A), Mission: mission, Preparation: [configuration] };
+    let formed = false;
     const reply = createDeferred<unknown>();
     installBcn300Adapter();
     const base = invokeMock.getMockImplementation()!;
@@ -1458,7 +2199,9 @@ describe("Beacon desktop shell", () => {
       ) return Promise.reject({ code: "project_not_found", message: "gone" });
       if (cmd === "residents") return Promise.resolve([resident]);
       if (cmd === "resident_configurations") return Promise.resolve([configuration]);
-      if (cmd === "teams" && work === "Mission" && (args as { projectId: string }).projectId === N15_A) {
+      // A fresh list after confirmed formation includes the new Team. An older
+      // read started before confirmation still returns the pre-formation list.
+      if (cmd === "teams" && (work === "Mission" || formed) && (args as { projectId: string }).projectId === N15_A) {
         return Promise.resolve([team]);
       }
       if (cmd === "mission_publications") return Promise.resolve([]);
@@ -1475,7 +2218,10 @@ describe("Beacon desktop shell", () => {
     const settle = async () => {
       await act(async () => {
         if (timing.endsWith("refusal")) reply.reject({ code, message: "controlled refusal" });
-        else reply.resolve(results[work]);
+        else {
+          formed = work === "Team";
+          reply.resolve(results[work]);
+        }
         await reply.promise.catch(() => {});
       });
     };
@@ -1576,7 +2322,7 @@ describe("Beacon desktop shell", () => {
         const message = {
           Policy: "This Policy changed. Reload the current revision before publishing.",
           Team: "A Resident configuration changed. Reload the Team form before trying again.",
-          Mission: "The Team or a Resident configuration changed. Reload before admitting the Mission.",
+          Mission: "The previous admission was refused because the Team or a Resident configuration changed. Recheck the Mission Team before trying again.",
         }[work];
         expect(screen.getByRole("alert")).toHaveTextContent(message);
         if (work === "Team") {

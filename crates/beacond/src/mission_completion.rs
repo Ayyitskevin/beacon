@@ -187,7 +187,8 @@ pub enum CompletionActor {
 }
 
 /// How the Mission finished. Neither arm is a success verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompletionDisposition {
     /// The Team finished the work and reported per-condition results.
     Concluded,
@@ -197,7 +198,8 @@ pub enum CompletionDisposition {
 }
 
 /// What one declared success condition came to. See the module docs for the fifth and sixth states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConditionOutcome {
     /// Assessed, and it holds.
     Met,

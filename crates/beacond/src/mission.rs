@@ -10,6 +10,8 @@ use crate::project::current_charter_revision;
 use crate::team::load_team_for_mission;
 use crate::{OperatorAccountError, OperatorAccountService, ProjectError, TeamError};
 
+pub(crate) mod lead_requirements;
+
 const MAX_DESIRED_OUTCOME_CHARS: usize = 2_000;
 const MAX_MISSION_ITEMS: usize = 20;
 const MAX_MISSION_ITEM_CHARS: usize = 300;

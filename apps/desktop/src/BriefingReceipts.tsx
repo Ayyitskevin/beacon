@@ -1,4 +1,4 @@
-import { Button, makeStyles, shorthands, tokens } from "@fluentui/react-components";
+import { Button, Field, Input, makeStyles, mergeClasses, shorthands, tokens } from "@fluentui/react-components";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { executionSummaryCopy, preflightOutcomeCopy } from "./preflightOutcomes";
@@ -45,7 +45,11 @@ const useStyles = makeStyles({
   },
   row: {
     display: "grid",
-    gridTemplateColumns: "minmax(0, 1fr) auto",
+    gridTemplateColumns: "minmax(0, 1fr) fit-content(40%)",
+    alignItems: "start",
+    rowGap: tokens.spacingVerticalXS,
+    overflowWrap: "anywhere",
+    "@media (max-width: 880px)": { gridTemplateColumns: "minmax(0, 1fr)" },
     columnGap: tokens.spacingHorizontalM,
     ...shorthands.padding(tokens.spacingVerticalS, 0),
     ...shorthands.borderTop(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
@@ -57,11 +61,45 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForeground2,
     fontSize: tokens.fontSizeBase200,
   },
+  details: {
+    gridColumn: "1 / -1",
+    "& summary": {
+      cursor: "pointer",
+      width: "fit-content",
+      maxWidth: "100%",
+      color: tokens.colorBrandForegroundLink,
+      minHeight: "24px",
+      lineHeight: "24px",
+    },
+  },
+  finder: {
+    marginTop: tokens.spacingVerticalS,
+    "& form": {
+      display: "flex",
+      flexWrap: "wrap",
+      alignItems: "end",
+      gap: tokens.spacingHorizontalS,
+      marginTop: tokens.spacingVerticalXS,
+    },
+  },
+  runField: { width: "min(100%, 42ch)", minWidth: 0 },
+  facts: {
+    display: "grid",
+    gridTemplateColumns: "max-content minmax(0, 1fr)",
+    columnGap: tokens.spacingHorizontalL,
+    rowGap: tokens.spacingVerticalXS,
+    margin: 0,
+    ...shorthands.padding(tokens.spacingVerticalS, tokens.spacingHorizontalM),
+    backgroundColor: tokens.colorNeutralBackground3,
+    ...shorthands.borderRadius(tokens.borderRadiusMedium),
+    "& dt": { fontWeight: tokens.fontWeightSemibold },
+    "& dd": { margin: 0, userSelect: "text", fontFamily: tokens.fontFamilyMonospace },
+    "@media (max-width: 880px)": { gridTemplateColumns: "minmax(0, 1fr)" },
+  },
   identity: {
     fontFamily: tokens.fontFamilyMonospace,
     fontSize: tokens.fontSizeBase200,
     color: tokens.colorNeutralForeground2,
-    whiteSpace: "nowrap",
   },
   truncation: {
     margin: 0,
@@ -79,8 +117,12 @@ const useStyles = makeStyles({
   },
 });
 
-function shortRunId(runId: string): string {
-  return runId.slice(0, 8);
+function runLabel(runId: string, receipts: readonly RecentReceipt[]): string {
+  const prefix = runId.slice(0, 8);
+  const shared = receipts.some(
+    (item) => item.runId !== runId && item.runId.slice(0, 8).toLowerCase() === prefix.toLowerCase(),
+  );
+  return shared ? runId : prefix;
 }
 
 /** One vocabulary per kind, chosen by the tag the daemon sent. A single line
@@ -142,11 +184,16 @@ function describeReading(page: RecentReceiptPage): string {
         ? "1 recent Run is verified but not shown in this view"
         : `${page.runsVerifiedExcludedInWindow} recent Runs are verified but not shown in this view`,
     );
+    clauses.push(
+      page.runsVerifiedExcludedInWindow === 1
+        ? "Its outcome is unknown here"
+        : "Their outcomes are unknown here",
+    );
   }
   // Runs, not Receipts. Whether an older Receipt exists is not something this
   // reading established.
   if (page.moreRunsExist) {
-    clauses.push("Older Runs exist");
+    clauses.push("Older Runs exist", "Their outcomes are unknown here");
   }
   return `${clauses.join(". ")}.`;
 }
@@ -190,14 +237,58 @@ export function BriefingReceipts({
   const styles = useStyles();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
   const [keyboardRefresh, setKeyboardRefresh] = useState(false);
-  const focusedListControlRef = useRef<HTMLElement | null>(null);
+  const focusedControlRef = useRef<HTMLElement | null>(null);
   // No sort here. The daemon defines the order and the adapter refuses a page
   // that is not in it; re-establishing it would put the ordering policy back
   // in the interface, which is what this Query exists to remove.
-  const shown = page ? page.receipts.slice(0, RECENT_RECEIPT_LIMIT) : [];
-  const hidden = page ? Math.max(0, page.receipts.length - shown.length) : 0;
   const showingCurrentPage = !failure && !loading && freshness === "current" && page !== null;
+  // A position belongs to exactly one reading. Forget it on withdrawal, even
+  // if the caller later supplies the same object again.
+  const [position, setPosition] = useState<{
+    page: RecentReceiptPage;
+    offset: number;
+    query?: string;
+    notice?: string;
+    match?: string;
+  } | null>(null);
+  const matchedDetails = useRef<HTMLDetailsElement>(null);
+  const current = showingCurrentPage && position?.page === page;
+  if (position && !current) setPosition(null);
+  const offset = current ? position.offset : 0;
+  const shown = page ? page.receipts.slice(offset, offset + RECENT_RECEIPT_LIMIT) : [];
+  const end = offset + shown.length;
   const showingRows = showingCurrentPage && shown.length > 0;
+
+  const query = current ? position.query ?? "" : "";
+  function findReceipt() {
+    if (!showingRows || disabled || !page) return;
+    const id = query.trim().toLowerCase();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+      setPosition({ page, offset, query, notice: "Enter a full Run ID, including the hyphens." });
+      return;
+    }
+    const matches = page.receipts.filter((row) => row.runId.toLowerCase() === id);
+    if (matches.length !== 1) {
+      const notice = matches.length === 0
+        ? "No Receipt for that Run in this reading. Its outcome is unknown here."
+        : "More than one Receipt matches that Run ID. Its outcome is unknown here.";
+      setPosition({ page, offset, query, notice });
+      return;
+    }
+    const index = page.receipts.indexOf(matches[0]);
+    const start = index - (index % RECENT_RECEIPT_LIMIT);
+    setPosition({ page, offset: start, query, match: matches[0].runId });
+  }
+
+  // Wait for paging to mount the destination. Only a new submission should
+  // reopen the disclosure or take focus, including a repeat on this page.
+  useLayoutEffect(() => {
+    const details = matchedDetails.current;
+    if (!position?.match || !details) return;
+    details.open = true;
+    details.querySelector("summary")?.focus({ preventScroll: true });
+    details.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [position]);
 
   // A full page of Receipts can push the focused button below the window.
   // Follow only a keyboard refresh whose user stayed on that button.
@@ -209,22 +300,34 @@ export function BriefingReceipts({
   }, [showingRows, keyboardRefresh]);
 
   useLayoutEffect(() => {
-    if (showingRows) return;
-    const previousControl = focusedListControlRef.current;
-    focusedListControlRef.current = null;
+    // A replacement page can still have rows after the focused Run disappears.
+    const previousControl = focusedControlRef.current;
+    if (!previousControl || previousControl.isConnected) return;
+    focusedControlRef.current = null;
     if (
-      previousControl !== null &&
-      !previousControl.isConnected &&
       (document.activeElement === document.body || document.activeElement === null) &&
       refreshButtonRef.current !== null &&
       !refreshButtonRef.current.disabled
     ) {
       refreshButtonRef.current.focus();
     }
-  }, [showingRows]);
+  }, [showingRows, page]);
 
   return (
-    <section className={styles.section} aria-labelledby="briefing-receipts-heading">
+    <section
+      className={styles.section}
+      aria-labelledby="briefing-receipts-heading"
+      onFocus={(event) => {
+        if (event.target instanceof HTMLElement) {
+          focusedControlRef.current = event.target;
+        }
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          focusedControlRef.current = null;
+        }
+      }}
+    >
       <h2 id="briefing-receipts-heading" className={styles.heading}>
         Recent Receipts
       </h2>
@@ -253,31 +356,71 @@ export function BriefingReceipts({
         </p>
       ) : (
         <>
-          <ul
-            className={styles.list}
-            aria-label="Recent Receipts"
-            onFocus={(event) => {
-              if (event.target instanceof HTMLElement) {
-                focusedListControlRef.current = event.target;
-              }
-            }}
-            onBlur={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                focusedListControlRef.current = null;
-              }
-            }}
-          >
+          <p className={styles.truncation}>
+            Most recently started Runs first. Ties sort by descending Run ID. Adjacent Runs may be
+            unrelated.
+          </p>
+          {page.receipts.length > RECENT_RECEIPT_LIMIT ? (
+            <div className={styles.actions}>
+              <Button
+                size="small"
+                disabledFocusable={disabled || offset === 0}
+                onClick={() => {
+                  if (!disabled && offset > 0) setPosition({ page, offset: offset - RECENT_RECEIPT_LIMIT });
+                }}
+              >
+                Newer Receipts
+              </Button>
+              <Button
+                size="small"
+                disabledFocusable={disabled || end === page.receipts.length}
+                onClick={() => {
+                  if (!disabled && end < page.receipts.length) setPosition({ page, offset: end });
+                }}
+              >
+                Older Receipts
+              </Button>
+              <span className={styles.body} role="status">
+                {shown.length === 1
+                  ? `Showing Receipt ${end} of ${page.receipts.length} in this reading.`
+                  : `Showing Receipts ${offset + 1}–${end} of ${page.receipts.length} in this reading.`}
+              </span>
+            </div>
+          ) : null}
+          <details className={mergeClasses(styles.details, styles.finder)}>
+            <summary>Find Receipt by Run ID</summary>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                findReceipt();
+              }}
+            >
+              <Field label="Full Run ID" className={styles.runField}>
+                <Input
+                  type="search"
+                  aria-describedby="receipt-search-message"
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={disabled}
+                  value={query}
+                  onChange={(_, data) => setPosition({ page, offset, query: data.value })}
+                />
+              </Field>
+              <Button type="submit" disabled={disabled}>Find Receipt</Button>
+            </form>
+            <div id="receipt-search-message" aria-live="polite" aria-atomic="true" className={styles.body}>
+              {current && position.notice}
+            </div>
+          </details>
+          <ul className={styles.list} aria-label="Recent Receipts">
             {shown.map((receipt) => (
               <li key={receipt.runId} className={styles.row}>
-                <span>
+                <div>
                   <p className={styles.outcome}>{outcomeLine(receipt)}</p>
                   <p className={styles.detail}>
-                    {receipt.projectName} · {renderInstant(receipt.startedAtMs)}
+                    {receipt.projectName} · Started {renderInstant(receipt.startedAtMs)}
                   </p>
-                </span>
-                <span className={styles.identity} title={receipt.runId}>
-                  Run {shortRunId(receipt.runId)}
-                </span>
+                </div>
                 {/* The Project is identified to the caller by the id the Receipt carries, never by
                     the name shown beside it: two Projects may share a display name, and a control
                     that navigated by name would be undetectably wrong for one of them. The
@@ -286,20 +429,39 @@ export function BriefingReceipts({
                 <Button
                   size="small"
                   disabled={disabled}
+                  aria-describedby={`receipt-run-${receipt.runId}`}
                   onClick={() => onOpenProject(receipt.projectId)}
                 >
                   Open {receipt.projectName} Project
                 </Button>
+                <details
+                  className={styles.details}
+                  ref={current && position.match === receipt.runId ? matchedDetails : undefined}
+                >
+                  <summary title={receipt.runId}>
+                    Receipt details ·{" "}
+                    <span className={styles.identity} id={`receipt-run-${receipt.runId}`}>
+                      Run {runLabel(receipt.runId, page.receipts)}
+                    </span>
+                  </summary>
+                  <dl className={styles.facts}>
+                    <dt>Run ID</dt>
+                    <dd>{receipt.runId}</dd>
+                    <dt>Project ID</dt>
+                    <dd>{receipt.projectId}</dd>
+                    <dt>Receipt version</dt>
+                    <dd>{receipt.version}</dd>
+                    <dt>Started (UTC)</dt>
+                    <dd>{renderInstant(receipt.startedAtMs)}</dd>
+                    <dt>Ended (UTC)</dt>
+                    <dd>{renderInstant(receipt.endedAtMs)}</dd>
+                    <dt>Recorded (UTC)</dt>
+                    <dd>{renderInstant(receipt.recordedAtMs)}</dd>
+                  </dl>
+                </details>
               </li>
             ))}
           </ul>
-          {hidden > 0 ? (
-            <p className={styles.truncation}>
-              Showing the {shown.length} most recent of {page.receipts.length} in this reading.
-              Beacon has no full Receipt history view yet, so the rest are recorded but not readable
-              here.
-            </p>
-          ) : null}
         </>
       )}
 

@@ -82,7 +82,7 @@ pub struct PdfProfile {
     pub lang: &'static str,
 }
 
-/// The one profile this version ships.
+/// Original profile, still used for stored derivatives.
 pub const BEACON_OUTCOME_1: PdfProfile = PdfProfile {
     name: "beacon-outcome-1",
     faces: BEACON_OUTCOME_1_FACES,
@@ -93,6 +93,14 @@ pub const BEACON_OUTCOME_1: PdfProfile = PdfProfile {
     body_pt: 10,
     mono_pt: 9,
     lang: "en",
+};
+
+/// Opt-in record layout. The profile name pins the layout as well as the PDF Creator.
+/// Keep the original font sizes and leave enough room for a tagged SHA-256 value.
+pub const BEACON_OUTCOME_2: PdfProfile = PdfProfile {
+    name: "beacon-outcome-2",
+    margin_mm: 14,
+    ..BEACON_OUTCOME_1
 };
 
 /// Why a document could not be rendered.
@@ -271,8 +279,24 @@ pub fn render_pdf(
     profile: &PdfProfile,
 ) -> Result<Vec<u8>, PdfRefusal> {
     let markdown = std::str::from_utf8(markdown_bytes).map_err(|_| PdfRefusal::NotUtf8)?;
-    let body = outcome_typst::to_typst(renderer_version, markdown)?;
-    let world = BeaconWorld::new(format!("{}{body}", preamble(profile)), profile.faces)?;
+    let mut source = preamble(profile);
+    if profile.name == BEACON_OUTCOME_2.name {
+        source.push_str(
+            r##"#set text(fill: rgb("#192e37"))
+#show heading: set text(fill: rgb("#10554f"))
+#set table(inset: (x: 4pt, y: 3pt), stroke: 0.45pt + rgb("#96adb1"),
+    fill: (x, y) => if x == 0 { rgb("#edf4f3") })
+"##,
+        );
+        source.push_str(&outcome_typst::translate(
+            renderer_version,
+            markdown,
+            outcome_typst::TableLayout::Records,
+        )?);
+    } else {
+        source.push_str(&outcome_typst::to_typst(renderer_version, markdown)?);
+    }
+    let world = BeaconWorld::new(source, profile.faces)?;
 
     let compiled = typst::compile::<PagedDocument>(&world);
     let document = compiled

@@ -41,7 +41,7 @@ it("renders the selected Rust store-backed preview and only issues reads", async
   ).toBeVisible();
   expect(
     screen.getByText(
-      "This reflects this Workspace’s local store at that read only, not continuous monitoring or another store; Beacon cannot prove whether this candidate was shared, sent, or reviewed outside Beacon.",
+      "This snapshot covers this Workspace only. Beacon cannot tell whether anyone later sent a request or shared or reviewed the candidate outside Beacon.",
     ),
   ).toBeVisible();
   expect(screen.queryByRole("button", { name: /send|request review|submit/i })).not.toBeInTheDocument();
@@ -488,7 +488,7 @@ it("renders ordinary sending unavailability alongside unavailable history when o
   ).toBeVisible();
   expect(
     screen.getByText(
-      "Prior review request history for this candidate is unavailable in this preview because this Workspace store contains unverified request or model-invocation records for this Mission.",
+      "Prior review request history for this candidate is unavailable in this preview because local Mission or Project records cannot establish what happened to this candidate.",
     ),
   ).toBeVisible();
   expect(
@@ -565,5 +565,226 @@ it("scopes discovery evidence-refusal reassurance to this preview with no histor
   ).toBeVisible();
   expect(screen.queryByText(/No review was requested/i)).not.toBeInTheDocument();
   expect(screen.queryByText(/no review requests are recorded/i)).not.toBeInTheDocument();
+  await expectNoWcag22Violations(container);
+});
+
+it("explains the first missing authority even without a recorded reviewer", async () => {
+  native.mockResolvedValueOnce({ ...fixture.discovery.response, reviewers: [] });
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  const reason = await screen.findByRole("group", { name: "Why review is unavailable" });
+  expect(reason).toHaveTextContent("Request and disclosure authority");
+  expect(reason).toHaveTextContent("missing");
+  expect(reason).toHaveTextContent("This preview reports no Evaluation verdict.");
+  expect(screen.getByText("This Mission has no recorded non-author reviewers.")).toBeVisible();
+  const source = fixture.discovery.response;
+  expect(screen.getByText(source.rubric.digest.value)).toBeVisible();
+  expect(screen.getByText(source.evidenceDigest.value)).toBeVisible();
+  await user.click(screen.getByText("Candidate evidence (6 records)"));
+  expect(screen.getByText("Mission impact classification")).toBeVisible();
+  expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+  expect(native).toHaveBeenCalledExactlyOnceWith("review_preview", fixture.discovery.request);
+});
+
+it("keeps a gap-free record distinct from eligibility, authority and evidence of work", async () => {
+  const clean = { ...fixture.selected.response.reviewers[0], gaps: [] };
+  native.mockResolvedValueOnce(fixture.discovery.response).mockResolvedValueOnce({
+    ...fixture.selected.response,
+    reviewers: [clean],
+    evidence: [...fixture.selected.response.evidence].reverse(),
+  });
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  await user.click(await screen.findByRole("radio", { name: reviewerName }));
+  expect(await screen.findByText("No gaps were found in the records checked.")).toBeVisible();
+  expect(screen.getByText("Current eligibility has not been measured.")).toBeVisible();
+  expect(screen.getByRole("group", { name: "Why review is unavailable" })).toHaveTextContent("missing");
+  expect(screen.getByText(/Provider identity and reachability remain unchecked/)).toBeVisible();
+  await user.click(screen.getByText("What would show that a reviewer acted?"));
+  expect(screen.getByText(/Run, Invocation and Receipt/)).toBeVisible();
+  expect(screen.getByText(/findings and any dissent/)).toBeVisible();
+  await user.click(screen.getByText("Selected local evidence (6 records)"));
+  const policy = fixture.selected.response.evidence.find((r) => r.kind === "policy")!;
+  expect(screen.getByText("Mission impact classification").closest("li")).toHaveTextContent(policy.sha256);
+  expect(screen.queryByRole("button", { name: /send|request review|submit/i })).not.toBeInTheDocument();
+  expect(native).toHaveBeenCalledTimes(2);
+});
+
+it("retires discovery history through a failed reviewer read, retry and clearing", async () => {
+  native.mockResolvedValueOnce(fixture.discovery.response)
+    .mockRejectedValueOnce({ code: "local_request_failed" })
+    .mockResolvedValueOnce({ ...fixture.selected.response, requestHistory: "history_unavailable" });
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  expect(await screen.findByText(/no review requests are recorded/)).toBeVisible();
+  const discoveryDigest = fixture.discovery.response.evidenceDigest.value;
+  expect(screen.getByText(discoveryDigest)).toBeVisible();
+  await user.click(screen.getByRole("radio", { name: reviewerName }));
+  expect(screen.queryByText(discoveryDigest)).not.toBeInTheDocument();
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  expect(screen.getByText(/Prior review request history could not be checked/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Retry review preview" }));
+  expect(await screen.findByText(/history for this candidate is unavailable/)).toBeVisible();
+  expect(screen.getByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
+  expect(screen.queryByText(discoveryDigest)).not.toBeInTheDocument();
+  expect(screen.queryByText(/ordinary Beacon installation/)).not.toBeInTheDocument();
+  await user.click(screen.getByRole("radio", { name: "No reviewer selected" }));
+  expect(screen.getByText(/reopen this preview to check request history/i)).toBeVisible();
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  expect(native).toHaveBeenCalledTimes(3);
+});
+
+it("keeps only the latest same-name reviewer's gaps, configuration and history", async () => {
+  const first = fixture.selected.response.reviewers[0];
+  const second = {
+    ...first,
+    residentId: "cc74954d-cc9a-4e54-a675-e66ceab49681",
+    currentConfigurationId: "ca2a8486-4829-4a4c-a4e7-2b06167b3918",
+    gaps: ["configuration_changed", "activation_inactive"],
+  };
+  let finishFirst!: (reply: unknown) => void;
+  native.mockResolvedValueOnce({ ...fixture.discovery.response, reviewers: [first, second] })
+    .mockReturnValueOnce(new Promise((resolve) => { finishFirst = resolve; }))
+    .mockResolvedValueOnce({
+      ...fixture.selected.response,
+      prospectiveReviewerId: second.residentId,
+      reviewers: [first, second],
+      requestHistory: "history_unavailable_sending_unavailable",
+    });
+  const user = userEvent.setup();
+  render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  await user.click(await screen.findByRole("radio", { name: reviewerName }));
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  await user.keyboard("{ArrowDown}");
+  expect(await screen.findByText(second.currentConfigurationId)).toBeVisible();
+  await act(async () => finishFirst(fixture.selected.response));
+  expect(screen.getByRole("radio", { name: new RegExp(second.residentId) })).toBeChecked();
+  expect(screen.getByText(/current configuration differs/)).toBeVisible();
+  expect(screen.getByText(/recorded model activation is inactive/)).toBeVisible();
+  expect(screen.queryByText(/lacks the Evaluation capability/)).not.toBeInTheDocument();
+  expect(screen.getByText(/local Mission or Project records/)).toBeVisible();
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  expect(native).toHaveBeenLastCalledWith("review_preview", { ...fixture.selected.request, reviewerId: second.residentId });
+});
+
+it("refreshes only the selected reviewer by keyboard and retires all superseded evidence immediately", async () => {
+  const previous = fixture.selected.response;
+  const updated = {
+    ...previous.reviewers[0],
+    currentConfigurationId: "ca2a8486-4829-4a4c-a4e7-2b06167b3918",
+    gaps: ["configuration_changed", "activation_inactive"],
+  };
+  let finish!: (reply: unknown) => void;
+  native.mockResolvedValueOnce(fixture.discovery.response)
+    .mockResolvedValueOnce(previous)
+    .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const user = userEvent.setup();
+  const { container } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  const reviewer = await screen.findByRole("radio", { name: reviewerName });
+  expect(screen.queryByRole("button", { name: "Refresh reviewer evidence" })).not.toBeInTheDocument();
+  await user.click(reviewer);
+  expect(await screen.findByText(/lacks the Evaluation capability/)).toBeVisible();
+  expect(screen.getByText(/no review requests are recorded/)).toBeVisible();
+  const refresh = screen.getByRole("button", { name: "Refresh reviewer evidence" });
+  await user.tab();
+  expect(refresh).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(refresh).toHaveFocus();
+  expect(refresh).toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByRole("status")).toHaveTextContent("Checking local review evidence");
+  expect(screen.queryByText(previous.evidenceDigest.value)).not.toBeInTheDocument();
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  expect(screen.queryByText("Current reviewer configuration")).not.toBeInTheDocument();
+  expect(screen.queryByText(/lacks the Evaluation capability/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/recorded gap/)).not.toBeInTheDocument();
+  expect(screen.getByText("The review packet is withheld.")).toBeVisible();
+  await user.keyboard("{Enter}");
+  refresh.click();
+  expect(native.mock.calls).toEqual([
+    ["review_preview", fixture.discovery.request],
+    ["review_preview", fixture.selected.request],
+    ["review_preview", fixture.selected.request],
+  ]);
+  await act(async () => finish({
+    ...previous,
+    reviewers: [updated],
+    evidenceDigest: { ...previous.evidenceDigest, value: "b".repeat(64) },
+    requestHistory: "history_unavailable",
+  }));
+  expect(refresh).toHaveFocus();
+  expect(refresh).not.toHaveAttribute("aria-disabled", "true");
+  expect(reviewer).toBeChecked();
+  expect(screen.getByRole("status")).toHaveTextContent("2 recorded gaps");
+  expect(screen.getByText(updated.currentConfigurationId)).toBeVisible();
+  expect(screen.getByText(updated.admittedConfigurationId)).toBeVisible();
+  expect(screen.getByText(/current configuration differs/)).toBeVisible();
+  expect(screen.getByText("b".repeat(64))).toBeVisible();
+  expect(screen.getByText(/history for this candidate is unavailable/)).toBeVisible();
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  expect(screen.getByText("Current eligibility has not been measured.")).toBeVisible();
+  expect(native).toHaveBeenCalledTimes(3);
+  await expectNoWcag22Violations(container);
+});
+
+it("keeps failed reviewer refreshes unknown and rejects a reply to a different request before recovery", async () => {
+  native.mockResolvedValueOnce(fixture.discovery.response)
+    .mockResolvedValueOnce(fixture.selected.response)
+    .mockRejectedValueOnce({ code: "local_request_failed" })
+    .mockResolvedValueOnce(fixture.discovery.response)
+    .mockResolvedValueOnce(fixture.selected.response);
+  const user = userEvent.setup();
+  const { container } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  const reviewer = await screen.findByRole("radio", { name: reviewerName });
+  await user.click(reviewer);
+  expect(await screen.findByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Refresh reviewer evidence" }));
+  expect(await screen.findByText(/verification outcome is unknown/)).toBeVisible();
+  expect(screen.queryByText(fixture.selected.response.evidenceDigest.value)).not.toBeInTheDocument();
+  expect(screen.queryByText(/recorded gap/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Retry review preview" })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByText(fixture.discovery.response.evidenceDigest.value)).not.toBeInTheDocument();
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  expect(screen.queryByText("Current reviewer configuration")).not.toBeInTheDocument();
+  expect(reviewer).toBeChecked();
+  await user.click(screen.getByRole("button", { name: "Retry review preview" }));
+  expect(await screen.findByText(fixture.selected.response.evidenceDigest.value)).toBeVisible();
+  expect(native.mock.calls.slice(1)).toEqual(Array(4).fill(["review_preview", fixture.selected.request]));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  await expectNoWcag22Violations(container);
+});
+
+it("ignores a late reviewer refresh after clearing and reselecting the same Resident", async () => {
+  let finish!: (reply: unknown) => void;
+  native.mockResolvedValueOnce(fixture.discovery.response)
+    .mockResolvedValueOnce(fixture.selected.response)
+    .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+    .mockResolvedValueOnce({ ...fixture.selected.response, requestHistory: "history_unavailable" });
+  const user = userEvent.setup();
+  const { container } = render(<ReviewPreview candidate={held} />);
+  await user.click(screen.getByRole("button", { name: "Preview independent review" }));
+  const reviewer = await screen.findByRole("radio", { name: reviewerName });
+  await user.click(reviewer);
+  expect(await screen.findByText(/lacks the Evaluation capability/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Refresh reviewer evidence" }));
+  await user.click(screen.getByRole("radio", { name: "No reviewer selected" }));
+  expect(screen.getByText(/reopen this preview to check request history/i)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Refresh reviewer evidence" })).not.toBeInTheDocument();
+  await user.click(reviewer);
+  expect(await screen.findByText(/history for this candidate is unavailable/)).toBeVisible();
+  await act(async () => finish(fixture.selected.response));
+  expect(reviewer).toHaveFocus();
+  expect(screen.getByText(/history for this candidate is unavailable/)).toBeVisible();
+  expect(screen.queryByText(/no review requests are recorded/)).not.toBeInTheDocument();
+  expect(native).toHaveBeenCalledTimes(4);
   await expectNoWcag22Violations(container);
 });

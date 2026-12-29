@@ -1,9 +1,11 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
-import { expectNoWcagViolations } from "./test/axe";
+import { loadProject } from "./session";
+import { useProjectPortfolio } from "./useProjectPortfolio";
+import { expectNoWcag22Violations, expectNoWcagViolations } from "./test/axe";
 import {
   invokeMock,
   acceptedOrganization,
@@ -20,7 +22,13 @@ import {
   N15_B,
   N15_A_COMMAND,
   N15_B_COMMAND,
+  RECOVERY_GAMMA,
+  RECOVERY_DELTA,
+  RECOVERY_ABSENT,
   createDeferred,
+  fillAndSubmitProjectComposer,
+  linkLifecycleSampleAvailable,
+  makeProjectSummary,
   installN16ProjectAdapter,
   installBcn300Adapter,
   openAlphaFromBriefing,
@@ -31,6 +39,119 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 describe("Beacon desktop shell", () => {
   resetDesktopBetweenTests();
+
+  it.each(["loaded", "queued"] as const)(
+    "keeps Project creation time and ID order when replies arrive in reverse (%s)",
+    async (phase) => {
+      const user = userEvent.setup();
+      const listed = Object.freeze([
+        Object.freeze(makeProjectSummary(N15_A, "Zulu")),
+        Object.freeze(makeProjectSummary(RECOVERY_DELTA, "Delta")),
+      ]);
+      const list = createDeferred<unknown>();
+      const earlier = createDeferred<unknown>();
+      const submissions: string[] = [];
+      installN16ProjectAdapter();
+      const base = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation((command, args) => {
+        if (command === "sample_project_status") return Promise.resolve(linkLifecycleSampleAvailable);
+        if (command === "projects") return phase === "loaded" ? Promise.resolve(listed) : list.promise;
+        if (command === "create_project") {
+          const { name } = (args as { draft: { name: string } }).draft;
+          submissions.push(name);
+          return name === "Earlier" ? earlier.promise : Promise.resolve(n15Project(N15_B, name));
+        }
+        return base(command, args);
+      });
+
+      const { container } = render(<App />);
+      const click = async (name: string) => user.click(await screen.findByRole("button", { name }));
+      await screen.findByRole("heading", { name: "Briefing" });
+      await click("Projects");
+      if (phase === "loaded") await screen.findByLabelText("Project portfolio");
+      else await screen.findByText("Loading Projects");
+      await click("Create Project");
+      await fillAndSubmitProjectComposer(user, "Earlier");
+      await click("Briefing");
+      await click("Projects");
+      await click("Create Project");
+      await fillAndSubmitProjectComposer(user, "Amber");
+      expect(submissions).toEqual(["Earlier", "Amber"]);
+      await screen.findByRole("heading", { name: "Amber" });
+      await act(async () => {
+        earlier.resolve({ ...n15Project(RECOVERY_GAMMA, "Earlier"), createdAtMs: 122 });
+        await earlier.promise;
+      });
+      expect(screen.getByRole("heading", { name: "Amber" })).toBeVisible();
+      await click("All Projects");
+      if (phase === "queued") {
+        expect(screen.getByText("Loading Projects")).toBeVisible();
+        expect(screen.queryByLabelText("Project portfolio")).toBeNull();
+        await act(async () => {
+          list.resolve(listed);
+          await list.promise;
+        });
+      }
+
+      const portfolio = await screen.findByLabelText("Project portfolio");
+      const reads = invokeMock.mock.calls.filter(([cmd]) => cmd === "projects");
+      expect(reads).toHaveLength(phase === "loaded" ? 1 : 2);
+      // Zulu, Amber and Delta share a millisecond. Their IDs begin with 6, 7 and 9.
+      expect(within(portfolio).getAllByRole("button").map((row) => row.textContent)).toEqual([
+        expect.stringContaining("Zulu"),
+        expect.stringContaining("Amber"),
+        expect.stringContaining("Delta"),
+        expect.stringContaining("Earlier"),
+      ]);
+      await act(async () => expectNoWcag22Violations(container));
+    },
+    15000,
+  );
+
+  it("keeps queued creations in full ID order and only advances listed or created Projects", async () => {
+    const { workspaceId } = acceptedOrganization;
+    const verified = { current: workspaceId };
+    const alpha = Object.freeze(makeProjectSummary(N15_A, "Alpha Project"));
+    const bravo = Object.freeze({ ...makeProjectSummary(N15_B, "Bravo Project"), charterRevision: 3 });
+    const listed = Object.freeze([alpha, bravo]);
+    const before = makeProjectSummary("66666666-6666-4666-8666-666666666665", "Before");
+    const after = Object.freeze(makeProjectSummary("66666666-6666-4666-8666-666666666667", "After"));
+    const newest = { ...makeProjectSummary(RECOVERY_DELTA, "Newest"), createdAtMs: 125 };
+    const list = createDeferred<unknown>();
+    invokeMock.mockReturnValueOnce(list.promise);
+    const { result } = renderHook(() => useProjectPortfolio(workspaceId, verified));
+
+    // Only the revision and profile may advance, even with conflicting detail fields.
+    const update = alphaCharterRev2();
+    invokeMock.mockResolvedValueOnce({
+      ...update,
+      name: "Different name",
+      createdAtMs: 124,
+      charter: { ...update.charter, autonomyProfile: "observe" },
+    });
+    const revision = await loadProject(N15_A);
+    act(() => {
+      result.current.created(workspaceId, after);
+      result.current.created(workspaceId, before);
+      result.current.created(workspaceId, newest);
+      result.current.created(workspaceId, makeProjectSummary(N15_B, "Bravo Project"));
+      result.current.revised(workspaceId, revision);
+      result.current.revised(workspaceId, { ...revision, id: after.id });
+      result.current.revised(workspaceId, { ...revision, id: RECOVERY_ABSENT });
+    });
+    expect(result.current.projects).toBeNull();
+    await act(async () => {
+      list.resolve(listed);
+      await list.promise;
+    });
+    expect(result.current.projects).toEqual([
+      newest,
+      before,
+      { ...alpha, charterRevision: 2, autonomyProfile: "observe" },
+      { ...after, charterRevision: 2, autonomyProfile: "observe" },
+      bravo,
+    ]);
+  });
 
   it.each(["before", "after"] as const)(
     "keeps a Repository refusal as Project feedback when it arrives %s Team opens",

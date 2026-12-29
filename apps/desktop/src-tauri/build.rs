@@ -42,6 +42,8 @@ const COMMANDS: &[&str] = &[
     "form_team",
     "missions",
     "mission",
+    "get_mission_lead_requirements",
+    "inspect_mission_lead_evidence",
     "get_mission_completion",
     "preview_mission_completion",
     "record_mission_completion",

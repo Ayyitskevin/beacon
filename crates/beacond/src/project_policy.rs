@@ -830,6 +830,72 @@ pub(crate) fn verified_latest_policy_citation(
     workspace_id: Uuid,
     project_id: Uuid,
 ) -> Result<Option<(u32, u32)>, ProjectPolicyError> {
+    Ok(
+        verified_latest_stored_policy(connection, workspace_id, project_id)?
+            .map(|p| (p.revision, p.charter_revision)),
+    )
+}
+
+/// A caller displaying requirements needs the verified rule itself. Keep the additional
+/// history and size checks local to this read. Historical citations retain their own contract.
+pub(crate) fn verified_lead_policy_within(
+    connection: &Connection,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    current_charter_revision: u32,
+) -> Result<Option<ProjectPolicy>, ProjectPolicyError> {
+    let within_limits: bool = connection.query_row(
+        "SELECT
+            (SELECT count(*) <= 256 AND coalesce(max(
+                length(CAST(required_capabilities_json AS BLOB)) > 65536 OR
+                length(CAST(track_record_requirements_json AS BLOB)) > 65536), 0) = 0
+             FROM project_policy_revisions WHERE workspace_id = ?1 AND project_id = ?2)
+            AND
+            (SELECT count(*) <= 10000 AND coalesce(max(length(CAST(payload_json AS BLOB))), 0) <= 65536
+             FROM events WHERE workspace_id = ?1 AND kind = 'project.policy_published')",
+        params![workspace_id.to_string(), project_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if !within_limits {
+        return Err(ProjectPolicyError::InvalidStore);
+    }
+    // Historical counts use scalar lookups. First require a single typed
+    // owner key, since JSON true also extracts as 1 and a scalar lookup
+    // cannot distinguish repeated fields. The owner checks the revision
+    // range, continuity and matching rows below.
+    let invalid_reference: bool = connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM events AS e
+             WHERE e.workspace_id=?1 AND e.kind='project.policy_published'
+               AND json_extract(e.payload_json, '$.policy.projectId')=?2
+               AND (SELECT count(*) <> 3
+                        OR count(*) FILTER (WHERE key='workspaceId' AND atom=?1) <> 1
+                        OR count(*) FILTER (WHERE key='projectId' AND atom=?2) <> 1
+                        OR count(*) FILTER (WHERE key='revision' AND type='integer') <> 1
+                    FROM json_each(e.payload_json, '$.policy')
+                    WHERE key IN ('workspaceId', 'projectId', 'revision')))",
+        params![workspace_id.to_string(), project_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if invalid_reference {
+        return Err(ProjectPolicyError::InvalidStore);
+    }
+    verify_one_project_policy(connection, workspace_id, project_id)?;
+    verified_latest_stored_policy(connection, workspace_id, project_id)?
+        .map(|policy| {
+            if policy.charter_revision > current_charter_revision {
+                return Err(ProjectPolicyError::InvalidStore);
+            }
+            render_policy(policy, current_charter_revision, true)
+        })
+        .transpose()
+}
+
+fn verified_latest_stored_policy(
+    connection: &Connection,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> Result<Option<StoredProjectPolicy>, ProjectPolicyError> {
     // BOTH directions, and both BEFORE either state judgment. Measured: without the Event->row
     // half, deleting every Policy row answered `Ok(None)` -- "this Project has never published a
     // Policy" -- while two `project.policy_published` Events sat in the log, and deleting only the
@@ -904,7 +970,7 @@ pub(crate) fn verified_latest_policy_citation(
         nonnegative_u64(*occurred_at_ms)?,
         payload_json,
     )?;
-    Ok(Some((policy.revision, policy.charter_revision)))
+    Ok(Some(policy))
 }
 
 pub(crate) fn verify_project_policy_event(

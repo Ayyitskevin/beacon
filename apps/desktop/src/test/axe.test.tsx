@@ -136,6 +136,7 @@ it("every surface test file runs the WCAG bar", () => {
     "AstraC4Recovery.test.tsx",
     "AstraC4Unmount.test.tsx",
     "BriefingReceipts.test.tsx",
+    "DeclaredCommand.test.tsx",
     "MissionCandidateRecall.test.tsx",
     "MissionClassification.test.tsx",
     "MissionCompletion.test.tsx",
@@ -145,6 +146,7 @@ it("every surface test file runs the WCAG bar", () => {
     "OutcomeCandidateDocument.test.tsx",
     "PreparedCandidateJourney.test.tsx",
     "ProjectMissions.test.tsx",
+    "ResidentConfigurations.test.tsx",
     "ReviewPreview.test.tsx",
     "SampleProject.test.tsx",
   ]);

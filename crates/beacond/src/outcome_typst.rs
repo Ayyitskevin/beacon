@@ -234,6 +234,20 @@ fn is_delimiter_row(row: &str) -> bool {
 /// The body carries no page setup: the profile owns that, and a document that could set its own
 /// geometry would be a second place the rendered bytes are decided.
 pub fn to_typst(renderer_version: &str, markdown: &str) -> Result<String, TypstRefusal> {
+    translate(renderer_version, markdown, TableLayout::Columns)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableLayout {
+    Columns,
+    Records,
+}
+
+pub(crate) fn translate(
+    renderer_version: &str,
+    markdown: &str,
+    layout: TableLayout,
+) -> Result<String, TypstRefusal> {
     if renderer_version != READS_RENDERER_VERSION {
         return Err(TypstRefusal::UnknownRendererVersion(
             renderer_version.to_owned(),
@@ -260,7 +274,11 @@ pub fn to_typst(renderer_version: &str, markdown: &str) -> Result<String, TypstR
         }
     }
     if !front.is_empty() {
-        out.push_str("#table(columns: 2,\n");
+        out.push_str(match layout {
+            TableLayout::Columns => "#table(columns: 2,\n",
+            // The longest front-matter key and a 64-digit digest must both fit.
+            TableLayout::Records => "#table(columns: (29%, 71%),\n",
+        });
         for (key, value) in &front {
             out.push_str(&format!(
                 "  [#raw({})], [#raw({})],\n",
@@ -288,7 +306,7 @@ pub fn to_typst(renderer_version: &str, markdown: &str) -> Result<String, TypstR
             continue;
         }
         if line.starts_with("```") {
-            flush_table(&mut table, &mut out);
+            flush_table(&mut table, &mut out, layout);
             fence = Some(Vec::new());
             continue;
         }
@@ -311,7 +329,7 @@ pub fn to_typst(renderer_version: &str, markdown: &str) -> Result<String, TypstR
             table.push(row);
             continue;
         }
-        flush_table(&mut table, &mut out);
+        flush_table(&mut table, &mut out, layout);
 
         if line.starts_with("#### ") {
             return Err(TypstRefusal::HeadingTooDeep(line.to_owned()));
@@ -338,19 +356,37 @@ pub fn to_typst(renderer_version: &str, markdown: &str) -> Result<String, TypstR
             out.push_str(&format!("#par[{}]\n\n", inline(line, true, line)?));
         }
     }
-    flush_table(&mut table, &mut out);
+    flush_table(&mut table, &mut out, layout);
     if fence.is_some() {
         return Err(TypstRefusal::UnclosedCodeFence);
     }
     Ok(out)
 }
 
-fn flush_table(table: &mut Vec<Vec<String>>, out: &mut String) {
+fn flush_table(table: &mut Vec<Vec<String>>, out: &mut String, layout: TableLayout) {
     if table.is_empty() {
         return;
     }
     let columns = table[0].len();
-    out.push_str(&format!("#table(columns: {columns},\n"));
+    const RECORD: &str = "#table(columns: (22%, 78%),\n";
+    if layout == TableLayout::Records && columns > 2 && table.len() > 1 {
+        // Every cell is already escaped and every row has the header's width. Give each
+        // object its own labeled record so adjacent machine identities never share a line.
+        for row in &table[1..] {
+            out.push_str(RECORD);
+            for (label, value) in table[0].iter().zip(row) {
+                out.push_str(&format!("  {label}, {value},\n"));
+            }
+            out.push_str(")\n\n");
+        }
+        table.clear();
+        return;
+    }
+    if layout == TableLayout::Records && columns == 2 {
+        out.push_str(RECORD);
+    } else {
+        out.push_str(&format!("#table(columns: {columns},\n"));
+    }
     for row in table.iter() {
         out.push_str("  ");
         out.push_str(&row.join(", "));

@@ -1059,3 +1059,105 @@ it("C7.FIND.CLEAR_RESTORES_FOCUS_TO_INPUT: keyboard and pointer Clear find keep 
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
   }
 });
+
+const sections = [
+  "1. Mission and completion identity",
+  "2. Success conditions",
+  "3. Delivered Artifacts",
+  "4. Evaluations and cited support",
+  "5. Actual spend and coverage",
+  "6. Unfinished work",
+  "7. Uncertainty",
+  "8. Rulings and Proposal lineage",
+  "9. Linked Receipts",
+  "10. Verification appendix",
+];
+
+it("offers the ten stored sections in order, then focuses the exact heading without another read", async () => {
+  const user = userEvent.setup();
+  const doc = sections.map((name) => `## ${name}\n\nDetails <literal>.\n`).join("\n");
+  invokeMock.mockResolvedValue(reply(doc));
+  const { container } = render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+  expect(screen.queryByText("Find a section")).toBeNull();
+  await view(user);
+  const menu = await screen.findByText("Find a section");
+  const find = screen.getByLabelText("Find in candidate document");
+  await user.type(find, "Details{Enter}");
+  await user.click(menu);
+  const buttons = screen.getAllByRole("button").filter((button) => menu.parentElement?.contains(button));
+  expect(buttons.map((button) => button.textContent)).toEqual(sections);
+  await expectNoWcag22Violations(container);
+  buttons[9].focus();
+  await user.keyboard("{Enter}");
+  expect(find).toHaveFocus();
+  expect(menu.parentElement).not.toHaveAttribute("open");
+  expect(find).toHaveValue("## 10. Verification appendix");
+  const pre = screen.getByLabelText("Stored candidate text");
+  const current = () => pre.querySelector('mark[data-match-state="current"]');
+  expect(current()?.textContent).toBe("## 10. Verification appendix");
+  expect(pre.textContent).toBe(doc);
+  expect(pre.querySelector("literal")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  await user.keyboard("{Escape}");
+  expect(find).toHaveValue("");
+  await user.keyboard("details{Enter}");
+  expect(screen.getByRole("status")).toHaveTextContent("2 of 10");
+  expect(invokeMock).toHaveBeenCalledOnce();
+});
+
+it("does not promote duplicate, lookalike, partial or arbitrary lines into section controls", async () => {
+  const user = userEvent.setup();
+  const doc = [
+    "## 1. Mission and completion identity",
+    "## 2. Success conditions", "## 2. Success conditions",
+    "### 3. Delivered Artifacts", "## 4. evaluations and cited support",
+    "## 5. Actual spend and coverage extra", " ## 6. Unfinished work",
+    "## 7. Uncertainty\r", "## 8. Rulings and Proposal lineage ",
+    "See ## 9. Linked Receipts", "## 10. <a>Verification appendix</a>",
+    "## 11. Extra heading",
+  ].join("\n");
+  invokeMock.mockResolvedValue(reply(doc));
+  render(<OutcomeCandidateDocument receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+  await view(user);
+  await user.click(await screen.findByText("Find a section"));
+  expect(screen.getAllByRole("button", { name: /^\d+\./ })).toHaveLength(1);
+  expect(screen.getByRole("button", { name: sections[0] })).toBeVisible();
+  expect(screen.getByLabelText("Stored candidate text").textContent).toBe(doc);
+  invokeMock.mockRejectedValueOnce({ code: "outcome_candidate_unavailable" });
+  await view(user);
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByText("Find a section")).toBeNull();
+  expect(screen.queryByLabelText("Stored candidate text")).toBeNull();
+});
+
+it("finds the exact comparison heading beyond the manual cap and repeats after scrolling away", async () => {
+  const user = userEvent.setup();
+  const title = "## 10. Verification appendix";
+  const doc = `İ\n${("Mention " + title + " only\n").repeat(1_001)}${title}`;
+  invokeMock.mockResolvedValue(reply(doc));
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+  const scroll = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+  try {
+    render(<OutcomeCandidateDocument comparison receipt={held({ candidateContentBytes: byteLength(doc) })} />);
+    await user.click(screen.getByRole("button", { name: "View comparison document" }));
+    const menu = await screen.findByText("Find a comparison section");
+    const pre = screen.getByLabelText("Stored comparison text");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await user.click(menu);
+      scroll.mockClear();
+      await user.click(screen.getByRole("button", { name: "10. Verification appendix in comparison document" }));
+      expect(screen.getByLabelText("Find in comparison document")).toHaveFocus();
+      expect(pre.textContent).toBe(doc);
+      const mark = pre.querySelector("mark");
+      expect(pre.querySelectorAll("mark")).toHaveLength(1);
+      expect(mark?.textContent).toBe(title);
+      expect(mark?.nextSibling).toBeNull();
+      expect(scroll.mock.contexts).toContain(mark);
+    }
+    expect(invokeMock).toHaveBeenCalledOnce();
+  } finally {
+    if (original) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+});

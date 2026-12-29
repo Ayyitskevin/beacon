@@ -44,11 +44,24 @@ The [blueprint](docs/BLUEPRINT.md) defines the full product; the
 This is a scoped overview, not a complete inventory. See the
 [repository contract](AGENTS.md), [implementation records](docs/implementation/), and
 [AppImage first-launch evidence](docs/implementation/phase-1-appimage-first-launch.md).
+
+In **Team Lead requirements**, inspect evidence for a Resident and a source Mission. Choose
+**Jump to source Mission** to read the original Mission card, even if other Missions share its
+desired outcome. **Return to comparison** takes you back to the open result. Changing the
+comparison clears that return. Visiting the card gives no qualification credit.
+
 To reopen a prepared Outcome candidate after restarting Beacon, unlock your Workspace, open its Project,
 and find the Mission. Under **Prepared candidates**, select the preparation you want and choose
 **View candidate document**. Opening the stored document is read-only.
 
-From that document, choose **Preview independent review**, then select a prospective reviewer.
+If another candidate is on the same page, choose **Compare with selection** to compare the records.
+Choose **View comparison document** to read its stored text. Each document has its own Find controls.
+Use **Find a section** or **Find a comparison section** to replace that document’s search with an
+exact section heading. Edit the search field to return to ordinary text matching. Read the verification
+appendix itself to see whether per-object rows are included. Both versions have that heading.
+**Close comparison** returns to the list control and keeps your place in the selected document.
+
+From the selected document, choose **Preview independent review**, then select a prospective reviewer.
 The preview identifies the selected candidate, the local records Beacon checked, and any gaps
 in the reviewer’s recorded configuration. The evidence fingerprint lets you compare two previews.
 Request authority and live reviewer eligibility are still unconfirmed. The preview stays in the

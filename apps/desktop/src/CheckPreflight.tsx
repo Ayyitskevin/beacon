@@ -1,5 +1,6 @@
 import { Button, makeStyles, shorthands, tokens } from "@fluentui/react-components";
 
+import { argumentCount, commandText } from "./declaredCommand";
 import { preflightOutcomeCopy } from "./preflightOutcomes";
 import type { Recorded } from "./session";
 import type { PreflightView } from "./useProjectPreflight";
@@ -27,6 +28,12 @@ const useStyles = makeStyles({
   },
   outcomeHeading: { margin: 0, fontWeight: tokens.fontWeightSemibold },
   outcomeDetail: { margin: 0, marginTop: tokens.spacingVerticalXS, color: tokens.colorNeutralForeground2 },
+  identity: {
+    fontFamily: tokens.fontFamilyMonospace,
+    fontSize: tokens.fontSizeBase200,
+    color: tokens.colorNeutralForeground2,
+    overflowWrap: "anywhere",
+  },
   /* The residual-uncertainty list is the point of a preflight Receipt, so it
      sits above the resolved commands rather than below them. */
   notVerified: { marginTop: tokens.spacingVerticalL },
@@ -39,7 +46,8 @@ const useStyles = makeStyles({
   command: {
     fontFamily: tokens.fontFamilyMonospace,
     fontSize: tokens.fontSizeBase200,
-    wordBreak: "break-all",
+    overflowWrap: "anywhere",
+    whiteSpace: "pre-wrap",
   },
   absent: { color: tokens.colorNeutralForeground3, fontStyle: "italic" },
 });
@@ -94,8 +102,10 @@ export function CheckPreflightSection({
       )}
       {preflight.kind === "other-revision" && (
         <p className={styles.body} role="status">
-          Preflight recorded for a different revision. Open Briefing and refresh Receipts
-          to look for the Run.
+          Preflight recorded for a different revision. Open Briefing, refresh Receipts and
+          compare the full Run ID in Receipt details.
+          <br />
+          <span className={styles.identity}>Run {preflight.runId}</span>
         </p>
       )}
 
@@ -104,6 +114,7 @@ export function CheckPreflightSection({
           <div className={styles.outcome}>
             <p className={styles.outcomeHeading}>{copy.title}</p>
             <p className={styles.outcomeDetail}>{copy.detail}</p>
+            <span className={styles.identity}>Run {receipt.runId}</span>
           </div>
 
           <div className={styles.notVerified}>
@@ -117,13 +128,14 @@ export function CheckPreflightSection({
 
           <div className={styles.checks}>
             <p className={styles.meta}>
-              Commands that would run · sandbox {receipt.sandboxVersion} · repository revision{" "}
+              Declared commands · sandbox {receipt.sandboxVersion} · repository revision{" "}
               {receipt.repositoryRevision}
             </p>
             {receipt.resolvedChecks.map((check) => (
               <div key={check.name} className={styles.checkRow}>
                 <p className={styles.outcomeHeading}>{check.name}</p>
-                <p className={styles.command}>{check.argv.join(" ")}</p>
+                <p className={styles.command}>{commandText(check.argv)}</p>
+                <p className={styles.outcomeDetail}>{argumentCount(check.argv)}</p>
                 <p className={styles.outcomeDetail}>
                   Working directory: <RecordedValue value={check.resolvedWorkingDirectory} />
                 </p>

@@ -684,6 +684,7 @@ describe("Beacon desktop shell", () => {
       expect(requests).toEqual([N15_A, N15_B]);
       expect(preflightRegion().queryByText(N15_A_COMMAND)).toBeNull();
       expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("region", { name: "Check preflight" })).not.toHaveTextContent(BCN300_RUN_1);
 
       await act(async () => {
         rows.unshift(
@@ -793,12 +794,17 @@ describe("Beacon desktop shell", () => {
       await heldFirst;
     });
     expect(preflightRegion().getByText(/Preflight recorded for a different revision/)).toBeVisible();
+    const status = preflightRegion().getByRole("status");
+    expect(within(status).getByText(`Run ${BCN300_RUN_1}`)).toBeVisible();
+    expect(status).toHaveTextContent(/Briefing/);
+    expect(status).toHaveTextContent(/Receipt details/i);
     expect(preflightRegion().queryByText(N15_A_COMMAND)).toBeNull();
     expect(preflightRequests).toEqual([{ projectId: N15_A }]);
     const startRev2 = preflightRegion().getByRole("button", { name: "Preflight checks" });
     expect(startRev2).toBeEnabled();
     await user.click(startRev2);
     expect(preflightRegion().queryByText(/different revision/)).toBeNull();
+    expect(screen.getByRole("region", { name: "Check preflight" })).not.toHaveTextContent(BCN300_RUN_1);
     const rev2Pending = preflightRegion().getByRole("button", { name: "Preflighting…" });
     expect(rev2Pending).toBeDisabled();
     await user.click(rev2Pending);
@@ -812,6 +818,8 @@ describe("Beacon desktop shell", () => {
     });
     expect(preflightRegion().getByRole("button", { name: "Preflight checks" })).toBeEnabled();
     expect(preflightRegion().getByText("n15-alpha-rev2-command")).toBeVisible();
+    expect(preflightRegion().getByText(`Run ${BCN300_RUN_2}`)).toBeVisible();
+    expect(screen.getByRole("region", { name: "Check preflight" })).not.toHaveTextContent(BCN300_RUN_1);
     expect(preflightRegion().getByText(/repository revision 2\b/i)).toBeVisible();
     expect(preflightRegion().queryByText(/repository revision 1\b/i)).toBeNull();
     await act(async () => expectNoWcagViolations(container));
@@ -853,6 +861,20 @@ describe("Beacon desktop shell", () => {
       }
       expect(preflightRegion().queryByText(/repository revision 2\b/i)).toBeNull();
       await act(async () => expectNoWcagViolations(container));
+      if (returnedRevision === 2) {
+        expect(preflightRegion().getByText(`Run ${BCN300_RUN_1}`)).toBeVisible();
+        const region = screen.getByRole("region", { name: "Check preflight" });
+        expect(region).not.toHaveTextContent(/sandbox-1|\/srv\/repo/);
+        // A link to the current Project keeps the selection. A fresh selection does not.
+        await openProjectByLink(user, N15_A, "Alpha Project");
+        expect(preflightRegion().getByText(`Run ${BCN300_RUN_1}`)).toBeVisible();
+        await user.click(screen.getByRole("button", { name: "All Projects" }));
+        await user.click(await screen.findByRole("button", { name: /Alpha Project/i }));
+        await screen.findByRole("heading", { name: "Alpha Project" });
+        expect(preflightRegion().queryByRole("status")).toBeNull();
+        expect(screen.getByRole("region", { name: "Check preflight" })).not.toHaveTextContent(BCN300_RUN_1);
+        expect(preflightRequests).toEqual([{ projectId: N15_A }]);
+      }
     },
   );
 
@@ -907,17 +929,20 @@ describe("Beacon desktop shell", () => {
       await acceptReceipt();
       expect(panel.queryByText(command)).toBeNull();
       expect(panel.getByText(/Preflight recorded for a different revision/)).toBeVisible();
+      expect(within(panel.getByRole("status")).getByText(`Run ${BCN300_RUN_1}`)).toBeVisible();
       await acceptBinding();
     } else {
       await acceptBinding();
       const pending = panel.getByRole("button", { name: "Preflighting…" });
       expect(pending).toBeDisabled();
+      expect(screen.getByRole("region", { name: "Check preflight" })).not.toHaveTextContent(BCN300_RUN_1);
       await user.click(pending);
       expect(counts.preflightCalls).toBe(1);
       await acceptReceipt();
     }
     expect(screen.getByText(/Repository revision 2 · Charter revision 1/)).toBeVisible();
     expect(panel.getByText(command)).toBeVisible();
+    expect(panel.getByText(`Run ${BCN300_RUN_1}`)).toBeVisible();
     expect(panel.queryByText(N15_A_COMMAND)).toBeNull();
     expect(panel.queryByText(/different revision/)).toBeNull();
     expect(panel.getByRole("button", { name: "Preflight checks" })).toBeEnabled();
@@ -934,6 +959,7 @@ describe("Beacon desktop shell", () => {
     "inconsistent Charter",
     "inconsistent Repository",
     "invalid revision",
+    "invalid Run ID",
     "lost reply",
     "missing result",
     "different Charter",
@@ -953,6 +979,13 @@ describe("Beacon desktop shell", () => {
             return Promise.resolve({ ...result, policyRepositoryRevision: 2 });
           case "invalid revision":
             return Promise.resolve({ ...result, policyRepositoryRevision: 0, repositoryRevision: 0 });
+          case "invalid Run ID":
+            return Promise.resolve({
+              ...result,
+              runId: `${BCN300_RUN_1}-invalid`,
+              charterRevision: 2,
+              policyCharterRevision: 2,
+            });
           case "lost reply":
             return Promise.reject(new Error("late response"));
           case "missing result":
@@ -973,6 +1006,12 @@ describe("Beacon desktop shell", () => {
       different ? /Preflight recorded for a different revision/ : /Preflight status unknown/,
     );
     expect(panel.getByRole("status")).toHaveTextContent(/Briefing/);
+    if (different) {
+      expect(within(panel.getByRole("status")).getByText(`Run ${BCN300_RUN_1}`)).toBeVisible();
+      expect(panel.getByRole("status")).toHaveTextContent(/Receipt details/i);
+    } else {
+      expect(screen.getByRole("region", { name: "Check preflight" })).not.toHaveTextContent(BCN300_RUN_1);
+    }
     expect(panel.queryByText("unconfirmed-command")).toBeNull();
     expect(panel.queryByText("Execution would be admissible")).toBeNull();
     expect(start).toBeEnabled();

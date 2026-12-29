@@ -3,13 +3,18 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
-import { expectNoWcagViolations } from "./test/axe";
+import { CharterHistory } from "./Projects";
+import { ProjectPolicySection } from "./ProjectPolicy";
+import type { ProjectPolicy } from "./session";
+import { expectNoWcag22Violations, expectNoWcagViolations } from "./test/axe";
 import {
   invokeMock,
   acceptedOrganization,
   resetDesktopBetweenTests,
 } from "./test/desktopFixtures";
 import {
+  n15Charter,
+  n15Project,
   n15Repository,
   n15Receipt,
   N15_A,
@@ -1168,4 +1173,299 @@ describe("Beacon desktop shell", () => {
     },
     15000,
   );
+});
+
+describe("Charter inspection", () => {
+  resetDesktopBetweenTests();
+
+  const purpose = "Maintain the  tracker.\nKeep it local.";
+  const original = {
+    ...n15Charter, purpose, autonomyProfile: "observe" as const,
+    desiredOutcomes: ["List  tasks", "완료된 작업 표시", "Keep IDs stable"],
+    constraints: ["Keep the CLI"], prohibitions: ["Never publish"],
+  };
+  const second = {
+    ...n15Charter, purpose, revision: 2, authoredAtMs: 124, desiredOutcomes: ["Mark tasks complete"],
+    constraints: [], prohibitions: [],
+  };
+  const current = {
+    ...second, revision: 3, authoredAtMs: 125, desiredOutcomes: ["Keep IDs stable", "Reopen tasks"],
+    constraints: ["Keep the format"], prohibitions: ["No new dependencies"],
+  };
+  const inspect = (n: number) => screen.getByRole("button", { name: `Inspect Charter revision ${n}` });
+  const earlier = () => screen.queryByRole("group", { name: /Saved Charter revision/ });
+
+  async function openHistory() {
+    const user = userEvent.setup();
+    installBcn300Adapter();
+    const base = invokeMock.getMockImplementation()!;
+    const alpha = [original, second, current];
+    const bravo = [{ ...original, desiredOutcomes: ["Bravo only"] }, second, current];
+    invokeMock.mockImplementation((cmd, args) => {
+      const other = (args as { projectId?: string } | undefined)?.projectId === N15_B;
+      const history = other ? bravo : alpha;
+      if (cmd === "project") {
+        const project = other ? n15Project(N15_B, "Bravo Project") : n15Project(N15_A, "Alpha Project");
+        return Promise.resolve({ ...project, charter: history.at(-1) });
+      }
+      if (cmd === "project_charter_history") return Promise.resolve(history);
+      if (cmd === "current_project_repository") return Promise.resolve(null);
+      if (cmd === "project_repository_history") return Promise.resolve([]);
+      return base(cmd, args);
+    });
+    const { container } = render(<App />);
+    await screen.findByText("No Receipts yet.");
+    await openAlphaFromBriefing(user);
+    const summary = await screen.findByText("3 preserved revisions");
+    return { user, container, summary };
+  }
+
+  it("reads the exact earlier brief by keyboard without a request or edit", async () => {
+    // Hold only the independent session polls while counting desktop commands.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const { user, container, summary } = await openHistory();
+    expect(invokeMock).toHaveBeenCalledWith("project_charter_history", { projectId: N15_A });
+    invokeMock.mockClear();
+    await user.click(summary);
+    expect(screen.getByText("Revision 3 (current)")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Inspect Charter revision 3" })).toBeNull();
+    expect(screen.queryByText("Never publish")).toBeNull();
+    const first = inspect(1);
+    expect(first).toHaveAttribute("aria-expanded", "false");
+    first.focus();
+    await user.keyboard("{Enter}");
+    const panel = screen.getByRole("group", { name: "Saved Charter revision 1" });
+    expect(panel).toBeVisible();
+    expect(panel.id).not.toBe("");
+    expect(first).toHaveAttribute("aria-controls", panel.id);
+    expect(first).toHaveAttribute("aria-expanded", "true");
+    expect(first).toHaveAccessibleName("Hide Charter revision 1");
+    expect(first).toHaveFocus();
+    const ids = Array.from(container.querySelectorAll("[id]"), (element) => element.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    const saved = within(panel);
+    expect(panel.textContent).toContain(purpose);
+    for (const name of ["Desired outcomes", "Constraints", "Prohibitions", "Authority envelope"]) {
+      expect(saved.getByRole("heading", { name })).toBeVisible();
+    }
+    expect(saved.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      ...original.desiredOutcomes, ...original.constraints, ...original.prohibitions,
+    ]);
+    for (const text of ["Observe", "No spend", "External effects prohibited", "The Charter itself starts no work."]) {
+      expect(saved.getByText(text)).toBeVisible();
+    }
+    expect(saved.queryByText("Reopen tasks")).toBeNull();
+    expect(screen.getByText("Reopen tasks")).toBeVisible();
+    expect(screen.queryByRole("form", { name: "Revise Project Charter" })).toBeNull();
+    await user.keyboard(" ");
+    expect(earlier()).toBeNull();
+    expect(inspect(1)).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(earlier()).toBeVisible();
+    expect(invokeMock).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    await expectNoWcag22Violations(container);
+  });
+
+  it("switches between matching purposes, names empty sections and clears on collapse", async () => {
+    const { user, summary } = await openHistory();
+    await user.click(summary);
+    await user.click(inspect(1));
+    expect(earlier()).toHaveTextContent("Never publish");
+    await user.click(inspect(2));
+    expect(inspect(1)).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Never publish")).toBeNull();
+    const panel = screen.getByRole("group", { name: "Saved Charter revision 2" });
+    expect(earlier()).toBe(panel);
+    expect(panel).toHaveTextContent("Mark tasks complete");
+    expect(panel).toHaveTextContent("Supervised");
+    for (const name of ["Constraints", "Prohibitions"]) {
+      const section = within(panel).getByRole("region", { name: `${name} · Charter revision 2` });
+      expect(section).toHaveTextContent("None recorded.");
+    }
+    await expectNoWcag22Violations(document.body);
+    await user.click(summary);
+    await user.click(summary);
+    expect(earlier()).toBeNull();
+    expect(inspect(2)).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("dismisses inspection when the open Project receives a replacement history", async () => {
+    const user = userEvent.setup();
+    const history = [original, second, current];
+    const { container, rerender } = render(<CharterHistory history={[...history]} current={current} />);
+    await user.click(screen.getByText("3 preserved revisions"));
+    await user.click(inspect(1));
+    expect(earlier()).toHaveTextContent("Never publish");
+    await expectNoWcag22Violations(container);
+    // Retain the same Project, revision numbers and Charter data. Only the read was replaced.
+    rerender(<CharterHistory history={[...history]} current={current} />);
+    expect(earlier()).toBeNull();
+    expect(inspect(1)).toHaveAttribute("aria-expanded", "false");
+    await expectNoWcag22Violations(container);
+  });
+
+  it("forgets selection when switching Projects at the same revision", async () => {
+    const { user, summary } = await openHistory();
+    await user.click(summary);
+    await user.click(inspect(1));
+    expect(earlier()).toHaveTextContent("Never publish");
+    await openProjectByLink(user, N15_B, "Bravo Project");
+    await user.click(screen.getByText("3 preserved revisions"));
+    expect(earlier()).toBeNull();
+    await user.click(inspect(1));
+    expect(earlier()).toHaveTextContent("Bravo only");
+    expect(earlier()).not.toHaveTextContent("List  tasks", { normalizeWhitespace: false });
+    await expectNoWcag22Violations(document.body);
+  });
+
+  it("keeps the current-only history readable without inventing an earlier entry", async () => {
+    const user = userEvent.setup();
+    installBcn300Adapter();
+    render(<App />);
+    await screen.findByText("No Receipts yet.");
+    await openAlphaFromBriefing(user);
+    const only = await screen.findByText("1 preserved revision");
+    await user.click(only);
+    expect(screen.getByText("Revision 1 (current)")).toBeVisible();
+    expect(earlier()).toBeNull();
+    expect(screen.queryByRole("button", { name: /Inspect Charter revision/ })).toBeNull();
+    await expectNoWcag22Violations(document.body);
+  });
+});
+
+describe("Preserved Policy revisions", () => {
+  resetDesktopBetweenTests();
+
+  function saved(revision: number, projectId: string = N15_A): ProjectPolicy {
+    const initial = bcn300Policy(projectId);
+    return {
+      ...initial,
+      revision,
+      authoredAtMs: initial.authoredAtMs + revision,
+      teamLeadSelection: {
+        ...initial.teamLeadSelection,
+        requiredCapabilities: revision === 3
+          ? ["work.coordinate_mission", "artifact.evaluate"] : ["work.coordinate_mission"],
+        trackRecordRequirements: revision === 2
+          ? [{ evidenceKind: "evaluation", minimumCount: 1 }, { evidenceKind: "receipt", minimumCount: 12 }]
+          : [{ evidenceKind: "mission_outcome", minimumCount: revision }],
+      },
+    };
+  }
+
+  const inspect = (n: number) => screen.getByRole("button", { name: "Inspect Policy revision " + n });
+  const earlier = () => screen.queryByRole("group", { name: /Historical Policy revision/ });
+
+  it("opens preserved Policy criteria from the Project without a command or a draft change", async () => {
+    const user = userEvent.setup();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    installBcn300Adapter();
+    const base = invokeMock.getMockImplementation()!;
+    const history = [saved(1), saved(2), saved(3)];
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "project_policy") return Promise.resolve(history[2]);
+      if (cmd === "project_policy_history") return Promise.resolve(history);
+      return base(cmd, args);
+    });
+    const { container } = render(<App />);
+    await screen.findByText("No Receipts yet.");
+    await openAlphaFromBriefing(user);
+    const summary = await screen.findByText("3 preserved Policy revisions");
+    expect(earlier()).toBeNull();
+    expect(screen.queryByText(/Receipts: 12/)).toBeNull();
+    invokeMock.mockClear();
+    await user.click(summary);
+    expect(screen.getAllByRole("button", { name: /Inspect Policy revision/ })).toEqual([inspect(2), inspect(1)]);
+    const current = within(summary.closest("details")!).getAllByText(/\(current\)/);
+    expect(current).toHaveLength(1);
+    expect(current[0]).toHaveTextContent("Revision 3 · Charter revision 1 (current)");
+    const first = inspect(1);
+    first.focus();
+    await user.keyboard("{Enter}");
+    expect(first).toHaveFocus();
+    expect(first).toHaveAttribute("aria-expanded", "true");
+    expect(first).toHaveAttribute("aria-controls", earlier()!.id);
+    const group = within(earlier()!);
+    expect(group.getByText("Mission outcomes: 1")).toBeVisible();
+    expect(group.getByText("Coordinate Missions")).toBeVisible();
+    expect(group.queryByText(/Evaluate Artifacts/)).toBeNull();
+    expect(group.getByText(/no appointment or authority/i)).toBeVisible();
+    expect(group.getByText("No declared leadership conflict")).toBeVisible();
+    expect(group.getByText("Operator adjudication")).toBeVisible();
+    expect(screen.getByText("Mission outcomes: 3")).toBeVisible();
+    expect(screen.getByText("Coordinate Missions, Evaluate Artifacts")).toBeVisible();
+    await user.click(inspect(2));
+    expect(first).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Mission outcomes: 1")).toBeNull();
+    expect(within(earlier()!).getByText("Evaluations: 1 · Receipts: 12")).toBeVisible();
+    expect(invokeMock).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    await expectNoWcagViolations(container);
+    await user.keyboard(" ");
+    expect(earlier()).toBeNull();
+    expect(inspect(2)).toHaveFocus();
+    await user.click(inspect(1));
+    await user.click(screen.getByRole("button", { name: "Revise Team Lead Policy" }));
+    expect(earlier()).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Mission outcomes: 1")).toBeNull();
+  });
+
+  it("clears preserved Policy selection on collapse, replacement and navigation", async () => {
+    const user = userEvent.setup();
+    const initial = [saved(1), saved(2)];
+    const renderSection = (history: ProjectPolicy[] | null) => (
+      <ProjectPolicySection
+        projectId={history?.[0]?.projectId ?? N15_A}
+        charterRevision={1}
+        policy={history?.at(-1) ?? null}
+        history={history}
+        draft={null}
+        busy={false}
+        onOpenComposer={vi.fn()}
+        onCancel={vi.fn()}
+        onSubmit={vi.fn()}
+      />
+    );
+    const { container, rerender } = render(renderSection(initial));
+    const summary = () => screen.getByText("2 preserved Policy revisions");
+    await user.click(summary());
+    await user.click(inspect(1));
+    expect(earlier()).toBeVisible();
+    await user.click(summary());
+    await user.click(summary());
+    expect(earlier()).toBeNull();
+    await user.click(inspect(1));
+    expect(earlier()).toBeVisible();
+    rerender(renderSection([...initial]));
+    expect(earlier()).toBeNull();
+    await user.click(inspect(1));
+    rerender(renderSection([saved(1, N15_B), saved(2, N15_B)]));
+    expect(screen.queryByText("Historical Policy revision 1")).toBeNull();
+    expect(screen.queryByText("Mission outcomes: 1")).toBeNull();
+    rerender(renderSection(null));
+    expect(screen.queryByText(/preserved Policy/)).toBeNull();
+    expect(screen.getByText("No Team Lead Policy has been published.")).toBeVisible();
+    expect(invokeMock).not.toHaveBeenCalled();
+    await expectNoWcagViolations(container);
+  });
+
+  it("distinguishes the latest preserved Policy from one that applies to the current Charter", async () => {
+    const user = userEvent.setup();
+    const latest = { ...saved(2), appliesToCurrentCharter: false };
+    const { container } = render(
+      <ProjectPolicySection projectId={N15_A} charterRevision={2} policy={latest}
+        history={[saved(1), latest]} draft={null} busy={false}
+        onOpenComposer={vi.fn()} onCancel={vi.fn()} onSubmit={vi.fn()} />,
+    );
+    await user.click(screen.getByText("2 preserved Policy revisions"));
+    expect(screen.getByText(/The Charter is now revision 2/)).toBeVisible();
+    expect(screen.queryByText(/\(current\)/)).toBeNull();
+    expect(screen.getByText(/Revision 2 · Charter revision 1 \(latest, earlier Charter\)/)).toBeVisible();
+    await user.click(inspect(1));
+    expect(within(earlier()!).getByText("Mission outcomes: 1")).toBeVisible();
+    expect(screen.queryByText(/\(current\)/)).toBeNull();
+    await expectNoWcagViolations(container);
+  });
 });

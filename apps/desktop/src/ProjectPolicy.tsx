@@ -7,7 +7,7 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import type { FormEvent } from "react";
+import { type FormEvent, useId, useState } from "react";
 
 import type {
   BeaconCapability,
@@ -45,6 +45,7 @@ const useStyles = makeStyles({
   summary: {
     display: "grid",
     gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+    "@media (max-width: 900px)": { gridTemplateColumns: "minmax(0, 1fr)" },
     columnGap: tokens.spacingHorizontalXL,
     rowGap: tokens.spacingVerticalM,
     marginTop: tokens.spacingVerticalL,
@@ -74,6 +75,18 @@ const useStyles = makeStyles({
   actions: { display: "flex", columnGap: tokens.spacingHorizontalS },
   history: {
     marginTop: tokens.spacingVerticalL,
+  },
+  historyRow: {
+    display: "flex",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: tokens.spacingHorizontalS,
+    marginBottom: tokens.spacingVerticalS,
+  },
+  earlier: {
+    marginBottom: tokens.spacingVerticalL,
+    ...shorthands.borderLeft(tokens.strokeWidthThick, "solid", tokens.colorNeutralStroke2),
+    paddingLeft: tokens.spacingHorizontalM,
   },
   historySummary: {
     cursor: "pointer",
@@ -176,69 +189,129 @@ export function ProjectPolicySection({
               evaluating candidates.
             </p>
           )}
-          <div className={classes.summary} aria-label="Team Lead selection criteria">
-            <div>
-              <p className={classes.summaryHeading}>No Lead selected</p>
-              <p className={classes.summaryDetail}>
-                This revision declares criteria only; it creates no appointment or authority.
-              </p>
-            </div>
-            <div>
-              <p className={classes.summaryHeading}>Current Team eligibility required</p>
-              <p className={classes.summaryDetail}>
-                Only currently eligible Team members are available for later evaluation.
-              </p>
-            </div>
-            <div>
-              <p className={classes.summaryHeading}>Required capabilities</p>
-              <p className={classes.summaryDetail}>
-                {policy.teamLeadSelection.requiredCapabilities
-                  .map((capability) => capabilityLabel(capability))
-                  .join(", ")}
-              </p>
-            </div>
-            <div>
-              <p className={classes.summaryHeading}>Track Record thresholds</p>
-              <p className={classes.summaryDetail}>
-                {policy.teamLeadSelection.trackRecordRequirements
-                  .map(
-                    (requirement) =>
-                      `${evidenceLabel(requirement.evidenceKind)}: ${requirement.minimumCount}`,
-                  )
-                  .join(" · ")}
-              </p>
-            </div>
-            <div>
-              <p className={classes.summaryHeading}>No declared leadership conflict</p>
-              <p className={classes.summaryDetail}>
-                A declared conflict makes a candidate ineligible for the decision.
-              </p>
-            </div>
-            <div>
-              <p className={classes.summaryHeading}>Operator adjudication</p>
-              <p className={classes.summaryDetail}>
-                Operator decides whenever eligible candidates remain ambiguous.
-              </p>
-            </div>
-          </div>
+          <PolicyCriteria policy={policy} />
           {history !== null && history.length > 0 && (
-            <details className={classes.history}>
-              <summary className={classes.historySummary}>
-                {history.length} preserved Policy {history.length === 1 ? "revision" : "revisions"}
-              </summary>
-              <ol>
-                {[...history].reverse().map((revision) => (
-                  <li key={revision.revision}>
-                    Revision {revision.revision} · Charter revision {revision.charterRevision}
-                    {revision.revision === policy.revision ? " (current)" : ""}
-                  </li>
-                ))}
-              </ol>
-            </details>
+            <PolicyHistory
+              key={JSON.stringify([projectId, charterRevision, policy.revision])}
+              history={history}
+              latest={policy}
+              charterRevision={charterRevision}
+            />
           )}
         </>
       )}
     </section>
+  );
+}
+
+function PolicyCriteria({ policy }: { policy: ProjectPolicy }) {
+  const classes = useStyles();
+  return (
+    <div className={classes.summary} role="group" aria-label="Team Lead selection criteria">
+      <div>
+        <p className={classes.summaryHeading}>No Lead selected</p>
+        <p className={classes.summaryDetail}>
+          This revision declares criteria only. It creates no appointment or authority.
+        </p>
+      </div>
+      <div>
+        <p className={classes.summaryHeading}>Current Team eligibility required</p>
+        <p className={classes.summaryDetail}>
+          Only currently eligible Team members are available for later evaluation.
+        </p>
+      </div>
+      <div>
+        <p className={classes.summaryHeading}>Required capabilities</p>
+        <p className={classes.summaryDetail}>
+          {policy.teamLeadSelection.requiredCapabilities
+            .map((capability) => capabilityLabel(capability))
+            .join(", ")}
+        </p>
+      </div>
+      <div>
+        <p className={classes.summaryHeading}>Track Record thresholds</p>
+        <p className={classes.summaryDetail}>
+          {policy.teamLeadSelection.trackRecordRequirements
+            .map(
+              (requirement) =>
+                `${evidenceLabel(requirement.evidenceKind)}: ${requirement.minimumCount}`,
+            )
+            .join(" · ")}
+        </p>
+      </div>
+      <div>
+        <p className={classes.summaryHeading}>No declared leadership conflict</p>
+        <p className={classes.summaryDetail}>
+          A declared conflict makes a candidate ineligible for the decision.
+        </p>
+      </div>
+      <div>
+        <p className={classes.summaryHeading}>Operator adjudication</p>
+        <p className={classes.summaryDetail}>
+          Operator decides whenever eligible candidates remain ambiguous.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function PolicyHistory({ history, latest, charterRevision }: {
+  history: ProjectPolicy[];
+  latest: ProjectPolicy;
+  charterRevision: number;
+}) {
+  const classes = useStyles();
+  const panel = useId();
+  const heading = useId();
+  const [selection, setSelection] = useState<{ history: ProjectPolicy[]; revision: number } | null>(null);
+  const selected = selection?.history === history ? selection.revision : null;
+  // A locally appended revision can leave its predecessor's old applicability flag set.
+  const latestLabel = latest.charterRevision !== charterRevision
+    ? "latest, earlier Charter"
+    : latest.appliesToCurrentCharter ? "current" : "latest, inactive";
+
+  return (
+    <details
+      className={classes.history}
+      onToggle={(event) => { if (!event.currentTarget.open) setSelection(null); }}
+    >
+      <summary className={classes.historySummary}>
+        {history.length} preserved Policy {history.length === 1 ? "revision" : "revisions"}
+      </summary>
+      <ol>
+        {[...history].reverse().map((entry) => {
+          const number = entry.revision;
+          const earlier = number < latest.revision;
+          const expanded = earlier && selected === number;
+          return (
+            <li key={number}>
+              <div className={classes.historyRow}>
+                <span>
+                  Revision {number} · Charter revision {entry.charterRevision}
+                  {number === latest.revision ? ` (${latestLabel})` : ""}
+                </span>
+                {earlier && (
+                  <Button
+                    size="small"
+                    aria-expanded={expanded}
+                    aria-controls={expanded ? panel : undefined}
+                    onClick={() => setSelection(expanded ? null : { history, revision: number })}
+                  >
+                    Inspect Policy revision {number}
+                  </Button>
+                )}
+              </div>
+              {expanded && (
+                <div className={classes.earlier} id={panel} role="group" aria-labelledby={heading}>
+                  <h4 className={classes.summaryHeading} id={heading}>Historical Policy revision {number}</h4>
+                  <PolicyCriteria policy={entry} />
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </details>
   );
 }
 

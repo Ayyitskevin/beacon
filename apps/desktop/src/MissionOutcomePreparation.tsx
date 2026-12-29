@@ -287,6 +287,12 @@ export function MissionOutcomePreparation({
             Beacon could not confirm whether the candidate was prepared. No automatic retry was made.
             You may explicitly prepare again with the same appendix choice.
           </p>
+          {onPrepared && (
+            <p className={styles.body}>
+              Refresh prepared candidates to check the first page without submitting again.
+              A listing cannot confirm which attempt prepared a candidate.
+            </p>
+          )}
           {submitted !== null && (
             <Button disabled={pending} onClick={() => send(submitted)}>
               Prepare again with the same choice

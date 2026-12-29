@@ -9,7 +9,7 @@ import {
   shorthands,
   tokens,
 } from "@fluentui/react-components";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type Ref, useId, useRef, useState } from "react";
 
 import type {
   AutonomyProfile,
@@ -35,7 +35,7 @@ import { CheckPreflightSection } from "./CheckPreflight";
 import type { PreflightView } from "./useProjectPreflight";
 import { ProjectRepositorySection } from "./ProjectRepository";
 import { ProjectTeams } from "./ProjectTeams";
-import { SampleProject, type SampleInstallation } from "./SampleProject";
+import { SampleProject, SampleReopenBrief, type SampleInstallation } from "./SampleProject";
 import { DraftAction } from "./CharterDraftNotice";
 import type { CharterFormState } from "./projectDrafts";
 import type { Draft, ProjectEditorView } from "./useProjectEditor";
@@ -72,7 +72,7 @@ const useStyles = makeStyles({
     fontSize: tokens.fontSizeBase400,
     lineHeight: tokens.lineHeightBase400,
   },
-  error: { color: tokens.colorPaletteRedForeground1 },
+  error: { color: tokens.colorPaletteRedForeground1, overflowWrap: "anywhere" },
   empty: {
     ...shorthands.borderTop(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
     ...shorthands.borderBottom(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
@@ -82,6 +82,13 @@ const useStyles = makeStyles({
     display: "grid",
     rowGap: tokens.spacingVerticalL,
     maxWidth: "680px",
+  },
+  linkedMission: {
+    maxWidth: "680px",
+    overflowWrap: "anywhere",
+    marginBottom: tokens.spacingVerticalL,
+    paddingBottom: tokens.spacingVerticalM,
+    ...shorthands.borderBottom(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
   },
   guard: {
     display: "grid",
@@ -100,10 +107,32 @@ const useStyles = makeStyles({
     ...shorthands.borderTop(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
   },
   listButton: {
+    minWidth: 0,
     justifyContent: "space-between",
+    flexWrap: "wrap",
+    columnGap: tokens.spacingHorizontalM,
+    rowGap: tokens.spacingVerticalXS,
+    textAlign: "left",
+    overflowWrap: "anywhere",
     ...shorthands.borderBottom(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
     ...shorthands.borderRadius(0),
     ...shorthands.padding(tokens.spacingVerticalL, tokens.spacingHorizontalS),
+    '&[aria-disabled="true"]': {
+      backgroundColor: tokens.colorNeutralBackgroundDisabled,
+      borderBottomColor: tokens.colorNeutralStroke1,
+      borderBottomStyle: "dashed",
+    },
+  },
+  previousName: {
+    color: tokens.colorNeutralForeground2,
+    fontWeight: tokens.fontWeightRegular,
+  },
+  projectId: {
+    width: "100%",
+    color: tokens.colorNeutralForeground2,
+    fontFamily: tokens.fontFamilyMonospace,
+    fontSize: tokens.fontSizeBase200,
+    fontWeight: tokens.fontWeightRegular,
   },
   meta: {
     color: tokens.colorNeutralForeground2,
@@ -135,6 +164,7 @@ const useStyles = makeStyles({
     rowGap: tokens.spacingVerticalM,
     flexWrap: "wrap",
   },
+  recordIdentity: { minWidth: 0, overflowWrap: "anywhere" },
   history: {
     marginTop: tokens.spacingVerticalXXL,
     ...shorthands.borderTop(tokens.strokeWidthThin, "solid", tokens.colorNeutralStroke2),
@@ -152,7 +182,15 @@ const useStyles = makeStyles({
     rowGap: tokens.spacingVerticalL,
     paddingLeft: tokens.spacingHorizontalXL,
   },
+  historyPanel: {
+    ...shorthands.borderLeft(tokens.strokeWidthThick, "solid", tokens.colorNeutralStroke2),
+    paddingLeft: tokens.spacingHorizontalL,
+    marginTop: tokens.spacingVerticalM,
+  },
+  charterText: { whiteSpace: "pre-wrap", overflowWrap: "anywhere" },
   historyEntry: {
+    minWidth: 0,
+    overflowWrap: "anywhere",
     paddingLeft: tokens.spacingHorizontalS,
   },
 });
@@ -188,6 +226,7 @@ export function ProjectsWorkspace({
   onCreate,
   onCancelCreate,
   onOpenProject,
+  onRefreshProjects,
   onCloseProject,
   projectReadFailure,
   onRetryProjectRead,
@@ -231,6 +270,7 @@ export function ProjectsWorkspace({
   onCreate: () => void;
   onCancelCreate: () => void;
   onOpenProject: (projectId: string) => void;
+  onRefreshProjects: () => void;
   /** Leave the open Project and show the portfolio again. The workspace holds no navigation
    *  state of its own; the owner clears the selection, exactly as it sets it. */
   onCloseProject: () => void;
@@ -257,6 +297,21 @@ export function ProjectsWorkspace({
 }) {
   const classes = useStyles();
   const rows = projects ?? previousRows;
+  // UUID case variants refer to the same Project. Only a unique row can
+  // supply the exact ID for a detail request or serve as its React key.
+  const projectIds = new Map<string, string | null>();
+  for (const row of rows ?? []) {
+    const id = row.id.toLowerCase();
+    projectIds.set(id, projectIds.has(id) ? null : row.id);
+  }
+  const hasProject = (id: string) => projectIds.get(id.toLowerCase()) === id;
+  // A Charter draft replaces the Project record, including its Mission cards.
+  const linkedMission = editor?.kind === "charter" && selectedProject && linkedMissionId
+    ? missions?.find((mission) =>
+        mission.id === linkedMissionId &&
+        mission.projectId === selectedProject.id &&
+        mission.workspaceId === selectedProject.workspaceId)
+    : undefined;
   return (
     <section className={classes.section} aria-labelledby="projects-heading">
       <div className={classes.header}>
@@ -283,7 +338,15 @@ export function ProjectsWorkspace({
         </p>
       )}
       {!selectedProject && !creation && !editor && (
-        <SampleProject installationState={sampleInstallation} />
+        <SampleProject
+          installationState={sampleInstallation}
+          portfolio={{
+            hasProject: projects === null ? null : hasProject,
+            busy,
+            open: onOpenProject,
+            refresh: onRefreshProjects,
+          }}
+        />
       )}
       {creation ? (
         <ProjectComposer
@@ -293,14 +356,37 @@ export function ProjectsWorkspace({
           onSubmit={onSubmitProject}
         />
       ) : editor?.kind === "charter" && selectedProject ? (
-        <CharterRevisionComposer
-          key={selectedProject.id}
-          basis={editor}
-          project={selectedProject}
-          busy={busy}
-          onCancel={onCancelEditor}
-          onSubmit={onSubmitCharterRevision}
-        />
+        <>
+          {linkedMission && (
+            <article
+              className={classes.linkedMission}
+              id={`mission-${linkedMission.id}`}
+              tabIndex={-1}
+              aria-label={`${linkedMission.desiredOutcome}, Mission ${linkedMission.id}`}
+              aria-current="true"
+            >
+              <h2 className={classes.sectionHeading}>{linkedMission.desiredOutcome}</h2>
+              <p className={classes.guardDetail}>Saved Mission {linkedMission.id}</p>
+            </article>
+          )}
+          {projectReadFailure && (
+            <>
+              <p role="alert">{projectReadFailure}</p>
+              <Button size="small" onClick={onRetryProjectRead}>
+                Retry Teams and Missions
+              </Button>
+            </>
+          )}
+          <CharterRevisionComposer
+            key={selectedProject.id}
+            repository={projectRepository}
+            basis={editor}
+            project={selectedProject}
+            busy={busy}
+            onCancel={onCancelEditor}
+            onSubmit={onSubmitCharterRevision}
+          />
+        </>
       ) : selectedProject ? (
         <ProjectRecord
           onCloseProject={onCloseProject}
@@ -357,7 +443,10 @@ export function ProjectsWorkspace({
           )}
           {rows && rows.length > 0 && (
             <div className={classes.list} aria-label="Project portfolio">
-              {rows.map((project) => (
+              {projectIds.size < rows.length && (
+                <p className={classes.error}>Projects with repeated IDs are hidden.</p>
+              )}
+              {rows.filter((project) => hasProject(project.id)).map((project) => (
                 <Button
                   key={project.id}
                   className={classes.listButton}
@@ -368,9 +457,14 @@ export function ProjectsWorkspace({
                   disabledFocusable={projects === null}
                   disabled={busy}
                 >
-                  <span>{project.name}</span>
+                  <bdi className={projects === null ? classes.previousName : undefined}>
+                    {project.name}
+                  </bdi>{" "}
                   <span className={classes.meta}>
                     {project.autonomyProfile} · revision {project.charterRevision}
+                  </span>{" "}
+                  <span className={classes.projectId}>
+                    Project ID <bdi dir="ltr">{project.id}</bdi>
                   </span>
                 </Button>
               ))}
@@ -460,12 +554,14 @@ function ProjectComposer({
 }
 
 function CharterRevisionComposer({
+  repository,
   basis,
   project,
   busy,
   onCancel,
   onSubmit,
 }: {
+  repository: ProjectRepository | null;
   basis: Draft<"charter">;
   project: ProjectView;
   busy: boolean;
@@ -474,6 +570,8 @@ function CharterRevisionComposer({
 }) {
   const classes = useStyles();
   const charter = basis.fields;
+  const outcomesRef = useRef<HTMLTextAreaElement>(null);
+  const [expanded, setExpanded] = useState(false);
   const nextRevision = basis.charterRevision + 1;
   const changed = basis.charterRevision !== project.charter.revision;
 
@@ -507,8 +605,25 @@ function CharterRevisionComposer({
           </DraftAction>
         </section>
       )}
+      {!changed && project.charter.revision === 1 && project.charter.autonomyProfile === "supervised" &&
+        repository?.revision === 1 && repository.charterRevision === 1 &&
+        repository.appliesToCurrentCharter && repository.sourceKind === "local_path" && (
+          <SampleReopenBrief
+            project={project}
+            repository={repository}
+            draft={basis}
+            busy={busy}
+            onApply={(desiredOutcomes) => {
+              basis.onEdited({ desiredOutcomes });
+              setExpanded(true);
+              outcomesRef.current?.focus();
+            }}
+          />
+        )}
       <CharterFields
         value={charter}
+        outcomesRef={outcomesRef}
+        expanded={expanded}
         onChange={basis.onEdited}
       />
       <CharterGuard />
@@ -539,7 +654,11 @@ const emptyCharterForm: CharterFormState = {
 function CharterFields({
   value,
   onChange,
+  outcomesRef,
+  expanded,
 }: {
+  outcomesRef?: Ref<HTMLTextAreaElement>;
+  expanded?: boolean;
   value: CharterFormState;
   onChange: (value: CharterFormState) => void;
 }) {
@@ -558,6 +677,8 @@ function CharterFields({
       <Field label="Desired outcomes" hint="One concrete outcome per line, up to 20." required>
         <Textarea
           aria-label="Desired outcomes"
+          ref={outcomesRef}
+          rows={expanded ? 10 : undefined}
           value={value.desiredOutcomes}
           resize="vertical"
           onChange={(_, data) => onChange({ ...value, desiredOutcomes: data.value })}
@@ -611,37 +732,28 @@ function draftFromForm(value: CharterFormState): ProjectCharterDraft {
   };
 }
 
-function SavedCharter({ charter }: { charter: ProjectCharter }) {
+function SavedCharter({ charter, earlier = false }: { charter: ProjectCharter; earlier?: boolean }) {
   const classes = useStyles();
+  const label = (name: string) => earlier ? `${name} · Charter revision ${charter.revision}` : name;
+
+  function items(name: string, values: string[]) {
+    if (!earlier && !values.length) return null;
+    return (
+      <section className={classes.charterSection} aria-label={label(name)}>
+        <h3 className={classes.sectionHeading}>{name}</h3>
+        {values.length ? <CharterItems values={values} /> : <p className={classes.body}>None recorded.</p>}
+      </section>
+    );
+  }
+
   return (
     <>
-      <p className={classes.body}>{charter.purpose}</p>
-      <section className={classes.charterSection} aria-labelledby="outcomes-heading">
-        <h3 id="outcomes-heading" className={classes.sectionHeading}>
-          Desired outcomes
-        </h3>
-        <CharterItems values={charter.desiredOutcomes} />
-      </section>
-      {charter.constraints.length > 0 && (
-        <section className={classes.charterSection} aria-labelledby="constraints-heading">
-          <h3 id="constraints-heading" className={classes.sectionHeading}>
-            Constraints
-          </h3>
-          <CharterItems values={charter.constraints} />
-        </section>
-      )}
-      {charter.prohibitions.length > 0 && (
-        <section className={classes.charterSection} aria-labelledby="prohibitions-heading">
-          <h3 id="prohibitions-heading" className={classes.sectionHeading}>
-            Prohibitions
-          </h3>
-          <CharterItems values={charter.prohibitions} />
-        </section>
-      )}
-      <section className={classes.charterSection} aria-labelledby="authority-heading">
-        <h3 id="authority-heading" className={classes.sectionHeading}>
-          Authority envelope
-        </h3>
+      <p className={classes.body}><bdi className={classes.charterText}>{charter.purpose}</bdi></p>
+      {items("Desired outcomes", charter.desiredOutcomes)}
+      {items("Constraints", charter.constraints)}
+      {items("Prohibitions", charter.prohibitions)}
+      <section className={classes.charterSection} aria-label={label("Authority envelope")}>
+        <h3 className={classes.sectionHeading}>Authority envelope</h3>
         <p className={classes.body}>
           {charter.autonomyProfile === "supervised" ? "Supervised" : "Observe"}
         </p>
@@ -649,6 +761,72 @@ function SavedCharter({ charter }: { charter: ProjectCharter }) {
         <p className={classes.body}>The Charter itself starts no work.</p>
       </section>
     </>
+  );
+}
+
+export function CharterHistory({ history, current }: {
+  history: ProjectCharter[] | null;
+  current: ProjectCharter;
+}) {
+  const classes = useStyles();
+  const panel = useId();
+  const [selection, setSelection] = useState<{
+    history: ProjectCharter[];
+    revision: number;
+  } | null>(null);
+  const selected = selection?.history === history ? selection.revision : null;
+
+  return (
+    <section className={classes.history} aria-label="Charter revision history">
+      <details onToggle={(event) => { if (!event.currentTarget.open) setSelection(null); }}>
+        <summary className={classes.historySummary}>
+          {history === null
+            ? "Loading revision history"
+            : `${history.length} preserved ${history.length === 1 ? "revision" : "revisions"}`}
+        </summary>
+        {history && (
+          <ol className={classes.historyList}>
+            {[...history].reverse().map((entry) => {
+              const revision = entry.revision;
+              const active = revision === current.revision;
+              const saved = active ? current : entry;
+              const expanded = revision < current.revision && revision === selected;
+              return (
+                <li className={classes.historyEntry} key={revision}>
+                  <p className={classes.guardLabel}>Revision {revision}{active ? " (current)" : ""}</p>
+                  <p className={classes.meta}>{formatAuthoredAt(saved.authoredAtMs)}</p>
+                  {revision < current.revision && (
+                    <Button
+                      size="small"
+                      aria-expanded={expanded}
+                      aria-controls={expanded ? panel : undefined}
+                      onClick={() => setSelection(expanded ? null : { history, revision })}
+                    >
+                      {expanded ? "Hide" : "Inspect"} Charter revision {revision}
+                    </Button>
+                  )}
+                  {expanded ? (
+                    <div
+                      id={panel}
+                      role="group"
+                      aria-label={`Saved Charter revision ${revision}`}
+                      className={classes.historyPanel}
+                    >
+                      <p className={classes.guardLabel}>Saved Charter revision {revision}</p>
+                      <SavedCharter charter={saved} earlier />
+                    </div>
+                  ) : (
+                    <p className={classes.guardDetail}>
+                      <bdi className={classes.charterText}>{saved.purpose}</bdi>
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        )}
+      </details>
+    </section>
   );
 }
 
@@ -720,11 +898,14 @@ function ProjectRecord({
   return (
     <article aria-labelledby="project-name">
       <div className={classes.recordHeader}>
-        <div>
+        <div className={classes.recordIdentity}>
           <p className={classes.meta}>Charter revision {charter.revision}</p>
           <h2 id="project-name" className={classes.heading}>
-            {project.name}
+            <bdi>{project.name}</bdi>
           </h2>
+          <span className={classes.projectId}>
+            Project ID <bdi dir="ltr">{project.id}</bdi>
+          </span>
         </div>
         <div className={classes.actions}>
           <Button
@@ -751,29 +932,7 @@ function ProjectRecord({
         </div>
       </div>
       <SavedCharter charter={charter} />
-      <section className={classes.history} aria-label="Charter revision history">
-        <details>
-          <summary className={classes.historySummary}>
-            {history === null
-              ? "Loading revision history"
-              : `${history.length} preserved ${history.length === 1 ? "revision" : "revisions"}`}
-          </summary>
-          {history && (
-            <ol className={classes.historyList}>
-              {[...history].reverse().map((revision) => (
-                <li className={classes.historyEntry} key={revision.revision}>
-                  <p className={classes.guardLabel}>
-                    Revision {revision.revision}
-                    {revision.revision === charter.revision ? " (current)" : ""}
-                  </p>
-                  <p className={classes.guardDetail}>{revision.purpose}</p>
-                  <p className={classes.meta}>{formatAuthoredAt(revision.authoredAtMs)}</p>
-                </li>
-              ))}
-            </ol>
-          )}
-        </details>
-      </section>
+      <CharterHistory key={project.id} history={history} current={charter} />
       <ProjectPolicySection
         projectId={project.id}
         charterRevision={charter.revision}
@@ -818,7 +977,10 @@ function ProjectRecord({
       {/* Keep confirmed Team rows while the paired read runs, but don't
           offer a remembered Team as eligible for a new Mission. */}
       <ProjectMissions
+        charterHistory={history}
+        teamFormOpen={editor?.kind === "team"}
         project={project}
+        policyRevision={policy?.revision}
         teams={teamsCurrent ? teams : null}
         missions={missions}
         readFailure={projectReadFailure}
@@ -852,10 +1014,11 @@ function CharterGuard() {
 }
 
 function CharterItems({ values }: { values: string[] }) {
+  const classes = useStyles();
   return (
     <ul>
       {values.map((value) => (
-        <li key={value}>{value}</li>
+        <li key={value} dir="auto" className={classes.charterText}>{value}</li>
       ))}
     </ul>
   );

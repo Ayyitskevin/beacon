@@ -1028,6 +1028,18 @@ pub(crate) fn verified_current_pilot_charter(
     workspace_id: Uuid,
     project_id: Uuid,
 ) -> Result<(u32, AutonomyProfile), ProjectError> {
+    check_project_read_limits(connection, workspace_id, project_id)?;
+    let charter = verified_current_charter_after_limits(connection, workspace_id, project_id)?;
+    Ok((charter.revision, charter.autonomy_profile))
+}
+
+/// Run before any reader that can load Project creation evidence, including
+/// the completion proof. All subsequent reads must use the same snapshot.
+pub(crate) fn check_project_read_limits(
+    connection: &rusqlite::Connection,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> Result<(), ProjectError> {
     let (revisions, oversized): (i64, bool) = connection.query_row(
         "SELECT count(*), coalesce(max(length(CAST(purpose AS BLOB))>65536
           OR length(CAST(desired_outcomes_json AS BLOB))>65536
@@ -1045,6 +1057,15 @@ pub(crate) fn verified_current_pilot_charter(
     if revisions > 256 || events > 10000 || oversized || oversized_event {
         return Err(ProjectError::InvalidStore);
     }
+    Ok(())
+}
+
+/// Requires `check_project_read_limits` for this Project in the same snapshot.
+pub(crate) fn verified_current_charter_after_limits(
+    connection: &rusqlite::Connection,
+    workspace_id: Uuid,
+    project_id: Uuid,
+) -> Result<ProjectCharter, ProjectError> {
     verify_one_project(connection, workspace_id, project_id)?;
     let current = load_project(connection, workspace_id, project_id)?;
     let mut statement = connection.prepare(
@@ -1065,7 +1086,7 @@ pub(crate) fn verified_current_pilot_charter(
             verify_project_charter_revised_event(connection, workspace_id, now, &payload)?;
         }
     }
-    Ok((current.charter.revision, current.charter.autonomy_profile))
+    Ok(current.charter)
 }
 
 /// The checks that are about the STORE rather than one Project.

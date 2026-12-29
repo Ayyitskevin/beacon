@@ -3043,6 +3043,293 @@ fn preview_command(runtime: &TestRuntime, command: serde_json::Value) -> serde_j
 }
 
 #[test]
+fn mission_lead_requirements_wire_requires_authentication_and_only_a_mission_id() {
+    let runtime = TestRuntime::new("lead-requirements-wire");
+    let server = runtime.server();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server.serve_until(server_running));
+    let name = "mission_lead_requirements";
+    let mission_id = Uuid::new_v4();
+    let locked = preview_command(&runtime, json!({"name":name, "mission_id":mission_id}));
+    let missing = preview_command(&runtime, json!({"name":name}));
+    let widened = preview_command(
+        &runtime,
+        json!({"name":name, "mission_id":mission_id, "workspace_id":Uuid::new_v4()}),
+    );
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+
+    // A command missing from the wire would give protocol_error even for the valid request.
+    assert_eq!(locked["error"]["code"], "not_authenticated");
+    assert!(locked["result"].is_null());
+    for refused in [missing, widened] {
+        assert_eq!(refused["error"]["code"], "protocol_error");
+        assert!(refused["result"].is_null());
+    }
+}
+
+#[test]
+fn mission_lead_evidence_wire_requires_authentication_and_exactly_three_ids() {
+    let runtime = TestRuntime::new("lead-evidence-wire");
+    let server = runtime.server();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server.serve_until(server_running));
+    let request = json!({
+        "name": "inspect_mission_lead_evidence",
+        "mission_id": Uuid::new_v4(),
+        "resident_id": Uuid::new_v4(),
+        "source_mission_id": Uuid::new_v4(),
+    });
+    let locked = preview_command(&runtime, request.clone());
+    assert_eq!(locked["error"]["code"], "not_authenticated");
+    assert!(locked["result"].is_null());
+    for key in [
+        "mission_id",
+        "resident_id",
+        "source_mission_id",
+        "project_id",
+    ] {
+        let mut changed = request.clone();
+        if changed.as_object_mut().unwrap().remove(key).is_none() {
+            changed[key] = json!(Uuid::new_v4());
+        }
+        let refused = preview_command(&runtime, changed);
+        assert_eq!(refused["error"]["code"], "protocol_error", "{key}");
+        assert!(refused["result"].is_null());
+    }
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn mission_lead_evidence_preserves_the_original_record_over_the_real_socket() {
+    let runtime = TestRuntime::new("lead-evidence");
+    let address = serve_ollama_inspections(2);
+    let server = runtime.server_with_model_endpoint(LocalModelEndpoint::new(address).unwrap());
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server.serve_until(server_running));
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let fixture = prepare_c6_fixture(&client);
+    let source = fixture.mission_id;
+    let target = admit_another_mission(&client, &fixture, "Review a second feature");
+    let pending = admit_another_mission(&client, &fixture, "Review a third feature");
+    let resident = fixture.resident_id;
+    let completion = client.mission_completion(source).unwrap().unwrap();
+    let before = preview_store_snapshot(&runtime);
+    let read = |id| client.inspect_mission_lead_evidence(target, resident, id);
+    let evidence = serde_json::to_value(read(source).unwrap()).unwrap();
+    let record = &evidence["completion"];
+    assert_eq!(record["completionId"], json!(completion.completion_id));
+    assert_eq!(record["accountableResidentId"], json!(resident));
+    assert_eq!(
+        record["accountableConfigurationId"],
+        json!(fixture.configuration_id)
+    );
+    assert_eq!(record["disposition"], "concluded");
+    assert_eq!(record["outcomes"], json!(["met"]));
+    assert!(
+        record["recordedEvent"].as_u64().unwrap()
+            < evidence["targetAdmissionEvent"].as_u64().unwrap()
+    );
+    assert_eq!(evidence["policyRevision"], fixture.policy_revision);
+    assert_eq!(evidence["minimumCount"], 1);
+    assert!(read(pending).unwrap().completion.is_none());
+    assert_remote_code(read(target), LocalErrorCode::MissionNotFound);
+    assert_remote_code(
+        client.inspect_mission_lead_evidence(source, resident, target),
+        LocalErrorCode::MissionUnavailable,
+    );
+    assert_eq!(preview_store_snapshot(&runtime), before);
+    client.lock().unwrap();
+    assert_remote_code(read(source), LocalErrorCode::NotAuthenticated);
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn mission_lead_evidence_client_binds_both_missions_the_resident_and_the_shared_scope() {
+    let runtime = TestRuntime::new("lead-evidence-identity");
+    initialize_local_auth_token(&runtime.token).unwrap();
+    let listener = UnixListener::bind(&runtime.socket).unwrap();
+    fs::set_permissions(&runtime.socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let mission_id = Uuid::new_v4();
+    let resident_id = Uuid::new_v4();
+    let source_mission_id = Uuid::new_v4();
+    let workspace = Uuid::new_v4();
+    let project = Uuid::new_v4();
+    let identity = |id: Uuid| {
+        json!({
+            "workspaceId": workspace, "projectId": project, "missionId": id,
+            "teamId": Uuid::new_v4(), "admittedCharterRevision": 1,
+        })
+    };
+    let evidence = json!({
+        "target": identity(mission_id), "source": identity(source_mission_id),
+        "residentId": resident_id, "admissionConfigurationId": Uuid::new_v4(),
+        "currentConfigurationId": Uuid::new_v4(), "policyRevision": 1, "minimumCount": 1,
+        "targetAdmissionEvent": 30, "sourceAdmissionEvent": 20, "completion": null,
+    });
+    let mismatches = [
+        "/target/missionId",
+        "/source/missionId",
+        "/residentId",
+        "/source/workspaceId",
+        "/target/projectId",
+    ];
+    let peer = thread::spawn(move || {
+        for path in std::iter::once(None).chain(mismatches.map(Some)) {
+            let mut reply = evidence.clone();
+            if let Some(path) = path {
+                *reply.pointer_mut(path).unwrap() = json!(Uuid::new_v4());
+            }
+            let (mut stream, _) = listener.accept().unwrap();
+            let received: serde_json::Value = serde_json::from_reader(&stream).unwrap();
+            assert_eq!(
+                received["command"],
+                json!({
+                    "name": "inspect_mission_lead_evidence", "mission_id": mission_id,
+                    "resident_id": resident_id, "source_mission_id": source_mission_id,
+                })
+            );
+            serde_json::to_writer(
+                &mut stream,
+                &json!({
+                    "protocol": 1, "error": null,
+                    "result": {"kind": "inspect_mission_lead_evidence", "evidence": reply},
+                }),
+            )
+            .unwrap();
+        }
+    });
+    let read = || client.inspect_mission_lead_evidence(mission_id, resident_id, source_mission_id);
+    assert_eq!(read().unwrap().resident_id, resident_id);
+    for path in mismatches {
+        assert!(
+            matches!(read(), Err(LocalTransportError::Protocol)),
+            "{path}"
+        );
+    }
+    peer.join().unwrap();
+}
+
+#[test]
+fn mission_lead_requirements_distinguish_open_and_closed_missions_over_the_real_socket() {
+    let runtime = TestRuntime::new("lead-requirements");
+    let address = serve_ollama_inspections(2);
+    let server = runtime.server_with_model_endpoint(LocalModelEndpoint::new(address).unwrap());
+    let running = Arc::new(AtomicBool::new(true));
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server.serve_until(server_running));
+    let client = LocalSupervisorClient::connect(&runtime.socket, &runtime.token).unwrap();
+    let fixture = prepare_c6_fixture(&client);
+    let open = admit_another_mission(&client, &fixture, "Ship a second reviewed feature");
+    let closed = fixture.mission_id;
+    let completion = client.mission_completion(closed).unwrap().unwrap();
+    let activation_id = client.local_model_activations().unwrap()[0].id;
+    let identity = |mission_id: Uuid| {
+        json!({
+            "workspaceId": fixture.workspace_id,
+            "projectId": fixture.project_id,
+            "missionId": mission_id,
+            "teamId": fixture.team_id,
+            "admittedCharterRevision": fixture.charter_revision,
+        })
+    };
+    let read = |id| serde_json::to_value(client.mission_lead_requirements(id).unwrap()).unwrap();
+    let before = preview_store_snapshot(&runtime);
+    // The sibling completion cannot stand in for attributable Mission outcome history.
+    assert_eq!(
+        read(open),
+        json!({
+            "identity": identity(open),
+            "state": {
+                "kind": "requirements",
+                "currentCharterRevision": fixture.charter_revision,
+                "admittedCharterCurrent": true,
+                "budgetBoundary": "no_spend",
+                "policy": {
+                    "kind": "aligned",
+                    "revision": fixture.policy_revision,
+                    "charterRevision": fixture.charter_revision,
+                    "requiredCapabilities": ["work.coordinate_mission"],
+                    "availabilityRule": "current_team_eligibility",
+                    "conflictRule": "require_no_declared_conflict",
+                    "ambiguityRule": "require_operator_decision",
+                    "history": [
+                        {"evidenceKind": "mission_outcome", "requirement": {"kind": "history_unavailable", "minimumCount": 1}},
+                        {"evidenceKind": "evaluation", "requirement": {"kind": "no_threshold"}},
+                        {"evidenceKind": "policy_compliance", "requirement": {"kind": "no_threshold"}},
+                        {"evidenceKind": "spend", "requirement": {"kind": "no_threshold"}},
+                        {"evidenceKind": "receipt", "requirement": {"kind": "no_threshold"}},
+                    ],
+                },
+                "members": [{
+                    "residentId": fixture.resident_id,
+                    "admissionConfigurationId": fixture.configuration_id,
+                    "currentConfigurationId": fixture.configuration_id,
+                    "configurationChanged": false,
+                    "lifecycle": "active",
+                    "binding": {
+                        "kind": "configured",
+                        "activationId": activation_id,
+                        "latestActivationId": activation_id,
+                        "latestState": "active",
+                        "superseded": false,
+                    },
+                    "capabilities": {"kind": "missing", "values": ["work.coordinate_mission"]},
+                }],
+            },
+        })
+    );
+    assert_eq!(
+        read(closed),
+        json!({
+            "identity": identity(closed),
+            "state": {
+                "kind": "closed",
+                "completionId": completion.completion_id,
+                "disposition": "concluded",
+            },
+        })
+    );
+    assert_remote_code(
+        client.mission_lead_requirements(Uuid::new_v4()),
+        LocalErrorCode::MissionNotFound,
+    );
+    assert_eq!(preview_store_snapshot(&runtime), before);
+
+    // The admission still exists, but its sole condition is missing from the projection.
+    let db = rusqlite::Connection::open(&runtime.store).unwrap();
+    db.execute_batch("DROP TRIGGER mission_success_conditions_no_delete")
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "DELETE FROM mission_success_conditions WHERE mission_id=?1 AND ordinal=0",
+            [open.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    assert_remote_code(
+        client.mission_lead_requirements(open),
+        LocalErrorCode::MissionUnavailable,
+    );
+
+    client.lock().unwrap();
+    assert_remote_code(
+        client.mission_lead_requirements(open),
+        LocalErrorCode::NotAuthenticated,
+    );
+    running.store(false, Ordering::Release);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
 fn durable_review_wire_requires_authentication_before_lookup_or_policy() {
     let runtime = TestRuntime::new("durable-review-auth-first");
     let server = runtime.server();
