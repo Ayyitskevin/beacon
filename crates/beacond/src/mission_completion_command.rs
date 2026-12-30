@@ -605,6 +605,22 @@ fn derive_record(
         *slot = true;
     }
 
+    // The v1 grammar can represent any u32 here. New Completions must refer only to
+    // admitted conditions, or the Outcome collector could never reconcile the record.
+    for (items, field) in [
+        (&request.unfinished_work, "unfinishedWork.conditionOrdinal"),
+        (&request.uncertainty, "uncertainty.conditionOrdinal"),
+    ] {
+        for item in items {
+            if let Some(ordinal) = item.condition_ordinal {
+                let index = usize::try_from(ordinal).map_err(|_| malformed(field))?;
+                if index >= bindings.declared_conditions.len() {
+                    return Err(malformed(field));
+                }
+            }
+        }
+    }
+
     let mut condition_results = Vec::with_capacity(request.condition_results.len());
     for result in &request.condition_results {
         if result.support.len() > crate::mission_completion::MAX_SUPPORT_PER_CONDITION {

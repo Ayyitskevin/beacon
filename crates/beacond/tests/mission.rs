@@ -3230,6 +3230,196 @@ fn c4_preview_is_read_only_and_complete() {
     );
 }
 
+fn c4_check_narrative_relations(
+    field: &'static str,
+    items: fn(&mut beacond::CompletionIntentRequest) -> &mut Vec<beacond::NarrativeItemDto>,
+) {
+    use beacond::CompletionCommandError::MalformedRequest;
+
+    let (store, accounts, _prepared, mission) = c4_admitted("c4-narrative", 1);
+    let owner = c4_owner(&store, &accounts);
+    let count = u32::try_from(mission.success_conditions.len()).unwrap();
+    let mut valid = c4_request(&mission, mission.members[0].resident_id);
+    let notes = items(&mut valid);
+    let kind = notes[0].kind.clone();
+    // Narrative positions are independent of the referenced condition order.
+    let links = [Some(count - 1), None, Some(0)];
+    *notes = links
+        .into_iter()
+        .enumerate()
+        .map(|(index, condition_ordinal)| beacond::NarrativeItemDto {
+            ordinal: u32::try_from(index).unwrap(),
+            kind: kind.clone(),
+            condition_ordinal,
+            summary: format!("Follow-up item {index}"),
+        })
+        .collect();
+    let before = domain_row_counts(&store);
+    let preview = owner.preview(valid.clone()).unwrap();
+    assert_eq!(preview.request.unfinished_work, valid.unfinished_work);
+    assert_eq!(preview.request.uncertainty, valid.uncertainty);
+
+    for ordinal in [count, u32::MAX] {
+        let mut request = valid.clone();
+        items(&mut request)[1].condition_ordinal = Some(ordinal);
+        let checked = owner.preview(request.clone()).err();
+        // Reuse the reviewed, valid request's token. IntentChanged alone would miss the defect.
+        let recorded = owner.record(request, &preview.intent_sha256).err();
+        assert!(
+            matches!(checked, Some(MalformedRequest(name)) if name == field)
+                && matches!(recorded, Some(MalformedRequest(name)) if name == field),
+            "{field} at {ordinal}: preview {checked:?}, record {recorded:?}"
+        );
+        assert_eq!(domain_row_counts(&store), before);
+        assert!(owner.get_intent(mission.id).unwrap().is_none());
+    }
+
+    let recorded = owner.record(valid, &preview.intent_sha256).unwrap();
+    assert_eq!(recorded.intent_sha256, preview.intent_sha256);
+    assert_eq!(
+        domain_row_counts(&store),
+        (1, i64::from(count), before.2 + 1)
+    );
+    let stored =
+        beacond::MissionCompletionV1::from_canonical_bytes(&c4_stored_bytes(&store)[0].1).unwrap();
+    assert!(
+        stored
+            .unfinished_work
+            .iter()
+            .map(|item| item.condition_ordinal)
+            .eq(preview
+                .request
+                .unfinished_work
+                .iter()
+                .map(|item| item.condition_ordinal))
+    );
+    assert!(
+        stored
+            .uncertainty
+            .iter()
+            .map(|item| item.condition_ordinal)
+            .eq(preview
+                .request
+                .uncertainty
+                .iter()
+                .map(|item| item.condition_ordinal))
+    );
+}
+
+#[test]
+fn c4_unfinished_work_references_only_admitted_conditions() {
+    c4_check_narrative_relations("unfinishedWork.conditionOrdinal", |request| {
+        &mut request.unfinished_work
+    });
+}
+
+#[test]
+fn c4_uncertainty_references_only_admitted_conditions() {
+    c4_check_narrative_relations("uncertainty.conditionOrdinal", |request| {
+        &mut request.uncertainty
+    });
+}
+
+#[test]
+fn c4_an_invalid_historical_reference_is_readable_but_cannot_be_replayed() {
+    use beacond::CompletionCommandError::{AlreadyRecorded, MalformedRequest};
+
+    let (store, accounts, _prepared, mission) = c4_admitted("c4-historical-reference", 1);
+    let owner = c4_owner(&store, &accounts);
+    let reader = completion_reader(&store, &accounts);
+    let count = u32::try_from(mission.success_conditions.len()).unwrap();
+
+    // The v1 writer can still represent a link that the command must now refuse.
+    let mut record = completion_for(
+        &store,
+        &mission,
+        u64::try_from(c4_chain_head(&store)).unwrap(),
+        vec![beacond::ConditionOutcome::Met; mission.success_conditions.len()],
+    );
+    record.unfinished_work.push(beacond::NarrativeItem {
+        ordinal: 0,
+        kind: beacond::UnfinishedKind::DeferredScope,
+        condition_ordinal: Some(count),
+        summary: "Deferred against a missing condition.".to_owned(),
+    });
+    let mut connection = Connection::open(&store.path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .unwrap();
+    let digest = beacond::record_completion(&mut connection, &record).unwrap();
+    let intent = owner.get_intent(mission.id).unwrap().unwrap();
+    let view = reader.get(mission.id).unwrap().unwrap();
+    assert_eq!(view.completion_id, record.completion_id);
+    let counts = domain_row_counts(&store);
+    let bytes = c4_stored_bytes(&store);
+    assert_eq!(bytes, [(digest.clone(), record.canonical_bytes().unwrap())]);
+
+    let assert_preserved = || {
+        assert_eq!(domain_row_counts(&store), counts);
+        assert_eq!(c4_stored_bytes(&store), bytes);
+        assert_eq!(reader.get(mission.id).unwrap().unwrap(), view);
+        assert_eq!(owner.get_intent(mission.id).unwrap().unwrap(), intent);
+        let refusal = beacond::Collector::new(&connection, store.workspace_id)
+            .collect(&beacond::CollectionRequest {
+                completion_digest: Some(digest.clone()),
+                ..Default::default()
+            })
+            .expect_err("the historical link still cannot be reconciled");
+        assert!(
+            matches!(&refusal, beacond::CollectorRefusal::Irreconcilable { detail }
+                if detail.contains(&format!("unfinished work item 0 names condition {count},"))),
+            "{refusal:?}"
+        );
+    };
+    assert_preserved();
+
+    // Replay exactly the stored intent. A stale token would test a different refusal.
+    let beacond::SpendReference::NotMeasured(reason) = &record.spend else {
+        panic!("the historical fixture has no measured spend");
+    };
+    let mut request = beacond::CompletionIntentRequest {
+        mission_id: mission.id,
+        accountable_resident_id: record.accountable_resident_id,
+        disposition: "concluded".to_owned(),
+        condition_results: (0..count)
+            .map(|ordinal| beacond::ConditionResultDto {
+                ordinal,
+                outcome: "met".to_owned(),
+                support: vec![],
+                note: None,
+            })
+            .collect(),
+        delivered_artifacts: vec![],
+        unfinished_work: vec![beacond::NarrativeItemDto {
+            ordinal: 0,
+            kind: "deferred_scope".to_owned(),
+            condition_ordinal: Some(count),
+            summary: record.unfinished_work[0].summary.clone(),
+        }],
+        uncertainty: vec![],
+        spend: beacond::SpendDto::NotMeasured(reason.clone()),
+        summary: record.summary.clone(),
+    };
+    let refusal = owner
+        .record(request.clone(), &intent.intent_sha256)
+        .unwrap_err();
+    assert!(
+        matches!(refusal, MalformedRequest("unfinishedWork.conditionOrdinal")),
+        "{refusal:?}"
+    );
+    assert_preserved();
+
+    // A fresh review of a corrected link still cannot replace the old Completion.
+    request.unfinished_work[0].condition_ordinal = Some(count - 1);
+    let corrected = owner.preview(request.clone()).unwrap();
+    assert_ne!(corrected.intent_sha256, intent.intent_sha256);
+    assert!(matches!(
+        owner.record(request, &corrected.intent_sha256),
+        Err(AlreadyRecorded)
+    ));
+    assert_preserved();
+}
+
 #[test]
 fn c4_record_is_one_atomic_transaction() {
     let (store, accounts, _prepared, mission) = c4_admitted("c4-atomic", 1);
