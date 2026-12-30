@@ -185,16 +185,32 @@ function supportFromDraft(draft: SupportDraft): SupportRefDto | null {
   return null;
 }
 
-function narrativeFromDrafts<K extends string>(drafts: NarrativeDraft[]): CompletionNarrativeInput<K>[] | null {
+// Blank means no relation. An invalid number must never silently turn into a blank.
+function conditionRelation(text: string, count: number): number | null | undefined {
+  if (text === "") return null;
+  const number = Number(text);
+  return /^[0-9]+$/.test(text) && number >= 1 && number <= count ? number - 1 : undefined;
+}
+
+function sameNarrative(sent: CompletionNarrativeInput<string>[], returned: CompletionNarrativeInput<string>[]) {
+  return sent.length === returned.length && sent.every((item, i) =>
+    item.ordinal === returned[i].ordinal && item.conditionOrdinal === returned[i].conditionOrdinal &&
+    item.kind === returned[i].kind && item.summary === returned[i].summary,
+  );
+}
+
+function narrativeFromDrafts<K extends string>(
+  drafts: NarrativeDraft[],
+  conditionCount: number,
+): CompletionNarrativeInput<K>[] | null {
   const items: CompletionNarrativeInput<K>[] = [];
   for (const [index, draft] of drafts.entries()) {
     if (draft.kind === "") return null;
     // The Operator types the condition NUMBER they can see on this screen ("condition 2"), and the
     // owner stores the ordinal (1). Review renders the number again, so all three agree; a raw
     // 0-based box under a 1-based screen would silently cite the neighbouring condition.
-    const relation =
-      draft.conditionOrdinal === "" ? null : Number(draft.conditionOrdinal) - 1;
-    if (relation !== null && !isU32(relation)) return null;
+    const relation = conditionRelation(draft.conditionOrdinal, conditionCount);
+    if (relation === undefined) return null;
     if (!isShortText(draft.summary)) return null;
     // Dense from zero: the ordinal is the item's position, never a number the Operator picks.
     items.push({ ordinal: index, kind: draft.kind as K, conditionOrdinal: relation, summary: draft.summary });
@@ -343,6 +359,11 @@ export function MissionCompletionCompose({
     };
   }
 
+  const conditionCount = mission.successConditions.length;
+  const relationError = conditionCount === 1
+    ? "Enter 1 or leave this blank."
+    : `Enter a whole number from 1 to ${conditionCount} or leave this blank.`;
+
   function request(): CompletionIntentRequest | null {
     if (resident === "" || disposition === "" || spendKind === "") return null;
     const conditionResults: CompletionConditionInput[] = [];
@@ -363,8 +384,8 @@ export function MissionCompletionCompose({
         note: notes[ordinal] === "" ? null : notes[ordinal],
       });
     }
-    const unfinishedItems = narrativeFromDrafts<UnfinishedKindToken>(unfinished);
-    const uncertaintyItems = narrativeFromDrafts<UncertaintyKindToken>(uncertainty);
+    const unfinishedItems = narrativeFromDrafts<UnfinishedKindToken>(unfinished, conditionCount);
+    const uncertaintyItems = narrativeFromDrafts<UncertaintyKindToken>(uncertainty, conditionCount);
     if (unfinishedItems === null || uncertaintyItems === null) return null;
     const version = Number(spendVersion);
     const spend =
@@ -441,6 +462,14 @@ export function MissionCompletionCompose({
         }
         if (loaded.request.accountableResidentId !== value.accountableResidentId) {
           setFailure("The preview names a different accountable Resident.");
+          return;
+        }
+        // The owner normalizes sets only. A changed note or relation describes a different draft.
+        if (
+          !sameNarrative(value.unfinishedWork, loaded.request.unfinishedWork) ||
+          !sameNarrative(value.uncertainty, loaded.request.uncertainty)
+        ) {
+          setFailure("The preview changed a note or its condition. Check unfinished work and uncertainty.");
           return;
         }
         setPreview(loaded);
@@ -768,7 +797,10 @@ export function MissionCompletionCompose({
               </Field>
               <Field
                 label={`${label} condition ${index + 1}`}
-                hint="Condition number as numbered above; blank for none"
+                hint="Use the condition number shown above or leave blank."
+                validationMessage={
+                  conditionRelation(draft.conditionOrdinal, conditionCount) === undefined ? relationError : undefined
+                }
               >
                 <Input
                   aria-label={`${label} condition ${index + 1}`}

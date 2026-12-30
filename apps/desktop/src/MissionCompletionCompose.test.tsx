@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { MissionCompletionCompose } from "./MissionCompletionCompose";
-import type { MissionView } from "./session";
+import type { CompletionIntentRequest, MissionView } from "./session";
 import { expectNoWcagViolations } from "./test/axe";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -746,6 +746,213 @@ it("blue refuses an out-of-domain u32 in the owner preview", async () => {
   ).toBeNull();
 });
 
+it("checks both optional condition numbers against the Mission before review", async () => {
+  const user = userEvent.setup();
+  invokeMock.mockImplementation((_command, args) =>
+    Promise.resolve(previewFor((args as { request: unknown }).request)),
+  );
+  render(<MissionCompletionCompose mission={mission()} onRecorded={vi.fn()} />);
+  await fillMinimum(user);
+  const review = screen.getByRole("button", { name: "Review completion" });
+  for (const [label, kind] of [["Unfinished work", "Known defect"], ["Uncertainty", "Unverified claim"]]) {
+    await user.click(screen.getByRole("button", { name: `Add ${label.toLowerCase()} item` }));
+    await choose(user, `${label} kind 1`, kind);
+    await user.type(screen.getByLabelText(`${label} summary 1`), "Check again");
+    const field = screen.getByLabelText(`${label} condition 1`);
+    expect(review).toBeEnabled();
+    for (const bad of ["3", "0", "1.5", "1e0", " ", "4294967296"]) {
+      fireEvent.change(field, { target: { value: bad } });
+      expect(review).toBeDisabled();
+      expect(field).toBeInvalid();
+      expect(field).toHaveAccessibleDescription(/Enter a whole number from 1 to 2 or leave this blank/);
+    }
+    await expectNoWcagViolations(document.body);
+    await user.clear(field);
+    expect(review).toBeEnabled();
+    await user.type(field, label === "Unfinished work" ? "2" : "1");
+    expect(field).not.toBeInvalid();
+    expect(review).toBeEnabled();
+  }
+  expect(invokeMock).not.toHaveBeenCalled();
+  review.focus();
+  await user.keyboard("{Enter}");
+  const preview = await screen.findByLabelText("Completion review");
+  expect(preview).toHaveTextContent("Known defect · condition 2");
+  expect(preview).toHaveTextContent("Unverified claim · condition 1");
+  expect(invokeMock).toHaveBeenCalledTimes(1);
+});
+
+it("refuses a preview that silently relinks a note to another admitted condition", async () => {
+  const user = userEvent.setup();
+  invokeMock.mockImplementation((_command, args) => {
+    const request = (args as { request: { uncertainty: Record<string, unknown>[] } }).request;
+    return Promise.resolve(previewFor({
+      ...request,
+      uncertainty: [{ ...request.uncertainty[0], conditionOrdinal: 1 }],
+    }));
+  });
+  render(<MissionCompletionCompose mission={mission()} onRecorded={vi.fn()} />);
+  await fillMinimum(user);
+  await user.click(screen.getByRole("button", { name: "Add uncertainty item" }));
+  await choose(user, "Uncertainty kind 1", "Unverified claim");
+  await user.type(screen.getByLabelText("Uncertainty summary 1"), "Check again");
+  await user.type(screen.getByLabelText("Uncertainty condition 1"), "1");
+  await user.click(screen.getByRole("button", { name: "Review completion" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Check unfinished work and uncertainty");
+  expect(screen.queryByLabelText("Completion review")).toBeNull();
+  expect(screen.getByLabelText("Uncertainty condition 1")).toHaveValue("1");
+  expect(invokeMock).toHaveBeenCalledTimes(1);
+  await expectNoWcagViolations(document.body);
+});
+
+it("names the only condition and rejects alternate numeric syntax without dropping the input", async () => {
+  const user = userEvent.setup();
+  render(
+    <MissionCompletionCompose
+      mission={{ ...mission(), successConditions: ["The package starts"] }}
+      onRecorded={vi.fn()}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Add uncertainty item" }));
+  const field = screen.getByLabelText("Uncertainty condition 1");
+  for (const value of ["2", "00", "+1", "0x1", " 1", "1 ", "9".repeat(400)]) {
+    fireEvent.change(field, { target: { value } });
+    expect(field).toHaveValue(value);
+    expect(field).toBeInvalid();
+    expect(field).toHaveAccessibleDescription(/Enter 1 or leave this blank\./);
+  }
+  for (const value of ["1", "01", ""]) {
+    fireEvent.change(field, { target: { value } });
+    expect(field).toHaveValue(value);
+    expect(field).not.toBeInvalid();
+    expect(screen.queryByRole("alert")).toBeNull();
+  }
+  expect(invokeMock).not.toHaveBeenCalled();
+});
+
+const NOTE_LISTS = [
+  {
+    label: "Unfinished work", field: "unfinishedWork", kind: "Known defect",
+    token: "known_defect", other: "deferred_scope",
+  },
+  {
+    label: "Uncertainty", field: "uncertainty", kind: "Unverified claim",
+    token: "unverified_claim", other: "unmeasured_quantity",
+  },
+] as const;
+
+it.each(NOTE_LISTS)(
+  "corrects $label condition 4 to 3 by keyboard and clicks Review once without losing the draft",
+  async ({ label, field, kind, token }) => {
+    const user = userEvent.setup();
+    const conditions = [...mission().successConditions, "The package starts"];
+    invokeMock.mockImplementation((_command, args) =>
+      Promise.resolve({ ...previewFor((args as { request: unknown }).request), conditions }),
+    );
+    render(
+      <MissionCompletionCompose
+        mission={{ ...mission(), successConditions: conditions }}
+        onRecorded={vi.fn()}
+      />,
+    );
+    await fillMinimum(user);
+    await choose(user, "Outcome for condition 3", "Not assessed");
+    await user.click(screen.getByRole("button", { name: `Add ${label.toLowerCase()} item` }));
+    await choose(user, `${label} kind 1`, kind);
+    const note = screen.getByLabelText(`${label} summary 1`);
+    const number = screen.getByLabelText(`${label} condition 1`);
+    const review = screen.getByRole("button", { name: "Review completion" });
+    await user.type(note, "Check missing index");
+    // jsdom has no layout for Fluent's focus manager. This checks focus during editing.
+    // Tab order from the dropdown through the fields to Review needs the running desktop.
+    await user.click(number);
+    expect(number).toHaveFocus();
+    await user.keyboard("4");
+    const message = "Enter a whole number from 1 to 3 or leave this blank.";
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(number).toHaveAccessibleDescription(expect.stringContaining(message));
+    expect(number).toBeInvalid();
+    expect(number).toHaveFocus();
+    expect(review).toBeDisabled();
+    expect(note).toHaveValue("Check missing index");
+    expect(screen.getByLabelText("Completion summary")).toHaveValue("Shipped it.");
+
+    await user.keyboard("{Backspace}3");
+    expect(number).toHaveValue("3");
+    expect(number).toHaveFocus();
+    expect(number).not.toBeInvalid();
+    expect(number).not.toHaveAccessibleDescription(expect.stringContaining(message));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(note).toHaveValue("Check missing index");
+    expect(review).toBeEnabled();
+    expect(invokeMock).not.toHaveBeenCalled();
+    await user.click(review);
+    const preview = await screen.findByLabelText("Completion review");
+    expect(preview).toHaveTextContent(`${kind} · condition 3 · Check missing index`);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith("preview_mission_completion", {
+      request: expect.objectContaining({
+        [field]: [{ ordinal: 0, kind: token, conditionOrdinal: 2, summary: "Check missing index" }],
+        summary: "Shipped it.",
+      }),
+    });
+  },
+);
+
+it.each(NOTE_LISTS)(
+  "refuses changed $label notes until the preview echoes the exact ordered list",
+  async ({ label, field, kind, token, other }) => {
+    const user = userEvent.setup();
+    render(<MissionCompletionCompose mission={mission()} onRecorded={vi.fn()} />);
+    await fillMinimum(user);
+    for (const [i, text] of ["Linked", "General"].entries()) {
+      await user.click(screen.getByRole("button", { name: `Add ${label.toLowerCase()} item` }));
+      await choose(user, `${label} kind ${i + 1}`, kind);
+      await user.type(screen.getByLabelText(`${label} summary ${i + 1}`), text);
+    }
+    const number = screen.getByLabelText(`${label} condition 1`);
+    await user.type(number, "01");
+    const first = { ordinal: 0, kind: token, conditionOrdinal: 0, summary: "Linked" };
+    const second = { ordinal: 1, kind: token, conditionOrdinal: null, summary: "General" };
+    const changes = {
+      dropped: [first],
+      added: [first, second, { ...second, ordinal: 2 }],
+      reordered: [{ ...second, ordinal: 0 }, { ...first, ordinal: 1 }],
+      renumbered: [{ ...first, ordinal: 1 }, { ...second, ordinal: 0 }],
+      reclassified: [first, { ...second, kind: other }],
+      reworded: [first, { ...second, summary: "Different" }],
+      relinked: [{ ...first, conditionOrdinal: 1 }, second],
+    };
+    const review = screen.getByRole("button", { name: "Review completion" });
+    for (const [change, rows] of Object.entries(changes)) {
+      invokeMock.mockImplementationOnce((_command, args) => {
+        const { request } = args as { request: CompletionIntentRequest };
+        return Promise.resolve(previewFor({ ...request, [field]: rows }));
+      });
+      await user.click(review);
+      expect(await screen.findByRole("alert"), change).toHaveTextContent(
+        "Check unfinished work and uncertainty",
+      );
+      expect(screen.queryByLabelText("Completion review"), change).toBeNull();
+      expect(number, change).toHaveValue("01");
+      expect(screen.getByLabelText(`${label} summary 2`), change).toHaveValue("General");
+    }
+    invokeMock.mockImplementationOnce((_command, args) => {
+      const { request } = args as { request: CompletionIntentRequest };
+      return Promise.resolve(previewFor(request));
+    });
+    await user.click(review);
+    const preview = await screen.findByLabelText("Completion review");
+    expect(preview).toHaveTextContent(`${kind} · condition 1 · Linked`);
+    expect(preview).toHaveTextContent(`${kind} · no condition named · General`);
+    expect(invokeMock).toHaveBeenCalledTimes(Object.keys(changes).length + 1);
+    for (const [command, args] of invokeMock.mock.calls) {
+      expect(command).toBe("preview_mission_completion");
+      expect((args as { request: CompletionIntentRequest }).request[field]).toEqual([first, second]);
+    }
+  },
+);
+
 it("blue review exposes the exact normalized request and every binding", async () => {
   const user = userEvent.setup();
   invokeMock.mockImplementation((command, args) => {
@@ -786,6 +993,14 @@ it("blue review exposes the exact normalized request and every binding", async (
   });
   render(<MissionCompletionCompose mission={mission()} onRecorded={vi.fn()} />);
   await fillMinimum(user);
+  // Narrative sequences are echoed exactly. Supply both rows being reviewed.
+  await user.click(screen.getByRole("button", { name: "Add unfinished work item" }));
+  await choose(user, "Unfinished work kind 1", "Known defect");
+  await user.type(screen.getByLabelText("Unfinished work condition 1"), "2");
+  await user.type(screen.getByLabelText("Unfinished work summary 1"), "exact unfinished");
+  await user.click(screen.getByRole("button", { name: "Add uncertainty item" }));
+  await choose(user, "Uncertainty kind 1", "Unverified claim");
+  await user.type(screen.getByLabelText("Uncertainty summary 1"), "exact uncertainty");
   await user.click(screen.getByRole("button", { name: "Review completion" }));
   const review = await screen.findByLabelText("Completion review");
   const text = review.textContent ?? "";
