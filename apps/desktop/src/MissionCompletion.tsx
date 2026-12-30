@@ -180,9 +180,9 @@ export function MissionCompletion({
           ) : (
             <p className={classes.body}>No completion recorded for this Mission.</p>
           )}
-          {closed && expected && !refreshed && (
+          {closed && observation && observation !== "conflict" && !refreshed && (
             <RecordedCompletion
-              key={`${mission.id}/${expected.completionId}/${expected.disposition}`}
+              key={mission.id}
               mission={mission}
               expected={expected}
             />
@@ -237,16 +237,22 @@ type Inspection =
   | { kind: "failure"; message: string }
   | { kind: "ready"; completion: CompletionView };
 
+const UNVERIFIED: Inspection = { kind: "failure", message: "The recorded Completion could not be verified." };
+
 // This query has its own lifetime. Retrying the original read would unmount
 // the draft and discard any pending recovery of a submitted intent.
 function RecordedCompletion({ mission, expected }: {
   mission: MissionView;
-  expected: ExpectedClosure;
+  // Absent when a refusal reported the closure but not which Completion caused it.
+  expected?: ExpectedClosure;
 }) {
   const panel = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const request = useRef(0);
-  const [inspection, setInspection] = useState<Inspection | null>(null);
+  const [loaded, setInspection] = useState<Inspection | null>(null);
+  // An identity can be observed after this read, so every render compares them.
+  const inspection: Inspection | null =
+    loaded?.kind === "ready" && expected && !matchesClosure(loaded.completion, expected) ? UNVERIFIED : loaded;
 
   function read() {
     const current = ++request.current;
@@ -254,8 +260,8 @@ function RecordedCompletion({ mission, expected }: {
     loadMissionCompletion(mission.id).then(
       (record) => {
         if (current !== request.current) return;
-        if (!record || !matchesClosure(record, expected) || !matchesAdmission(mission, record)) {
-          setInspection({ kind: "failure", message: "The recorded Completion could not be verified." });
+        if (!record || !matchesAdmission(mission, record)) {
+          setInspection(UNVERIFIED);
           return;
         }
         setInspection({ kind: "ready", completion: record });

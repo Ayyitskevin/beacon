@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { act, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { MissionCompletion } from "./MissionCompletion";
@@ -150,4 +151,65 @@ it("a stale rejection for the previous Mission plants no failure on the current 
     screen.queryByText("Loading the Mission completion"),
     "C3.UNIT.STALE_REJECTION_DOES_NOT_RELEASE_PENDING",
   ).not.toBeNull();
+});
+
+// "completion_already_recorded" establishes closure without naming the Completion.
+async function closedWithoutIdentity() {
+  const user = userEvent.setup();
+  const current = mission(FIRST, "First");
+  invokeMock.mockResolvedValueOnce(null);
+  const view = render(<MissionCompletion mission={current} onClosed={() => {}} />);
+  await user.type(await screen.findByLabelText("Completion summary"), "My unsubmitted draft");
+  const observe = (observation: "recorded" | "conflict" | { completionId: string; disposition: "concluded" }) =>
+    view.rerender(<MissionCompletion mission={current} closed observation={observation} onClosed={() => {}} />);
+  observe("recorded");
+  return { user, view, observe };
+}
+
+it("can inspect a Completion whose identity was never observed, keeping the draft", async () => {
+  const { user, view } = await closedWithoutIdentity();
+  const action = screen.getByRole("button", { name: "Inspect recorded Completion" });
+  invokeMock.mockResolvedValueOnce(completionFor(FIRST));
+  await user.click(action);
+  expect(await screen.findByText(completionFor(FIRST).completionId)).toBeVisible();
+  expect(screen.getByText("Concluded")).toBeVisible();
+  expect(screen.getByLabelText("Completion summary")).toHaveValue("My unsubmitted draft");
+  expect(action).toHaveFocus();
+  await expectNoWcagViolations(view.container);
+});
+
+it.each([
+  ["no Completion", null],
+  ["another Resident's Completion", {
+    ...completionFor(FIRST), accountableResidentId: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+  }],
+])("refuses %s when the identity was never observed", async (_reason, answer) => {
+  const { user } = await closedWithoutIdentity();
+  invokeMock.mockResolvedValueOnce(answer);
+  await user.click(screen.getByRole("button", { name: "Inspect recorded Completion" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("The recorded Completion could not be verified.");
+  expect(screen.queryByText("Concluded")).toBeNull();
+  expect(screen.getByRole("button", { name: "Retry recorded Completion" })).toBeVisible();
+});
+
+it("rechecks an inspected Completion when its identity is observed later", async () => {
+  const { user, observe } = await closedWithoutIdentity();
+  const { completionId } = completionFor(FIRST);
+  const action = screen.getByRole("button", { name: "Inspect recorded Completion" });
+  invokeMock.mockResolvedValueOnce(completionFor(FIRST));
+  await user.click(action);
+  await screen.findByText(completionId);
+  observe({ completionId, disposition: "concluded" });
+  expect(screen.getByText(completionId)).toBeVisible();
+  expect(action).toHaveFocus();
+  observe({ completionId: "77777777-7777-4888-8999-aaaaaaaaaaaa", disposition: "concluded" });
+  expect(screen.queryByText(completionId)).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("The recorded Completion could not be verified.");
+});
+
+it("offers no inspection once closure evidence conflicts", async () => {
+  const { observe } = await closedWithoutIdentity();
+  observe("conflict");
+  expect(screen.getByRole("alert")).toHaveTextContent("does not match the observed closure");
+  expect(screen.queryByRole("button", { name: /recorded Completion/ })).toBeNull();
 });
